@@ -1,6 +1,7 @@
 {
   "manifestVersion": 2,
   "id": "lark-bot-bridge",
+  "publisher": "aliuda",
   "name": "Lark Bot Bridge",
   "version": "0.1.0",
   "description": "Bridge a Feishu/Lark self-built bot over persistent WebSocket to your local Orca Bot.",
