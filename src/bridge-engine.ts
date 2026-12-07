@@ -8,6 +8,7 @@ import {
   evaluateNotifyTarget,
   generatePairingCode,
   parseAllowedChatIds,
+  parseAppIdFromScope,
   type NotifyTargetDecision
 } from './guard'
 import { buildNoticeCard, buildNotifyCard, buildStageCard, type BuildProgressCardParams } from './lark/cards'
@@ -18,6 +19,8 @@ import type { BridgeStore } from './store'
 import {
   maskFeishuId,
   type AppRegistrationSnapshot,
+  type BridgeAppConfig,
+  type BridgeAppSnapshot,
   type BridgeRequestRecord,
   type BridgeSettings,
   type BridgeSnapshot,
@@ -30,6 +33,8 @@ import {
 
 /** Retry delay when persisting a timeout outcome failed. */
 const TIMEOUT_RETRY_MS = 30_000
+/** Maximum time spent on a lazy `bot/v3/info` fetch during a group `@mention` before ACKing. */
+const LAZY_BOT_INFO_WAIT_MS = 1_500
 
 const IDLE_REGISTRATION: AppRegistrationSnapshot = { state: 'idle' }
 const UNRESOLVED_SETUP: SetupSnapshot = { pluginDir: null, mcpBridgePath: null, pluginDirSource: 'unresolved' }
@@ -37,10 +42,11 @@ const UNRESOLVED_SETUP: SetupSnapshot = { pluginDir: null, mcpBridgePath: null, 
 export interface BridgeEngineOptions {
   store: BridgeStore
   getSettings: () => BridgeSettings
-  hasAppSecret: () => boolean
-  getTransport: () => LarkTransport | null
+  getApps?: () => readonly BridgeAppConfig[]
+  hasAppSecret: (appId?: string) => boolean
+  getTransport: (appId?: string) => LarkTransport | null
   getDispatcher: () => BotDispatcher
-  getConnectionSnapshot: () => ConnectionSnapshot
+  getConnectionSnapshot: (appId?: string) => ConnectionSnapshot
   /** One-click app creation progress (worker-owned, in memory). */
   getRegistrationSnapshot?: () => AppRegistrationSnapshot
   /** Setup wizard facts (plugin folder, MCP bridge liveness). */
@@ -94,10 +100,11 @@ interface NewMessageTarget {
 export class BridgeEngine {
   private readonly store: BridgeStore
   private readonly getSettings: () => BridgeSettings
-  private readonly hasAppSecret: () => boolean
-  private readonly getTransport: () => LarkTransport | null
+  private readonly getApps?: () => readonly BridgeAppConfig[]
+  private readonly hasAppSecret: (appId?: string) => boolean
+  private readonly getTransport: (appId?: string) => LarkTransport | null
   private readonly getDispatcher: () => BotDispatcher
-  private readonly getConnectionSnapshot: () => ConnectionSnapshot
+  private readonly getConnectionSnapshot: (appId?: string) => ConnectionSnapshot
   private readonly getRegistrationSnapshot: () => AppRegistrationSnapshot
   private readonly getSetupSnapshot: () => SetupSnapshot
   private readonly onSnapshotChanged?: (snapshot: BridgeSnapshot) => void
@@ -121,6 +128,7 @@ export class BridgeEngine {
   constructor(options: BridgeEngineOptions) {
     this.store = options.store
     this.getSettings = options.getSettings
+    this.getApps = options.getApps
     this.hasAppSecret = options.hasAppSecret
     this.getTransport = options.getTransport
     this.getDispatcher = options.getDispatcher
@@ -131,6 +139,83 @@ export class BridgeEngine {
     this.onNotify = options.onNotify
     this.now = options.now ?? (() => Date.now())
     this.log = options.log ?? (() => undefined)
+  }
+
+  private getResolvedApps(): BridgeAppConfig[] {
+    if (this.getApps) {
+      return [...this.getApps()]
+    }
+    const s = this.getSettings()
+    return [
+      {
+        appId: s.appId,
+        domain: s.domain,
+        targetBot: s.targetBot,
+        webhookUrl: s.webhookUrl,
+        botRoutes: s.botRoutes,
+        allowedChatIds: s.allowedChatIds,
+        allowGroupPrefixWithoutMention: s.allowGroupPrefixWithoutMention,
+        groupReplyMode: s.groupReplyMode,
+        enabled: true,
+        legacyPrimary: true,
+        createdAt: 0,
+        updatedAt: 0
+      }
+    ]
+  }
+
+  private getPrimaryApp(): BridgeAppConfig | undefined {
+    const apps = this.getResolvedApps()
+    return apps.find((a) => a.legacyPrimary) ?? apps[0]
+  }
+
+  private getAppById(appId?: string): BridgeAppConfig | undefined {
+    const apps = this.getResolvedApps()
+    if (!appId) return apps.find((a) => a.legacyPrimary) ?? apps[0]
+    return apps.find((a) => a.appId === appId)
+  }
+
+  private resolveBindingAppId(binding: Pick<ConversationBinding, 'appId' | 'tenantAppScope'>): string | undefined {
+    if (binding.appId) return binding.appId
+    const fromScope = parseAppIdFromScope(binding.tenantAppScope)
+    if (fromScope) return fromScope
+    return this.getPrimaryApp()?.appId
+  }
+
+  private resolveRecordAppId(record: Pick<BridgeRequestRecord, 'appId' | 'conversationKey'>): string | undefined {
+    if (record.appId) return record.appId
+    const binding = this.store.getBinding(record.conversationKey)
+    if (binding) return this.resolveBindingAppId(binding)
+    return this.getPrimaryApp()?.appId
+  }
+
+  private getStrictAppForId(resolvedAppId: string | undefined): BridgeAppConfig | undefined {
+    if (resolvedAppId === undefined) return this.getPrimaryApp()
+    return this.getResolvedApps().find((a) => a.appId === resolvedAppId)
+  }
+
+  private normalizeConnection(conn: ConnectionSnapshot): ConnectionSnapshot {
+    return {
+      ...conn,
+      botOpenId: maskFeishuId(conn.botOpenId),
+      botInfoStatus: conn.botInfoStatus ?? (conn.botOpenId ? 'ok' : 'idle'),
+      botInfoRetryCount: conn.botInfoRetryCount ?? 0
+    }
+  }
+
+  private maskOwner(owner: OwnerPairingState): OwnerPairingState {
+    return {
+      ...owner,
+      ownerOpenId: maskFeishuId(owner.ownerOpenId),
+      ownerDmChatId: maskFeishuId(owner.ownerDmChatId),
+      ownerUnionId: maskFeishuId(owner.ownerUnionId),
+      expectedOwnerOpenId: maskFeishuId(owner.expectedOwnerOpenId),
+      expectedOwnerUnionId: maskFeishuId(owner.expectedOwnerUnionId),
+      ownerName:
+        owner.ownerName && /^o[nuc]_[A-Za-z0-9]/.test(owner.ownerName)
+          ? maskFeishuId(owner.ownerName)
+          : owner.ownerName
+    }
   }
 
   /** Restores persisted dedupe/bindings/owner/requests and reconciles in-flight timers. */
@@ -182,17 +267,14 @@ export class BridgeEngine {
 
   getSnapshot(): BridgeSnapshot {
     const settings = this.getSettings()
-    const { defaultRoute, routes } = resolveBotRoutes({
-      targetBot: settings.targetBot,
-      webhookUrl: settings.webhookUrl,
-      botRoutes: settings.botRoutes
-    })
+    const resolvedApps = this.getResolvedApps()
     const requests = this.store.listRequests(50)
     // A P2P chat id identifies the Owner's private chat: the panel gets a masked copy (the store,
     // transport and webhook routing keep the real ids).
     const publicChatId = (r: BridgeRequestRecord) => (r.chatType === 'p2p' ? maskFeishuId(r.chatId) ?? '' : r.chatId)
     const recentRequests: RequestSummary[] = requests.map((r) => ({
       requestId: r.requestId,
+      appId: this.resolveRecordAppId(r) || undefined,
       kind: r.kind ?? 'request',
       messageId: r.messageId,
       chatId: publicChatId(r),
@@ -213,55 +295,93 @@ export class BridgeEngine {
       updatedAt: r.updatedAt
     }))
 
-    let totalRequests = 0
-    let notifications = 0
-    let inFlight = 0
-    let completed = 0
-    let failedOrTimeout = 0
-    for (const r of requests) {
-      if (r.kind === 'notify') {
-        notifications++
-        continue
+    const computeStats = (list: readonly BridgeRequestRecord[]) => {
+      let totalRequests = 0
+      let notifications = 0
+      let inFlight = 0
+      let completed = 0
+      let failedOrTimeout = 0
+      for (const r of list) {
+        if (r.kind === 'notify') {
+          notifications++
+          continue
+        }
+        totalRequests++
+        if (r.status === 'received' || r.status === 'dispatched') inFlight++
+        else if (r.outcome === 'completed') completed++
+        else if (r.outcome === 'failed' || r.outcome === 'timeout' || r.status === 'failed' || r.status === 'timeout') {
+          failedOrTimeout++
+        }
       }
-      totalRequests++
-      if (r.status === 'received' || r.status === 'dispatched') inFlight++
-      else if (r.outcome === 'completed') completed++
-      else if (r.outcome === 'failed' || r.outcome === 'timeout' || r.status === 'failed' || r.status === 'timeout') {
-        failedOrTimeout++
-      }
+      return { totalRequests, inFlight, completed, failedOrTimeout, notifications }
     }
 
-    // Public projection: the panel never receives raw Feishu open_ids / chat_ids.
-    const connection = this.getConnectionSnapshot()
-    const owner = this.store.getOwnerState()
+    const appSnapshots: BridgeAppSnapshot[] = resolvedApps.map((app) => {
+      const { defaultRoute, routes } = resolveBotRoutes({
+        targetBot: app.targetBot,
+        webhookUrl: app.webhookUrl,
+        botRoutes: app.botRoutes
+      })
+      const conn = this.normalizeConnection(this.getConnectionSnapshot(app.appId))
+      const owner = this.maskOwner(this.store.getOwnerState(app.appId, app.legacyPrimary))
+      const appRequests = requests.filter((r) => this.resolveRecordAppId(r) === app.appId)
+      return {
+        appId: app.appId,
+        label: app.label,
+        domain: app.domain,
+        targetBot: defaultRoute.name,
+        enabled: app.enabled,
+        legacyPrimary: app.legacyPrimary,
+        hasAppSecret: this.hasAppSecret(app.appId),
+        webhookConfigured: routes.some((r) => r.webhookUrl.trim().length > 0),
+        webhookUrlPreview: maskWebhookUrl(defaultRoute.webhookUrl),
+        routes: summarizeBotRoutes(routes),
+        allowedChatIds: parseAllowedChatIds(app.allowedChatIds),
+        allowGroupPrefixWithoutMention: app.allowGroupPrefixWithoutMention,
+        groupReplyMode: app.groupReplyMode,
+        connection: conn,
+        ownerPairing: owner,
+        stats: computeStats(appRequests)
+      }
+    })
+
+    const primarySnap = appSnapshots.find((a) => a.legacyPrimary) ?? appSnapshots[0]
+    const fallbackRoutes = resolveBotRoutes({
+      targetBot: settings.targetBot,
+      webhookUrl: settings.webhookUrl,
+      botRoutes: settings.botRoutes
+    })
+    const topConnection = primarySnap
+      ? primarySnap.connection
+      : this.normalizeConnection(this.getConnectionSnapshot())
+    const topOwner = primarySnap
+      ? primarySnap.ownerPairing
+      : this.maskOwner(this.store.getOwnerState())
+    const totalStats = computeStats(requests)
+
     const snapshot: BridgeSnapshot = {
-      connection: { ...connection, botOpenId: maskFeishuId(connection.botOpenId) },
-      targetBot: defaultRoute.name,
-      appId: settings.appId,
-      domain: settings.domain,
-      hasAppSecret: this.hasAppSecret(),
-      webhookConfigured: routes.some((r) => r.webhookUrl.trim().length > 0),
-      webhookUrlPreview: maskWebhookUrl(defaultRoute.webhookUrl),
-      routes: summarizeBotRoutes(routes),
-      allowedChatIds: parseAllowedChatIds(settings.allowedChatIds),
+      apps: appSnapshots.filter((a) => Boolean(a.appId)),
+      connection: topConnection,
+      targetBot: primarySnap?.targetBot ?? fallbackRoutes.defaultRoute.name,
+      appId: primarySnap?.appId ?? settings.appId,
+      domain: primarySnap?.domain ?? settings.domain,
+      hasAppSecret: primarySnap ? primarySnap.hasAppSecret : this.hasAppSecret(),
+      webhookConfigured: primarySnap
+        ? primarySnap.webhookConfigured
+        : fallbackRoutes.routes.some((r) => r.webhookUrl.trim().length > 0),
+      webhookUrlPreview: primarySnap?.webhookUrlPreview ?? maskWebhookUrl(fallbackRoutes.defaultRoute.webhookUrl),
+      routes: primarySnap?.routes ?? summarizeBotRoutes(fallbackRoutes.routes),
+      allowedChatIds: primarySnap?.allowedChatIds ?? parseAllowedChatIds(settings.allowedChatIds),
       requestTimeoutSec: settings.requestTimeoutSec,
-      allowGroupPrefixWithoutMention: settings.allowGroupPrefixWithoutMention,
-      groupReplyMode: settings.groupReplyMode,
-      ownerPairing: {
-        ...owner,
-        ownerOpenId: maskFeishuId(owner.ownerOpenId),
-        ownerDmChatId: maskFeishuId(owner.ownerDmChatId),
-        expectedOwnerOpenId: maskFeishuId(owner.expectedOwnerOpenId)
-      },
+      allowGroupPrefixWithoutMention:
+        primarySnap?.allowGroupPrefixWithoutMention ?? settings.allowGroupPrefixWithoutMention,
+      groupReplyMode: primarySnap?.groupReplyMode ?? settings.groupReplyMode,
+      ownerPairing: topOwner,
       registration: this.getRegistrationSnapshot(),
       setup: this.getSetupSnapshot(),
       recentRequests,
       stats: {
-        totalRequests,
-        inFlight,
-        completed,
-        failedOrTimeout,
-        notifications,
+        ...totalStats,
         dedupedMessages: this.store.dedupeCount(),
         bindingsCount: this.store.listBindings().length
       }
@@ -274,28 +394,33 @@ export class BridgeEngine {
   }
 
   /** Panel owner-state operations share the inbound guard queue, so no stale decision overwrites them. */
-  async createPairingCode(): Promise<{ code: string; expiresAt: number }> {
+  async createPairingCode(appId?: string): Promise<{ code: string; expiresAt: number }> {
     const pendingCode = await this.serializeGuard(async () => {
       await this.store.load()
+      const app = this.getAppById(appId)
+      const targetAppId = app?.appId ?? appId
       const code = generatePairingCode(this.now())
-      await this.store.saveOwnerState({ ...this.store.getOwnerState(), pendingCode: code })
+      const current = this.store.getOwnerState(targetAppId, app?.legacyPrimary)
+      await this.store.saveOwnerState({ ...current, pendingCode: code }, targetAppId, app?.legacyPrimary)
       return code
     })
     this.emitSnapshot()
     return { code: pendingCode.code, expiresAt: pendingCode.expiresAt }
   }
 
-  async revokeOwnerPairing(): Promise<void> {
+  async revokeOwnerPairing(appId?: string): Promise<void> {
     await this.serializeGuard(async () => {
       await this.store.load()
-      await this.store.saveOwnerState({})
+      const app = this.getAppById(appId)
+      const targetAppId = app?.appId ?? appId
+      await this.store.saveOwnerState({}, targetAppId, app?.legacyPrimary)
     })
     this.emitSnapshot()
   }
 
   /** Full pipeline for one Feishu event: durable acceptance (Phase 1), then processing (Phase 2). */
-  async handleIncomingMessage(msg: LarkIncomingMessage): Promise<IncomingResult> {
-    const accepted = await this.acceptIncomingMessage(msg)
+  async handleIncomingMessage(msg: LarkIncomingMessage, appId?: string): Promise<IncomingResult> {
+    const accepted = await this.acceptIncomingMessage(msg, appId)
     return accepted.completion
   }
 
@@ -305,15 +430,99 @@ export class BridgeEngine {
    * The expectation grants nothing by itself; see `evaluateIncomingMessage`.
    * Serialized with the guard step so it never races a concurrent `/pair` owner-state write.
    */
-  async prebindOwner(openId: string | undefined, appId: string): Promise<void> {
+  async prebindOwner(
+    openId: string | undefined,
+    appId: string,
+    options?: { legacyPrimary?: boolean; copyOwnerFromAppId?: string }
+  ): Promise<void> {
     await this.store.load()
-    await this.serializeGuard(() =>
-      this.store.saveOwnerState(
-        openId
-          ? { expectedOwnerOpenId: openId, expectedOwnerAppId: appId, expectedOwnerSetAt: this.now() }
-          : {}
+    await this.serializeGuard(async () => {
+      const app = this.getAppById(appId)
+      const isLegacyPrimary = options?.legacyPrimary ?? app?.legacyPrimary
+      if (openId) {
+        await this.store.saveOwnerState(
+          { expectedOwnerOpenId: openId, expectedOwnerAppId: appId, expectedOwnerSetAt: this.now() },
+          appId,
+          isLegacyPrimary
+        )
+        return
+      }
+      if (options?.copyOwnerFromAppId) {
+        const sourceApp = this.getAppById(options.copyOwnerFromAppId)
+        const sourceOwner = sourceApp
+          ? this.store.getOwnerState(sourceApp.appId, sourceApp.legacyPrimary)
+          : undefined
+        if (sourceOwner?.ownerOpenId) {
+          await this.store.saveOwnerState(
+            {
+              ...(sourceOwner.ownerUnionId
+                ? { expectedOwnerUnionId: sourceOwner.ownerUnionId }
+                : { expectedOwnerOpenId: sourceOwner.ownerOpenId }),
+              ...(sourceOwner.ownerName ? { ownerName: sourceOwner.ownerName } : {}),
+              expectedOwnerAppId: appId,
+              expectedOwnerSetAt: this.now(),
+              copiedFromAppId: sourceApp!.appId
+            },
+            appId,
+            isLegacyPrimary
+          )
+          return
+        }
+      }
+      await this.store.saveOwnerState({}, appId, isLegacyPrimary)
+    })
+    this.emitSnapshot()
+  }
+
+  /** Copies an already-paired Owner identity (union_id + fallback open_id) to an unpaired app. */
+  async copyOwnerFromApp(fromAppId: string, toAppId: string): Promise<void> {
+    await this.store.load()
+    await this.serializeGuard(async () => {
+      if (fromAppId === toAppId) {
+        throw Object.assign(new Error('不能从当前应用自身复制 Owner'), { code: 'invalid_params' })
+      }
+      const fromApp = this.getAppById(fromAppId)
+      const toApp = this.getAppById(toAppId)
+      if (!fromApp || !toApp) {
+        throw Object.assign(new Error('指定的应用配置不存在'), { code: 'invalid_params' })
+      }
+      const sourceOwner = this.store.getOwnerState(fromApp.appId, fromApp.legacyPrimary)
+      if (!sourceOwner.ownerOpenId) {
+        throw Object.assign(new Error('源应用尚未完成 Owner 认主，无法复用'), { code: 'invalid_params' })
+      }
+      await this.store.saveOwnerState(
+        {
+          ...(sourceOwner.ownerUnionId
+            ? { expectedOwnerUnionId: sourceOwner.ownerUnionId }
+            : { expectedOwnerOpenId: sourceOwner.ownerOpenId }),
+          ...(sourceOwner.ownerName ? { ownerName: sourceOwner.ownerName } : {}),
+          expectedOwnerAppId: toApp.appId,
+          expectedOwnerSetAt: this.now(),
+          copiedFromAppId: fromApp.appId
+        },
+        toApp.appId,
+        toApp.legacyPrimary
       )
-    )
+    })
+    this.emitSnapshot()
+  }
+
+  /** Updates the human-friendly Owner display name label for an app. */
+  async updateOwnerName(appId: string, ownerName: string): Promise<void> {
+    await this.store.load()
+    const clean = ownerName.trim().slice(0, 40)
+    await this.serializeGuard(async () => {
+      const app = this.getAppById(appId)
+      if (!app) {
+        throw Object.assign(new Error(`未知的应用: ${appId}`), { code: 'invalid_params' })
+      }
+      const current = this.store.getOwnerState(app.appId, app.legacyPrimary)
+      await this.store.saveOwnerState(
+        { ...current, ownerName: clean || undefined },
+        app.appId,
+        app.legacyPrimary
+      )
+    })
     this.emitSnapshot()
   }
 
@@ -325,38 +534,79 @@ export class BridgeEngine {
    *
    * `completion` is Phase 2: Feishu replies / progress card, context lookup and Bot dispatch.
    */
-  async acceptIncomingMessage(msg: LarkIncomingMessage): Promise<{ completion: Promise<IncomingResult> }> {
+  async acceptIncomingMessage(
+    msg: LarkIncomingMessage,
+    appId?: string
+  ): Promise<{ completion: Promise<IncomingResult> }> {
     await this.store.load()
     const currentNow = this.now()
-
     const settings = this.getSettings()
-    const { defaultRoute, routes } = resolveBotRoutes({
-      targetBot: settings.targetBot,
-      webhookUrl: settings.webhookUrl,
-      botRoutes: settings.botRoutes
-    })
-    const transport = this.getTransport()
-    const conn = this.getConnectionSnapshot()
+    const app = this.getAppById(appId)
     const done = (result: IncomingResult) => ({ completion: Promise.resolve(result) })
+    if (!app) {
+      return done({ handled: false, reason: 'app_not_found' })
+    }
+
+    const effectiveAppId = app.appId
+    const { defaultRoute, routes } = resolveBotRoutes({
+      targetBot: app.targetBot,
+      webhookUrl: app.webhookUrl,
+      botRoutes: app.botRoutes
+    })
+    const allowedChatIds = parseAllowedChatIds(app.allowedChatIds)
+    const transport = this.getTransport(effectiveAppId)
+    let conn = this.getConnectionSnapshot(effectiveAppId)
+
+    // Lazy `bot open_id` lookup: if a group message mentions someone while botOpenId is unknown,
+    // trigger a bounded/throttled refresh before giving up on `@bot` detection.
+    if (
+      msg.chatType === 'group' &&
+      !conn.botOpenId &&
+      msg.mentions.length > 0 &&
+      allowedChatIds.includes(msg.chatId) &&
+      transport?.refreshBotInfo
+    ) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      await Promise.race([
+        transport.refreshBotInfo().catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, LAZY_BOT_INFO_WAIT_MS)
+          const maybeUnref = timer as unknown as { unref?: () => void }
+          maybeUnref.unref?.()
+        })
+      ])
+      if (timer) clearTimeout(timer)
+      conn = this.getConnectionSnapshot(effectiveAppId)
+      if (!conn.botOpenId) {
+        this.log(
+          `[${effectiveAppId || 'default'}] group @mention skipped: bot open_id unknown (status=${
+            conn.botInfoStatus ?? 'idle'
+          }, retries=${conn.botInfoRetryCount ?? 0})`
+        )
+      }
+    }
 
     // Guard evaluation, persistent message_id dedupe and owner-state writes run as ONE serialized
     // step, so concurrent `/pair` attempts never share a stale attempt counter.
     const gate = await this.serializeGuard(async () => {
-      const ownerState = this.store.getOwnerState()
+      const ownerState = this.store.getOwnerState(effectiveAppId, app.legacyPrimary)
       const decision = evaluateIncomingMessage(msg, {
         ownerState,
-        allowedChatIds: parseAllowedChatIds(settings.allowedChatIds),
+        allowedChatIds,
         defaultRoute,
         routes,
         botOpenId: conn.botOpenId,
-        appId: settings.appId,
-        allowGroupPrefixWithoutMention: settings.allowGroupPrefixWithoutMention,
+        appId: effectiveAppId,
+        allowGroupPrefixWithoutMention: app.allowGroupPrefixWithoutMention,
         now: currentNow
       })
       // Ignored messages (e.g. ordinary group chatter delivered via `im:message.group_msg`)
       // are dropped before touching storage.
       if (decision.action === 'ignore') return { decision, ownerState, claimed: false }
-      if (this.store.hasMessageId(msg.messageId) || this.store.hasRequestForMessage(msg.messageId)) {
+      if (
+        this.store.hasMessageId(msg.messageId, effectiveAppId, app.legacyPrimary) ||
+        this.store.hasRequestForMessage(msg.messageId, effectiveAppId, (rec) => this.resolveRecordAppId(rec))
+      ) {
         return { decision, ownerState, claimed: false }
       }
       if (decision.action === 'dispatch') {
@@ -364,7 +614,7 @@ export class BridgeEngine {
         // and is part of the duplicate check above). It commits before this guard step ends, so
         // a concurrent redelivery waits for it instead of being ACKed as a duplicate, and a
         // failed write leaves no claim behind. No intermediate claim can be orphaned by a crash.
-        const accepted = this.buildRequestRecord(msg, decision, settings, ownerState, currentNow)
+        const accepted = this.buildRequestRecord(msg, decision, app, settings, ownerState, currentNow)
         this.preparingRequestIds.add(accepted.record.requestId)
         try {
           await this.store.saveRequest(accepted.record)
@@ -374,19 +624,25 @@ export class BridgeEngine {
         }
         // Long-lived dedupe index (outlives request-history pruning). Best-effort: the committed
         // record already deduplicates redeliveries.
-        await this.store.claimMessageId(msg.messageId, currentNow).catch((err) => {
+        await this.store.claimMessageId(msg.messageId, currentNow, effectiveAppId, app.legacyPrimary).catch((err) => {
           this.log(`dedupe index write failed for message_id=${msg.messageId} (request record dedupes): ${errText(err)}`)
         })
+        // Backfill ownerUnionId once when an upgraded legacy app receives an Owner message with union_id.
+        if (msg.senderUnionId && !ownerState.ownerUnionId && msg.senderOpenId === ownerState.ownerOpenId) {
+          await this.store
+            .saveOwnerState({ ...ownerState, ownerUnionId: msg.senderUnionId }, effectiveAppId, app.legacyPrimary)
+            .catch(() => undefined)
+        }
         return { decision, ownerState, claimed: true, accepted }
       }
       // Claim first, owner state second: if the owner write fails the claim is rolled back, so
       // the redelivered event applies the transition (e.g. a failed /pair attempt) exactly once.
-      const claimed = await this.store.claimMessageId(msg.messageId, currentNow)
+      const claimed = await this.store.claimMessageId(msg.messageId, currentNow, effectiveAppId, app.legacyPrimary)
       if (claimed && (decision.action === 'pair_success' || decision.action === 'reply_only') && decision.nextOwnerState) {
         try {
-          await this.store.saveOwnerState(decision.nextOwnerState)
+          await this.store.saveOwnerState(decision.nextOwnerState, effectiveAppId, app.legacyPrimary)
         } catch (err) {
-          await this.releaseClaim(msg.messageId)
+          await this.releaseClaim(msg.messageId, effectiveAppId, app.legacyPrimary)
           throw err
         }
       }
@@ -415,9 +671,9 @@ export class BridgeEngine {
             })
           }
           this.onNotify?.(
-            'Lark Bot 已完成 Owner 配对',
+            `Lark Bot (${app.targetBot}) 已完成 Owner 配对`,
             decision.via === 'prebound'
-              ? `首次私聊账号与一键创建者一致，已绑定 Owner: ${maskFeishuId(msg.senderOpenId)}`
+              ? `首次私聊账号核对一致，已绑定 Owner: ${maskFeishuId(msg.senderOpenId)}`
               : `已绑定 Owner: ${maskFeishuId(msg.senderOpenId)}`
           )
           return { handled: true, reason: 'pair_success' }
@@ -430,14 +686,14 @@ export class BridgeEngine {
       return {
         completion: (async (): Promise<IncomingResult> => {
           const replyUuid = `guard-${msg.messageId}`.slice(0, 50)
-          const privateTarget = this.ownerDmTargetFor(msg, settings, ownerState)
+          const privateTarget = this.ownerDmTargetFor(msg, app.groupReplyMode, ownerState)
           if (transport && privateTarget) {
             // Owner hints (e.g. empty prompt) stay private in owner-dm mode as well.
-            const card = buildNoticeCard(decision.replyText, { chatId: msg.chatId, domain: settings.domain })
+            const card = buildNoticeCard(decision.replyText, { chatId: msg.chatId, domain: app.domain })
             await this.sendOwnerDmCard(transport, privateTarget, card, replyUuid).catch((err) => {
               this.log(`owner DM notice failed: ${errText(err)}`)
             })
-          } else if (msg.chatType === 'group' && settings.groupReplyMode === 'owner-dm') {
+          } else if (msg.chatType === 'group' && app.groupReplyMode === 'owner-dm') {
             // Private mode never replies in the group: rejections without a private Owner target
             // (non-owner @bot, unpaired bridge, ...) are dropped silently.
             this.log(`owner-dm mode: suppressed group reply (${decision.reason}) for message_id=${msg.messageId}`)
@@ -461,6 +717,7 @@ export class BridgeEngine {
     await this.store
       .upsertBinding({
         conversationKey: conv.conversationKey,
+        appId: effectiveAppId || undefined,
         tenantAppScope: conv.tenantAppScope,
         chatId: msg.chatId,
         chatType: msg.chatType,
@@ -474,9 +731,16 @@ export class BridgeEngine {
       .catch((err) => this.log(`binding update failed for ${requestId}: ${errText(err)}`))
     this.emitSnapshot()
 
-    const completion = this.prepareAndDispatch({ msg, decision, record, transport, timeoutMs, conv, currentNow }).finally(
-      () => this.preparingRequestIds.delete(requestId)
-    )
+    const completion = this.prepareAndDispatch({
+      msg,
+      decision,
+      record,
+      app,
+      transport,
+      timeoutMs,
+      conv,
+      currentNow
+    }).finally(() => this.preparingRequestIds.delete(requestId))
     return { completion }
   }
 
@@ -484,6 +748,7 @@ export class BridgeEngine {
   private buildRequestRecord(
     msg: LarkIncomingMessage,
     decision: DispatchDecision,
+    app: BridgeAppConfig,
     settings: BridgeSettings,
     ownerState: OwnerPairingState,
     currentNow: number
@@ -491,8 +756,8 @@ export class BridgeEngine {
     const targetBot = decision.targetBot
     const timeoutMs = Math.max(5, settings.requestTimeoutSec) * 1000
     const conv = buildConversationKey({
-      domain: settings.domain,
-      appId: settings.appId,
+      domain: app.domain,
+      appId: app.appId,
       targetBot,
       chatId: msg.chatId,
       chatType: msg.chatType,
@@ -502,6 +767,7 @@ export class BridgeEngine {
     })
     const record: BridgeRequestRecord = {
       requestId: `req_${randomUUID()}`,
+      appId: app.appId || undefined,
       messageId: msg.messageId,
       chatId: msg.chatId,
       chatType: msg.chatType,
@@ -518,7 +784,7 @@ export class BridgeEngine {
       targetBot,
       status: 'received',
       // Group requests in `owner-dm` mode are answered privately in the Owner DM.
-      ownerDm: this.ownerDmTargetFor(msg, settings, ownerState),
+      ownerDm: this.ownerDmTargetFor(msg, app.groupReplyMode, ownerState),
       progressHistory: [],
       createdAt: currentNow,
       updatedAt: currentNow,
@@ -534,12 +800,13 @@ export class BridgeEngine {
     msg: LarkIncomingMessage
     decision: DispatchDecision
     record: BridgeRequestRecord
+    app: BridgeAppConfig
     transport: LarkTransport | null
     timeoutMs: number
     conv: { conversationKey: string }
     currentNow: number
   }): Promise<IncomingResult> {
-    const { msg, decision, record, transport, timeoutMs, conv, currentNow } = input
+    const { msg, decision, record, app, transport, timeoutMs, conv, currentNow } = input
     const { requestId, targetBot, ownerDm } = record
 
     // Feishu acknowledgement. In-place: OnIt reaction + progress card replied to the message
@@ -585,7 +852,7 @@ export class BridgeEngine {
       const context = await buildMessageContext({
         transport,
         msg,
-        ownerOpenId: this.store.getOwnerState().ownerOpenId,
+        ownerOpenId: this.store.getOwnerState(app.appId, app.legacyPrimary).ownerOpenId,
         log: this.log
       })
       promptForBot = composePromptWithContext(decision.promptText, context, msg.messageType === 'merge_forward')
@@ -662,8 +929,8 @@ export class BridgeEngine {
     return !current || Boolean(current.outcome) || current.status === 'posted'
   }
 
-  private async releaseClaim(messageId: string): Promise<void> {
-    await this.store.releaseMessageId(messageId).catch((err) => {
+  private async releaseClaim(messageId: string, appId?: string, isLegacyPrimary?: boolean): Promise<void> {
+    await this.store.releaseMessageId(messageId, appId, isLegacyPrimary).catch((err) => {
       this.log(`dedupe claim rollback failed for message_id=${messageId}: ${errText(err)}`)
     })
   }
@@ -690,7 +957,8 @@ export class BridgeEngine {
         updatedAt: at
       }))
 
-      const transport = this.getTransport()
+      const ownerApp = this.getStrictAppForId(this.resolveRecordAppId(existing))
+      const transport = ownerApp ? this.getTransport(ownerApp.appId) : null
       if (updated?.progressMessageId && transport) {
         const card = this.buildCard(updated, { stage: 'processing', progressHistory: updated.progressHistory })
         await transport.patchCard(updated.progressMessageId, card).catch((err) => {
@@ -730,11 +998,12 @@ export class BridgeEngine {
    * Re-attempts Feishu delivery of terminal results that could not be posted earlier (transport
    * offline, e.g. a timeout recovered during startup before connecting, or every send failed).
    */
-  async flushPendingDeliveries(): Promise<string[]> {
+  async flushPendingDeliveries(targetAppId?: string): Promise<string[]> {
     await this.store.load()
     const delivered: string[] = []
     for (const req of this.store.listAllRequests()) {
       if (!req.outcome || req.status === 'posted') continue
+      if (targetAppId && this.resolveRecordAppId(req) !== targetAppId) continue
       const res = await this.withRequestLock(req.requestId, async () => {
         const current = this.store.getRequest(req.requestId)
         if (!current?.outcome || current.status === 'posted') return null
@@ -753,7 +1022,16 @@ export class BridgeEngine {
    */
   async handleBotNotify(input: { conversationKey: string; text: string }): Promise<CallbackOutcome> {
     await this.store.load()
-    const binding = this.store.getBinding(input.conversationKey)
+    let binding = this.store.getBinding(input.conversationKey)
+    if (!binding && input.conversationKey.startsWith('oc_')) {
+      const primary = this.getPrimaryApp()
+      if (primary?.legacyPrimary) {
+        binding = this.store.findBindingByLegacyChatId(
+          input.conversationKey,
+          (candidate) => this.resolveBindingAppId(candidate) === primary.appId
+        )
+      }
+    }
     if (!binding) {
       return {
         ok: false,
@@ -762,19 +1040,27 @@ export class BridgeEngine {
           'Unknown conversation_key: no Feishu conversation is bound to it. Use the conversation_key from a Feishu webhook payload.'
       }
     }
+    const app = this.getStrictAppForId(this.resolveBindingAppId(binding))
+    if (!app) {
+      return {
+        ok: false,
+        code: 'forbidden',
+        message: 'This conversation belongs to a removed or unconfigured Feishu app and can no longer be messaged.'
+      }
+    }
     // Group conversations are always notified in their original group thread, regardless of
     // groupReplyMode (owner-dm only governs request cards and late results).
-    const decision = this.evaluateNotifyTarget(binding)
+    const decision = this.evaluateNotifyTarget(binding, app)
     if (!decision.allowed) {
       this.log(`notify rejected (${decision.reason}) for ${binding.targetBot} ${binding.chatType} conversation`)
       return { ok: false, code: 'forbidden', message: decision.message }
     }
-    const transport = this.getTransport()
+    const transport = this.getTransport(app.appId)
     if (!transport) {
       return {
         ok: false,
         code: 'unavailable',
-        message: 'Feishu transport is not connected; reconnect the Lark Bot bridge in Orca and retry.'
+        message: `Feishu transport for ${app.targetBot} is not connected; reconnect the Lark Bot bridge in Orca and retry.`
       }
     }
 
@@ -801,6 +1087,7 @@ export class BridgeEngine {
     const at = this.now()
     await this.store.saveRequest({
       requestId: notifyId,
+      appId: app.appId || undefined,
       kind: 'notify',
       messageId: binding.lastMessageId,
       chatId: binding.chatId,
@@ -848,25 +1135,31 @@ export class BridgeEngine {
   }
 
   private evaluateNotifyTarget(
-    target: Pick<ConversationBinding, 'chatId' | 'chatType' | 'tenantAppScope'>
+    target: Pick<ConversationBinding, 'chatId' | 'chatType' | 'tenantAppScope'>,
+    app: BridgeAppConfig
   ): NotifyTargetDecision {
-    const settings = this.getSettings()
     return evaluateNotifyTarget(target, {
-      ownerState: this.store.getOwnerState(),
-      allowedChatIds: parseAllowedChatIds(settings.allowedChatIds),
-      appScope: buildAppScope(settings.domain, settings.appId)
+      ownerState: this.store.getOwnerState(app.appId, app.legacyPrimary),
+      allowedChatIds: parseAllowedChatIds(app.allowedChatIds),
+      appScope: buildAppScope(app.domain, app.appId),
+      legacyPrimary: app.legacyPrimary
     })
   }
 
   /** Late-result guard for owner-DM requests: same app, and the recorded Owner is still the paired Owner. */
   private evaluateOwnerDmTarget(
     ownerDm: NonNullable<BridgeRequestRecord['ownerDm']>,
-    tenantAppScope: string
+    tenantAppScope: string,
+    app: BridgeAppConfig
   ): NotifyTargetDecision {
-    const settings = this.getSettings()
-    const owner = this.store.getOwnerState()
-    const appScope = buildAppScope(settings.domain, settings.appId)
-    if (tenantAppScope !== appScope && !tenantAppScope.startsWith(`${appScope}|`)) {
+    const owner = this.store.getOwnerState(app.appId, app.legacyPrimary)
+    const appScope = buildAppScope(app.domain, app.appId)
+    const scopeMatches =
+      tenantAppScope === appScope ||
+      tenantAppScope.startsWith(`${appScope}|`) ||
+      (Boolean(app.legacyPrimary) &&
+        (tenantAppScope.includes('|local-app|') || tenantAppScope.endsWith('|local-app')))
+    if (!scopeMatches) {
       return {
         allowed: false,
         reason: 'app_changed',
@@ -932,23 +1225,31 @@ export class BridgeEngine {
         message: `A late result for request ${requestId} is already being delivered.`
       }
     }
-    const transport = this.getTransport()
+    const resolvedAppId = this.resolveRecordAppId(existing)
+    const app = this.getStrictAppForId(resolvedAppId)
+    if (!app) {
+      return {
+        ok: false,
+        code: 'forbidden',
+        message: `Request ${requestId} timed out and its originating Feishu app is no longer configured.`
+      }
+    }
+    const transport = this.getTransport(app.appId)
     if (!transport) {
       return {
         ok: false,
         code: 'unavailable',
-        message: `Request ${requestId} timed out and the Feishu transport is not connected, so the late result was not delivered; retry after reconnecting.`
+        message: `Request ${requestId} timed out and the Feishu transport for ${app.targetBot} is not connected, so the late result was not delivered; retry after reconnecting.`
       }
     }
-    const settings = this.getSettings()
     const tenantAppScope =
       this.store.getBinding(existing.conversationKey)?.tenantAppScope ??
-      buildAppScope(settings.domain, settings.appId)
+      buildAppScope(app.domain, app.appId)
     // Owner-DM requests (group trigger in owner-dm mode) must stay private: the late result goes
     // to the Owner's DM, never the source group, and only while that Owner is still paired.
     const decision = existing.ownerDm
-      ? this.evaluateOwnerDmTarget(existing.ownerDm, tenantAppScope)
-      : this.evaluateNotifyTarget({ chatId: existing.chatId, chatType: existing.chatType, tenantAppScope })
+      ? this.evaluateOwnerDmTarget(existing.ownerDm, tenantAppScope, app)
+      : this.evaluateNotifyTarget({ chatId: existing.chatId, chatType: existing.chatType, tenantAppScope }, app)
     if (!decision.allowed) {
       this.log(`late ${outcome} for ${requestId} rejected (${decision.reason})`)
       return {
@@ -1069,10 +1370,10 @@ export class BridgeEngine {
   /** Owner-DM destination for a group message sent by the Owner while `groupReplyMode` is `owner-dm`. */
   private ownerDmTargetFor(
     msg: LarkIncomingMessage,
-    settings: BridgeSettings,
+    groupReplyMode: BridgeAppConfig['groupReplyMode'],
     ownerState: OwnerPairingState
   ): BridgeRequestRecord['ownerDm'] {
-    if (msg.chatType !== 'group' || settings.groupReplyMode !== 'owner-dm') return undefined
+    if (msg.chatType !== 'group' || groupReplyMode !== 'owner-dm') return undefined
     if (!ownerState.ownerOpenId || msg.senderOpenId !== ownerState.ownerOpenId) return undefined
     return { chatId: ownerState.ownerDmChatId, openId: ownerState.ownerOpenId }
   }
@@ -1082,12 +1383,14 @@ export class BridgeEngine {
     record: BridgeRequestRecord,
     params: Omit<BuildProgressCardParams, 'botName' | 'requestId' | 'promptPreview' | 'source'>
   ): Record<string, unknown> {
+    const app = this.getStrictAppForId(this.resolveRecordAppId(record))
+    const domain = app?.domain ?? this.getSettings().domain
     return buildStageCard({
       ...params,
       botName: record.targetBot,
       requestId: record.requestId,
       promptPreview: record.promptText,
-      source: record.ownerDm ? { chatId: record.chatId, domain: this.getSettings().domain } : undefined
+      source: record.ownerDm ? { chatId: record.chatId, domain } : undefined
     })
   }
 
@@ -1173,7 +1476,8 @@ export class BridgeEngine {
    */
   private async deliverTerminal(staged: BridgeRequestRecord): Promise<CallbackOutcome> {
     const outcome = staged.outcome!
-    const transport = this.getTransport()
+    const app = this.getStrictAppForId(this.resolveRecordAppId(staged))
+    const transport = app ? this.getTransport(app.appId) : null
     if (!transport) {
       return this.recordDeliveryFailure(staged, 'Feishu transport not connected')
     }

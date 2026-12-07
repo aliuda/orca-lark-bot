@@ -1,4 +1,6 @@
+import type { BotInfoStatus } from './types'
 import type {
+  LarkBotInfo,
   LarkIncomingMessage,
   LarkMessageHandler,
   LarkMessageItem,
@@ -74,21 +76,81 @@ export class MockLarkTransport implements LarkTransport {
 
   private onMessage?: LarkMessageHandler
   private onStatus?: LarkStatusHandler
+  private onRefreshBotInfo?: (options?: { force?: boolean }) => Promise<LarkBotInfo>
   private seq = 0
   private status: LarkTransportStatus
 
-  constructor(options?: { botOpenId?: string; botName?: string }) {
+  constructor(options?: {
+    botOpenId?: string
+    botName?: string
+    botInfoStatus?: BotInfoStatus
+    botInfoError?: string
+    botInfoRetryCount?: number
+    onRefreshBotInfo?: (options?: { force?: boolean }) => Promise<LarkBotInfo>
+  }) {
+    const botOpenId = options && 'botOpenId' in options ? options.botOpenId : 'ou_bot_demo'
+    this.onRefreshBotInfo = options?.onRefreshBotInfo
     this.status = {
       state: 'offline',
       since: Date.now(),
       transportKind: 'mock',
-      botOpenId: options?.botOpenId ?? 'ou_bot_demo',
-      botName: options?.botName ?? 'MyBot'
+      botOpenId,
+      botName: options?.botName ?? 'MyBot',
+      botInfoStatus: options?.botInfoStatus ?? (botOpenId ? 'ok' : 'idle'),
+      botInfoError: options?.botInfoError,
+      botInfoRetryCount: options?.botInfoRetryCount ?? 0
     }
   }
 
   getStatus(): LarkTransportStatus {
     return { ...this.status }
+  }
+
+  async refreshBotInfo(options?: { force?: boolean }): Promise<LarkBotInfo> {
+    if (!this.onRefreshBotInfo) {
+      return { openId: this.status.botOpenId, appName: this.status.botName }
+    }
+    const at = Date.now()
+    try {
+      const info = await this.onRefreshBotInfo(options)
+      if (!info.openId) {
+        throw new Error('bot/v3/info returned empty open_id')
+      }
+      this.status = {
+        ...this.status,
+        botOpenId: info.openId,
+        botName: info.appName ?? this.status.botName,
+        botInfoStatus: 'ok',
+        botInfoError: undefined,
+        botInfoLastAttemptAt: at,
+        botInfoRetryCount: 0
+      }
+      this.onStatus?.(this.getStatus())
+      return info
+    } catch (err) {
+      const count = this.status.botInfoRetryCount + 1
+      this.status = {
+        ...this.status,
+        botInfoStatus: count >= 5 ? 'error' : 'retrying',
+        botInfoError: err instanceof Error ? err.message : String(err),
+        botInfoLastAttemptAt: at,
+        botInfoRetryCount: count
+      }
+      this.onStatus?.(this.getStatus())
+      return { openId: this.status.botOpenId, appName: this.status.botName }
+    }
+  }
+
+  simulateBotInfoUpdate(
+    patch: Partial<
+      Pick<
+        LarkTransportStatus,
+        'botOpenId' | 'botName' | 'botInfoStatus' | 'botInfoError' | 'botInfoLastAttemptAt' | 'botInfoRetryCount'
+      >
+    >
+  ): void {
+    this.status = { ...this.status, ...patch }
+    this.onStatus?.(this.getStatus())
   }
 
   async start(onMessage: LarkMessageHandler, onStatus?: LarkStatusHandler): Promise<void> {

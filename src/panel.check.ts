@@ -2,7 +2,8 @@
 // `autoConnect: false` keeps offline checks deterministic without dialing open.feishu.cn.
 import { defineCheck } from 'orca/testing'
 import { STORAGE_KEYS } from './store'
-import { SECRET_APP_SECRET } from './worker'
+import type { BridgeSnapshot } from './types'
+import { appSecretKey, SECRET_APP_SECRET } from './worker'
 
 const NOW = Date.now()
 
@@ -146,6 +147,346 @@ export default defineCheck({
           deadlineAt: NOW - 30_000
         }
       ]
+    }
+  },
+  multi_app_overview: {
+    settings: {
+      autoConnect: false,
+      appId: 'cli_primary_bot_01',
+      domain: 'https://open.feishu.cn',
+      targetBot: '主理人',
+      webhookUrl: 'https://hooks.example.test/primary',
+      allowedChatIds: 'oc_orca_hq'
+    },
+    secrets: {
+      [SECRET_APP_SECRET]: 'example_placeholder_secret_1',
+      [appSecretKey('cli_primary_bot_01')]: 'example_placeholder_secret_1',
+      [appSecretKey('cli_dev_bot_02')]: 'example_placeholder_secret_2',
+      [appSecretKey('cli_codex_bot_03')]: 'example_placeholder_secret_3'
+    },
+    storage: {
+      [STORAGE_KEYS.apps]: [
+        {
+          appId: 'cli_primary_bot_01',
+          domain: 'https://open.feishu.cn',
+          targetBot: '主理人',
+          webhookUrl: 'https://hooks.example.test/primary',
+          botRoutes: '',
+          allowedChatIds: 'oc_orca_hq',
+          allowGroupPrefixWithoutMention: false,
+          groupReplyMode: 'in-place',
+          enabled: true,
+          legacyPrimary: true,
+          createdAt: NOW - 86_400_000,
+          updatedAt: NOW - 3_600_000
+        },
+        {
+          appId: 'cli_dev_bot_02',
+          domain: 'https://open.feishu.cn',
+          targetBot: '研发专家',
+          webhookUrl: 'https://hooks.example.test/dev',
+          botRoutes: '',
+          allowedChatIds: 'oc_orca_hq, oc_dev_room',
+          allowGroupPrefixWithoutMention: false,
+          groupReplyMode: 'in-place',
+          enabled: true,
+          createdAt: NOW - 7_200_000,
+          updatedAt: NOW - 1_800_000
+        },
+        {
+          appId: 'cli_codex_bot_03',
+          domain: 'https://open.feishu.cn',
+          targetBot: 'Codex',
+          webhookUrl: '',
+          botRoutes: '',
+          allowedChatIds: 'oc_orca_hq',
+          allowGroupPrefixWithoutMention: false,
+          groupReplyMode: 'in-place',
+          enabled: true,
+          createdAt: NOW - 600_000,
+          updatedAt: NOW - 600_000
+        }
+      ],
+      [STORAGE_KEYS.owner]: {
+        ownerOpenId: 'ou_example_owner_01',
+        ownerDmChatId: 'oc_example_dm_01',
+        ownerUnionId: 'on_example_union',
+        ownerName: 'Owner',
+        pairedAt: NOW - 7_200_000
+      },
+      [STORAGE_KEYS.owners]: {
+        cli_dev_bot_02: {
+          expectedOwnerUnionId: 'on_example_union',
+          expectedOwnerAppId: 'cli_dev_bot_02',
+          copiedFromAppId: 'cli_primary_bot_01',
+          ownerName: 'Owner',
+          expectedOwnerSetAt: NOW - 300_000
+        },
+        cli_codex_bot_03: {}
+      },
+      [STORAGE_KEYS.setup]: { mcpLastSeenAt: NOW - 30_000 },
+      [STORAGE_KEYS.requests]: [
+        {
+          requestId: 'req_multi_1',
+          appId: 'cli_primary_bot_01',
+          messageId: 'om_m1',
+          chatId: 'oc_example_dm_01',
+          chatType: 'p2p',
+          conversationKey: 'conv_primary_dm',
+          senderOpenId: 'ou_example_owner_01',
+          senderName: 'Owner',
+          rawText: '同步今日待办优先级',
+          promptText: '同步今日待办优先级',
+          targetBot: '主理人',
+          status: 'posted',
+          outcome: 'completed',
+          progressHistory: [],
+          finalAnswer: '已整理 3 项优先事项与对应责任人。',
+          createdAt: NOW - 240_000,
+          updatedAt: NOW - 200_000,
+          deadlineAt: NOW + 360_000
+        },
+        {
+          requestId: 'req_multi_2',
+          appId: 'cli_dev_bot_02',
+          messageId: 'om_m2',
+          chatId: 'oc_orca_hq',
+          chatType: 'group',
+          threadId: 'omt_dev_1',
+          conversationKey: 'conv_dev_group',
+          senderOpenId: 'ou_example_owner_02',
+          senderName: 'Owner',
+          rawText: '@研发专家 检查 multi-bot PR 单测覆盖率',
+          promptText: '检查 multi-bot PR 单测覆盖率',
+          targetBot: '研发专家',
+          status: 'dispatched',
+          progressHistory: [{ at: NOW - 30_000, stage: 'Testing', text: '正在执行回归测试…' }],
+          createdAt: NOW - 60_000,
+          updatedAt: NOW - 30_000,
+          deadlineAt: NOW + 540_000
+        },
+        {
+          requestId: 'ntf_multi_3',
+          appId: 'cli_primary_bot_01',
+          kind: 'notify',
+          messageId: 'om_m1',
+          chatId: 'oc_orca_hq',
+          chatType: 'group',
+          conversationKey: 'conv_hq_notify',
+          senderOpenId: '',
+          senderName: '主理人',
+          rawText: '自动化巡检完成：7 个 Bot 状态健康。',
+          promptText: '自动化巡检完成：7 个 Bot 状态健康。',
+          targetBot: '主理人',
+          status: 'posted',
+          outcome: 'completed',
+          progressHistory: [],
+          createdAt: NOW - 15_000,
+          updatedAt: NOW - 15_000,
+          postedAt: NOW - 15_000,
+          deadlineAt: NOW - 15_000
+        }
+      ]
+    }
+  },
+  multi_app_live_demo: {
+    requests: {
+      'bridge.getSnapshot': (): BridgeSnapshot => {
+        const primaryConn = {
+          state: 'connected' as const,
+          since: NOW - 3_600_000,
+          lastEventAt: NOW - 15_000,
+          transportKind: 'direct' as const,
+          callbackUrl: 'http://127.0.0.1:41937',
+          botOpenId: 'ou_…bot1',
+          botName: '主理人',
+          botInfoStatus: 'ok' as const,
+          botInfoLastAttemptAt: NOW - 3_600_000,
+          botInfoRetryCount: 0
+        }
+        const primaryOwner = {
+          ownerOpenId: 'ou_…own1',
+          ownerDmChatId: 'oc_…dm01',
+          ownerUnionId: 'on_…un01',
+          ownerName: 'Owner',
+          pairedAt: NOW - 7_200_000
+        }
+        return {
+          apps: [
+            {
+              appId: 'cli_primary_bot_01',
+              domain: 'https://open.feishu.cn',
+              targetBot: '主理人',
+              enabled: true,
+              legacyPrimary: true,
+              hasAppSecret: true,
+              webhookConfigured: true,
+              webhookUrlPreview: 'https://hooks.orca.test/…',
+              routes: [
+                {
+                  name: '主理人',
+                  webhookConfigured: true,
+                  webhookUrlPreview: 'https://hooks.orca.test/…',
+                  isDefault: true
+                }
+              ],
+              allowedChatIds: ['oc_orca_hq'],
+              allowGroupPrefixWithoutMention: false,
+              groupReplyMode: 'in-place',
+              connection: primaryConn,
+              ownerPairing: primaryOwner,
+              stats: { totalRequests: 12, inFlight: 0, completed: 12, failedOrTimeout: 0, notifications: 3 }
+            },
+            {
+              appId: 'cli_dev_bot_02',
+              domain: 'https://open.feishu.cn',
+              targetBot: '研发专家',
+              enabled: true,
+              hasAppSecret: true,
+              webhookConfigured: true,
+              webhookUrlPreview: 'https://hooks.orca.test/…',
+              routes: [
+                {
+                  name: '研发专家',
+                  webhookConfigured: true,
+                  webhookUrlPreview: 'https://hooks.orca.test/…',
+                  isDefault: true
+                }
+              ],
+              allowedChatIds: ['oc_orca_hq', 'oc_dev_room'],
+              allowGroupPrefixWithoutMention: false,
+              groupReplyMode: 'in-place',
+              connection: {
+                state: 'connected',
+                since: NOW - 1_200_000,
+                transportKind: 'direct',
+                callbackUrl: 'http://127.0.0.1:41937',
+                botInfoStatus: 'retrying',
+                botInfoError: 'bot/v3/info timeout after 5000ms',
+                botInfoLastAttemptAt: NOW - 12_000,
+                botInfoRetryCount: 2
+              },
+              ownerPairing: {
+                expectedOwnerUnionId: 'on_…un01',
+                expectedOwnerAppId: 'cli_dev_bot_02',
+                copiedFromAppId: 'cli_primary_bot_01',
+                ownerName: 'Owner',
+                expectedOwnerSetAt: NOW - 300_000
+              },
+              stats: { totalRequests: 5, inFlight: 1, completed: 4, failedOrTimeout: 0, notifications: 1 }
+            },
+            {
+              appId: 'cli_codex_bot_03',
+              domain: 'https://open.feishu.cn',
+              targetBot: 'Codex',
+              enabled: true,
+              hasAppSecret: true,
+              webhookConfigured: false,
+              webhookUrlPreview: '',
+              routes: [{ name: 'Codex', webhookConfigured: false, webhookUrlPreview: '', isDefault: true }],
+              allowedChatIds: ['oc_orca_hq'],
+              allowGroupPrefixWithoutMention: false,
+              groupReplyMode: 'in-place',
+              connection: {
+                state: 'offline',
+                since: NOW - 600_000,
+                transportKind: 'direct',
+                botInfoStatus: 'idle',
+                botInfoRetryCount: 0
+              },
+              ownerPairing: {},
+              stats: { totalRequests: 0, inFlight: 0, completed: 0, failedOrTimeout: 0, notifications: 0 }
+            }
+          ],
+          connection: primaryConn,
+          targetBot: '主理人',
+          appId: 'cli_primary_bot_01',
+          domain: 'https://open.feishu.cn',
+          hasAppSecret: true,
+          webhookConfigured: true,
+          webhookUrlPreview: 'https://hooks.orca.test/…',
+          routes: [
+            {
+              name: '主理人',
+              webhookConfigured: true,
+              webhookUrlPreview: 'https://hooks.orca.test/…',
+              isDefault: true
+            }
+          ],
+          allowedChatIds: ['oc_orca_hq'],
+          requestTimeoutSec: 600,
+          allowGroupPrefixWithoutMention: false,
+          groupReplyMode: 'in-place',
+          ownerPairing: primaryOwner,
+          registration: { state: 'idle' },
+          setup: {
+            pluginDir: '/Users/dev/Library/Application Support/Orca/plugins/lark-bot-bridge',
+            mcpBridgePath: '/Users/dev/Library/Application Support/Orca/plugins/lark-bot-bridge/scripts/mcp-bridge.mjs',
+            pluginDirSource: 'module',
+            mcpLastSeenAt: NOW - 20_000
+          },
+          recentRequests: [
+            {
+              requestId: 'req_demo_1',
+              appId: 'cli_primary_bot_01',
+              kind: 'request',
+              messageId: 'om_demo_1',
+              chatId: 'oc_…dm01',
+              chatType: 'p2p',
+              conversationKey: 'conv_demo_primary',
+              targetBot: '主理人',
+              senderName: 'Owner',
+              status: 'posted',
+              outcome: 'completed',
+              promptSummary: '同步今日待办优先级',
+              answerPreview: '已整理 3 项优先事项与对应责任人。',
+              createdAt: NOW - 180_000,
+              updatedAt: NOW - 150_000
+            },
+            {
+              requestId: 'req_demo_2',
+              appId: 'cli_dev_bot_02',
+              kind: 'request',
+              messageId: 'om_demo_2',
+              chatId: 'oc_orca_hq',
+              chatType: 'group',
+              threadId: 'omt_demo_2',
+              conversationKey: 'conv_demo_dev',
+              targetBot: '研发专家',
+              senderName: 'Owner',
+              status: 'dispatched',
+              promptSummary: '检查 multi-app PR 单测覆盖率',
+              createdAt: NOW - 60_000,
+              updatedAt: NOW - 30_000
+            },
+            {
+              requestId: 'ntf_demo_3',
+              appId: 'cli_primary_bot_01',
+              kind: 'notify',
+              messageId: 'om_demo_3',
+              chatId: 'oc_orca_hq',
+              chatType: 'group',
+              conversationKey: 'conv_demo_notify',
+              targetBot: '主理人',
+              senderName: '主理人',
+              status: 'posted',
+              outcome: 'completed',
+              promptSummary: '自动化巡检完成：各 Bot 桥接通道健康。',
+              createdAt: NOW - 15_000,
+              updatedAt: NOW - 15_000
+            }
+          ],
+          stats: {
+            totalRequests: 17,
+            inFlight: 1,
+            completed: 16,
+            failedOrTimeout: 0,
+            notifications: 4,
+            dedupedMessages: 42,
+            bindingsCount: 8
+          }
+        }
+      }
     }
   }
 })

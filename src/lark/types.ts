@@ -1,4 +1,4 @@
-import type { ConnectionState, FeishuChatType } from '../types'
+import type { BotInfoStatus, ConnectionState, FeishuChatType } from '../types'
 
 export interface LarkMention {
   key: string
@@ -15,6 +15,7 @@ export interface LarkIncomingMessage {
   parentId?: string
   threadId?: string
   senderOpenId: string
+  senderUnionId?: string
   senderType: string
   senderName?: string
   messageType: string
@@ -65,6 +66,10 @@ export interface LarkTransportStatus {
   transportKind: 'none' | 'direct' | 'node-sdk' | 'mock'
   botOpenId?: string
   botName?: string
+  botInfoStatus: BotInfoStatus
+  botInfoError?: string
+  botInfoLastAttemptAt?: number
+  botInfoRetryCount: number
 }
 
 /** Reply idempotency uuid for the non-thread fallback attempt, kept within Feishu's 50-char cap. */
@@ -93,6 +98,8 @@ export interface LarkTransport {
   start(onMessage: LarkMessageHandler, onStatus?: LarkStatusHandler): Promise<void>
   stop(): Promise<void>
   getStatus(): LarkTransportStatus
+  /** Triggers an immediate or throttled `bot/v3/info` fetch to resolve `botOpenId`. */
+  refreshBotInfo?(options?: { force?: boolean }): Promise<LarkBotInfo>
   addReaction(messageId: string, emojiType: string): Promise<string | null>
   deleteReaction(messageId: string, reactionId: string): Promise<void>
   replyCard(params: {

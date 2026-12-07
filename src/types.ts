@@ -54,6 +54,25 @@ export type ConnectionState =
   | 'connected'
   | 'error'
 
+export type BotInfoStatus = 'idle' | 'retrying' | 'ok' | 'error'
+
+export interface BridgeAppConfig {
+  appId: string
+  domain: string
+  targetBot: string
+  webhookUrl: string
+  botRoutes: string
+  allowedChatIds: string
+  allowGroupPrefixWithoutMention: boolean
+  groupReplyMode: GroupReplyMode
+  enabled: boolean
+  /** True for the primary app auto-migrated from legacy single-app settings. */
+  legacyPrimary?: boolean
+  label?: string
+  createdAt: number
+  updatedAt: number
+}
+
 export interface BridgeSettings {
   appId: string
   domain: string
@@ -91,6 +110,8 @@ export interface ProgressEntry {
 
 export interface BridgeRequestRecord {
   requestId: string
+  /** Owning Feishu App ID in multi-app deployments (absent on legacy records -> primary app). */
+  appId?: string
   /** Absent on records persisted before proactive notify existed; treated as `request`. */
   kind?: BridgeRecordKind
   messageId: string
@@ -130,6 +151,7 @@ export interface BridgeRequestRecord {
 
 export interface ConversationBinding {
   conversationKey: string
+  appId?: string
   tenantAppScope: string
   chatId: string
   chatType: FeishuChatType
@@ -152,6 +174,8 @@ export interface PendingPairingCode {
 export interface OwnerPairingState {
   ownerOpenId?: string
   ownerDmChatId?: string
+  ownerUnionId?: string
+  ownerName?: string
   pairedAt?: number
   pendingCode?: PendingPairingCode
   /**
@@ -159,11 +183,15 @@ export interface OwnerPairingState {
    * becomes `ownerOpenId` when the first DM sender of the same app is exactly this open_id.
    */
   expectedOwnerOpenId?: string
+  /** Tenant-wide union_id reused from an already-paired app; verified on first DM. */
+  expectedOwnerUnionId?: string
   /** App the expectation belongs to; ignored for any other configured app. */
   expectedOwnerAppId?: string
   expectedOwnerSetAt?: number
   /** Last time a different account DMed the bot while the expectation was pending. */
   expectedOwnerMismatchAt?: number
+  /** App ID from which the Owner expectation/identity was copied. */
+  copiedFromAppId?: string
 }
 
 export type AppRegistrationState = 'idle' | 'waiting' | 'succeeded' | 'failed' | 'cancelled'
@@ -178,6 +206,10 @@ export interface AppRegistrationSnapshot {
   brand?: 'feishu' | 'lark'
   /** Created App ID (succeeded). */
   appId?: string
+  /** Existing app being replaced when `replaceAppId` was requested. */
+  targetAppId?: string
+  /** Target Orca Bot associated with an add/replace registration attempt. */
+  targetBot?: string
   /** Whether the creator's open_id was returned and stored as the expected Owner. */
   ownerPrebound?: boolean
   /** Pre-filled link to add missing scopes/events to the created app. */
@@ -220,10 +252,15 @@ export interface ConnectionSnapshot {
   runtimeFilePath?: string
   botOpenId?: string
   botName?: string
+  botInfoStatus: BotInfoStatus
+  botInfoError?: string
+  botInfoLastAttemptAt?: number
+  botInfoRetryCount: number
 }
 
 export interface RequestSummary {
   requestId: string
+  appId?: string
   kind: BridgeRecordKind
   messageId: string
   chatId: string
@@ -255,7 +292,33 @@ export interface BridgeStats {
   bindingsCount: number
 }
 
+export interface BridgeAppSnapshot {
+  appId: string
+  label?: string
+  domain: string
+  targetBot: string
+  enabled: boolean
+  legacyPrimary?: boolean
+  hasAppSecret: boolean
+  webhookConfigured: boolean
+  webhookUrlPreview: string
+  routes: BotRouteSummary[]
+  allowedChatIds: string[]
+  allowGroupPrefixWithoutMention: boolean
+  groupReplyMode: GroupReplyMode
+  connection: ConnectionSnapshot
+  ownerPairing: OwnerPairingState
+  stats: {
+    totalRequests: number
+    inFlight: number
+    completed: number
+    failedOrTimeout: number
+    notifications: number
+  }
+}
+
 export interface BridgeSnapshot {
+  apps: BridgeAppSnapshot[]
   connection: ConnectionSnapshot
   targetBot: string
   appId: string

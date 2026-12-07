@@ -2,7 +2,7 @@
 // two steps a plugin cannot do itself (give the Bot the MCP tool, create the webhook automation),
 // and the setup checklist. Pure functions: no Node built-ins, so the components panel can import it.
 
-import type { BridgeSnapshot } from './types'
+import type { BridgeAppSnapshot, BridgeSnapshot, SetupSnapshot } from './types'
 
 export const MCP_TOOL_NAME = 'lark-bridge'
 export const PLUGIN_DIR_PLACEHOLDER = '<PLUGIN_DIR>'
@@ -59,47 +59,57 @@ export interface SetupStep {
   hint: string
 }
 
-export function buildSetupChecklist(snap: BridgeSnapshot): SetupStep[] {
-  const credentialsDone = Boolean(snap.appId && snap.hasAppSecret)
-  const state = snap.connection.state
-  const owner = snap.ownerPairing
+export function buildAppSetupChecklist(
+  app: Pick<
+    BridgeAppSnapshot,
+    'appId' | 'hasAppSecret' | 'connection' | 'webhookConfigured' | 'webhookUrlPreview' | 'ownerPairing'
+  >,
+  setup: Pick<SetupSnapshot, 'mcpLastSeenAt'>
+): SetupStep[] {
+  const credentialsDone = Boolean(app.appId && app.hasAppSecret)
+  const state = app.connection.state
+  const botInfoStatus = app.connection.botInfoStatus
+  const owner = app.ownerPairing
+  const connectionHint =
+    state === 'connected'
+      ? botInfoStatus === 'retrying' || botInfoStatus === 'error'
+        ? '已连上长连接，正在重试获取 Bot Open ID（群聊 @机器人 依赖它）'
+        : '已连上飞书长连接'
+      : state === 'error'
+        ? '连接异常，见上方错误信息'
+        : state === 'connecting'
+          ? '正在连接…'
+          : credentialsDone
+            ? '未连接，可点 Reconnect'
+            : '凭证就绪后自动连接'
   return [
     {
       id: 'credentials',
       label: '飞书凭证',
       done: credentialsDone,
       hint: credentialsDone
-        ? `App ID ${snap.appId}，Secret 已保存`
+        ? `App ID ${app.appId}，Secret 已保存`
         : '点「一键创建飞书机器人」，或在下方手动填写 App ID 与 Secret'
     },
     {
       id: 'connection',
       label: '长连接',
       done: state === 'connected',
-      hint:
-        state === 'connected'
-          ? '已连上飞书长连接'
-          : state === 'error'
-            ? '连接异常，见上方错误信息'
-            : state === 'connecting'
-              ? '正在连接…'
-              : credentialsDone
-                ? '未连接，可点 Reconnect'
-                : '凭证就绪后自动连接'
+      hint: connectionHint
     },
     {
       id: 'mcp',
       label: 'MCP 工具',
-      done: Boolean(snap.setup.mcpLastSeenAt),
-      hint: snap.setup.mcpLastSeenAt
+      done: Boolean(setup.mcpLastSeenAt),
+      hint: setup.mcpLastSeenAt
         ? '已检测到 Bot 的回传工具'
         : '执行第 2 步命令；Bot 下次运行时会自动上报'
     },
     {
       id: 'webhook',
       label: 'Webhook URL',
-      done: snap.webhookConfigured,
-      hint: snap.webhookConfigured ? `已保存（${snap.webhookUrlPreview}）` : '执行第 3 步命令，再粘贴 Copy URL'
+      done: app.webhookConfigured,
+      hint: app.webhookConfigured ? `已保存（${app.webhookUrlPreview}）` : '执行第 3 步命令，再粘贴 Copy URL'
     },
     {
       id: 'owner',
@@ -107,9 +117,29 @@ export function buildSetupChecklist(snap: BridgeSnapshot): SetupStep[] {
       done: Boolean(owner.ownerOpenId),
       hint: owner.ownerOpenId
         ? 'Owner 已绑定'
-        : owner.expectedOwnerOpenId
-          ? '等创建者第一次私聊机器人时核对账号'
-          : '生成配对码，私聊机器人发送 /pair'
+        : owner.expectedOwnerUnionId
+          ? '已复用 Owner 身份：首次私聊该机器人时核对后自动认主'
+          : owner.expectedOwnerOpenId
+            ? '等创建者第一次私聊机器人时核对账号'
+            : '生成配对码，私聊机器人发送 /pair'
     }
   ]
+}
+
+export function buildSetupChecklist(snap: BridgeSnapshot): SetupStep[] {
+  const primary = snap.apps?.[0]
+  if (primary) {
+    return buildAppSetupChecklist(primary, snap.setup)
+  }
+  return buildAppSetupChecklist(
+    {
+      appId: snap.appId,
+      hasAppSecret: snap.hasAppSecret,
+      connection: snap.connection,
+      webhookConfigured: snap.webhookConfigured,
+      webhookUrlPreview: snap.webhookUrlPreview,
+      ownerPairing: snap.ownerPairing
+    },
+    snap.setup
+  )
 }

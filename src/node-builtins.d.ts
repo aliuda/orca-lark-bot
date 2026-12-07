@@ -22,9 +22,9 @@ declare const Buffer: BufferConstructor
 declare module 'node:crypto' {
   export interface Hash {
     update(data: string): Hash
-    digest(encoding: 'hex'): string
+    digest(encoding: 'hex' | 'base64'): string
   }
-  export function createHash(algorithm: 'sha256'): Hash
+  export function createHash(algorithm: 'sha256' | 'sha1'): Hash
   export function randomBytes(size: number): Uint8Array & { toString(encoding: 'hex' | 'base64'): string }
   export function randomInt(min: number, max: number): number
   export function randomUUID(): string
@@ -56,12 +56,24 @@ declare module 'node:http' {
     family: string
     port: number
   }
+  export interface HttpUpgradeSocket {
+    write(chunk: string | Uint8Array): boolean
+    end(): void
+    destroy(): void
+    on(event: 'data', listener: (chunk: Uint8Array) => void): this
+    on(event: 'close' | 'error', listener: () => void): this
+  }
   export interface Server {
     listen(port: number, host: string, cb?: () => void): this
     close(cb?: (err?: Error) => void): this
+    closeAllConnections?: () => void
     address(): AddressInfo | string | null
     unref(): this
     on(event: 'error', listener: (err: Error) => void): this
+    on(
+      event: 'upgrade',
+      listener: (req: IncomingMessage, socket: HttpUpgradeSocket, head: Uint8Array) => void
+    ): this
   }
   export function createServer(
     listener: (req: IncomingMessage, res: ServerResponse) => void

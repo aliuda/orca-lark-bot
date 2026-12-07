@@ -2,13 +2,21 @@
 
 将飞书 / Lark 企业自建应用机器人通过**官方 WebSocket 长连接（免公网域名）**桥接到你本机的 **Orca Bot**。
 
-| 连接状态与 Owner 认主配对 | 基础配置与最近飞书请求流 |
+| 多应用卡片总览与 Bot ID 重试状态 | 应用详情、Owner 认主与跨应用请求流 |
+| :---: | :---: |
+| ![Multi-app overview and Bot ID retry status](docs/screenshot-multi-app.png) | ![App connection, owner pairing, and cross-app requests](docs/screenshot-multi-app-requests.png) |
+
+| 连接状态与 Owner 认主配对（单应用视图） | 基础配置与最近飞书请求流 |
 | :---: | :---: |
 | ![Lark Bot Bridge status and owner pairing](docs/screenshot-status.png) | ![Lark Bot Bridge settings and recent requests](docs/screenshot-settings-requests.png) |
 
+- **一插件多飞书机器人（1 对 1 并发长连接）**：可在同一插件实例中添加多个飞书自建应用（每个飞书机器人 1 对 1 绑定一个本机 Orca Bot），各自拥有独立的 WebSocket 长连接生命周期、`secrets:own` 按应用隔离存储的 `App Secret`（`feishu.appSecret:<appId>`）、独立 Webhook URL、独立 `allowedChatIds` 白名单与 Owner 认主状态；所有 Orca Bot 共用同一份 `scripts/mcp-bridge.mjs` 与本地回调服务且严格零串台，`/<BotName>`（`botRoutes`）继续作为次要回退路由保留。
+- **单应用存量无感自动迁移**：升级前已在使用的单应用配置（App ID、Target Bot、Webhook URL、白名单群、`feishu.appSecret`、已配对 Owner 与存量进行中请求 / `conversation_key`）会在启动时自动迁移为多应用列表首项，**无需重新配置或重新认主**。
+- **`bot open_id` 超时自动重试与状态可视化**：连接阶段 `GET /open-apis/bot/v3/info` 失败或超时会自动按指数退避 + 抖动后台重试、长连接建连/重连时立即重试，并在群聊 `@机器人` 到达时做 1.5 秒有界懒拉取；面板实时展示 `Bot ID 重试中` / `Bot ID 获取失败` 提示与「重试 Bot ID」手动按钮，避免群聊 `@机器人` 静默失效。
+- **跨应用 Owner 快速复用与批量接入**：支持各应用独立 `/pair` 认主，也支持一键复用已有应用的 Owner（基于飞书租户 `union_id` 在首次私聊新机器人时自动核对认主）；卡片内置「快速粘贴 Webhook URL」输入框，便于多 Bot 批量接入。
 - **确定性双向通信**：入站经 `webhook.call`（`subject-from=body.request_id`）唤醒本机 Orca Bot（内置网络异常/超时/429/5xx 指数退避自动重试与底层原因透出），Bot 通过零依赖本地 Stdio MCP（`scripts/mcp-bridge.mjs`）凭不透明 `request_id` 回传阶段进度与最终结果，并发乱序零串台，Bot 零接触飞书密钥与会话 ID。
 - **Orca → 飞书主动推送**：Bot 可随时凭不透明 `conversation_key` 调用 `lark_bridge_notify` 往原飞书会话发新消息（请求已关闭、超时或插件重启后均可用），适合 worker 长任务、定时任务、自动化的异步结果回推；请求超时后 Bot 才回传的 complete/fail 也会以新消息送达原会话，不再丢弃。
-- **`/<BotName>` 路径式多 Bot 路由**：白名单群通过 `@机器人 /<BotName> <需求>` 精准触发对应 Orca Bot（大小写不敏感，无硬编码指令）；私聊默认直通 `targetBot`，亦支持 `/<BotName> <需求>` 按需路由到 `botRoutes` 中的其他 Bot。
+- **`/<BotName>` 路径式多 Bot 路由（次要）**：白名单群支持直接 `@对应机器人 <需求>` 直通该应用的默认 Bot，亦可通过 `@机器人 /<BotName> <需求>` 路由到额外配置的 `botRoutes`（大小写不敏感）。
 - **跨会话上下文**：转发给机器人的**合并转发聊天记录**会递归展开为按时间排序的文字记录；**引用回复**（`parent_id`）会自动附带被引用消息（被引用的是合并转发时同样展开）。图片 / 文件 / 卡片 / 富文本均转为可读描述，发送者匿名化为 `Owner` / `Bot` / `User N`，不向 Bot 泄露 open_id。
 - **群聊进阶（均为 opt-in）**：Owner 可在白名单群内免 `@机器人` 直接发送 `/<BotName> <需求>`；群聊请求的进度与结果可改为**私密回复到 Owner 私聊**（附「回到来源群聊」AppLink 跳转按钮），群内不留痕。
 - **一键创建飞书机器人 + 接入向导**：面板里点一下、在飞书里确认一次，即自动创建最小权限的机器人应用、写入 App ID / Secret 并连上长连接，创建者首次私聊时核对账号后自动认主；Orca 侧插件做不了的两步（给 Bot 挂 MCP 工具、建 webhook 自动化）由「接入向导」给出填好插件目录和 Bot 名的现成命令。
@@ -132,17 +140,20 @@ orca automations create \
 第 N 轮（worker 结果唤醒）: lark_bridge_notify(conversation_key, "**回归完成**：412 通过，0 失败")
 ```
 
-### Step 3：面板录入凭证 + Owner 认主
+### Step 3：面板录入凭证 + Owner 认主（支持多应用批量添加与快速复用）
 
 1. 打开 Orca 右侧边栏 **`Lark Bot`** 面板；
-2. 填入 **Feishu App ID**、**Target Orca Bot**（例如 `MyBot`）、粘贴上一步复制的 **Orca Bot Webhook URL**，点击「保存基础配置」（用一键创建时 App ID 已自动填好，Webhook URL 也可以在接入向导里粘贴）；
-3. 输入 **Feishu App Secret** 并点击「保存 Secret」（加密写入 `secrets:own`，凭证就绪后自动触发长连接重连；用一键创建时可跳过）；
-4. 认主（确认顶部状态为 **`Online`**）：
-   - **一键创建的应用**：插件记下了创建者账号（面板显示 `Awaiting First DM`）。创建者第一次私聊机器人时，只有发送者的 open_id 与创建者完全一致，才自动完成认主（已实测：创建者本人第一次私聊即自动认主；这条消息不会唤醒 Bot，按提示重新发送需求即可）。其他账号私聊不会被认主，面板会提示改用配对码；
+   - **已有单应用用户**：升级后自动迁移为应用列表首项，原 `App Secret`、Owner 认主与历史 `conversation_key` 无缝保留；
+   - **添加第 N 个飞书机器人**：点击右上角「**添加应用**」，可为每个本机 Orca Bot 单独触发「一键创建」或在「手动添加」页签填入 App ID / Secret；
+2. 填入或修改 **Target Orca Bot**（例如 `MyBot`）、粘贴上一步复制的 **Webhook URL** 并保存（多应用卡片内提供「快速粘贴 Webhook URL」与「保存」，或展开选中应用的详情卡片「保存基础配置」）；
+3. 若为手动添加独立修改 Secret，输入 **Feishu App Secret** 并点击「保存 Secret」（按 `feishu.appSecret:<appId>` 加密写入 `secrets:own`，凭证就绪后自动触发该应用长连接重连）；
+4. 认主（确认对应应用卡片顶部状态为 **`Online`**，且 **`Bot ID`** 已就绪；若出现重试提示可点「重试 Bot ID」）：
+   - **一键创建的应用**：插件记下了创建者账号（面板显示 `Awaiting First DM`）。创建者第一次私聊机器人时，只有发送者的 open_id 与创建者完全一致，才自动完成认主；其他账号私聊不会被认主，面板会提示改用配对码；
+   - **复用已有应用的 Owner（多机器人推荐）**：在添加应用表单选择「复用 <已配对Bot> 的 Owner」或在认主卡片点击「**复用 … 的 Owner**」，插件记录同租户 `union_id` 后，Owner 私聊一次新机器人即可自动认主（非 Owner 私聊同样拒绝）；
    - **其他情况**（手动创建，或者没拿到创建者账号、核对不一致）：点击「**生成配对码**」，在飞书私聊该机器人发送 `/pair <6位配对码>` 完成 Owner 认主；
 5. 开始使用：
-   - **私聊（DM）**：直接发消息默认直通 `Target Orca Bot`；若在插件设置 `botRoutes` 中配置了额外路由，可用 `/<BotName> <需求>`（例如 `/Coder 帮我跑单测`）精准路由到对应 Bot；
-   - **白名单群**：在插件设置 `allowedChatIds` 加入群 `chat_id` 后，群内发送 `@机器人 /<BotName> <需求>`（例如 `@机器人 /MyBot 帮我看下当前分支改动`，大小写不敏感）即可触发。
+   - **私聊（DM）**：每个飞书机器人私聊默认直通自身绑定的 `Target Orca Bot`；若在 `botRoutes` 中配置了额外路由，可用 `/<BotName> <需求>` 路由到对应 Bot；
+   - **白名单群**：在应用的 `allowedChatIds` 加入群 `chat_id` 后，群内直接 `@对应机器人 <需求>`（或 `@机器人 /<BotName> <需求>`）即可精准触发对应 Bot。
 
 ### 多 Bot 路由配置（可选）
 

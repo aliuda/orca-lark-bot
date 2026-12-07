@@ -12,48 +12,93 @@ afterEach(async () => {
 })
 
 function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
+  const connection = {
+    state: 'offline' as const,
+    since: 1_795_666_800_000,
+    transportKind: 'direct' as const,
+    callbackUrl: 'http://127.0.0.1:41937',
+    botInfoStatus: 'idle' as const,
+    botInfoRetryCount: 0,
+    ...overrides.connection
+  }
+  const appId = overrides.appId ?? 'cli_demo_app'
+  const domain = overrides.domain ?? 'https://open.feishu.cn'
+  const targetBot = overrides.targetBot ?? 'MyBot'
+  const hasAppSecret = overrides.hasAppSecret ?? false
+  const webhookConfigured = overrides.webhookConfigured ?? true
+  const webhookUrlPreview = overrides.webhookUrlPreview ?? 'https://hooks.orca.test/…'
+  const routes = overrides.routes ?? [
+    {
+      name: 'MyBot',
+      webhookConfigured: true,
+      webhookUrlPreview: 'https://hooks.orca.test/…',
+      isDefault: true
+    },
+    {
+      name: 'Coder',
+      webhookConfigured: true,
+      webhookUrlPreview: 'https://hooks.orca.test/…',
+      isDefault: false
+    }
+  ]
+  const allowedChatIds = overrides.allowedChatIds ?? ['oc_team_1']
+  const allowGroupPrefixWithoutMention = overrides.allowGroupPrefixWithoutMention ?? false
+  const groupReplyMode = overrides.groupReplyMode ?? 'in-place'
+  const ownerPairing = overrides.ownerPairing ?? {}
+  const stats = overrides.stats ?? {
+    totalRequests: 0,
+    inFlight: 0,
+    completed: 0,
+    failedOrTimeout: 0,
+    notifications: 0,
+    dedupedMessages: 0,
+    bindingsCount: 0
+  }
+  const defaultApps = appId
+    ? [
+        {
+          appId,
+          domain,
+          targetBot,
+          enabled: true,
+          legacyPrimary: true,
+          hasAppSecret,
+          webhookConfigured,
+          webhookUrlPreview,
+          routes,
+          allowedChatIds,
+          allowGroupPrefixWithoutMention,
+          groupReplyMode,
+          connection,
+          ownerPairing,
+          stats: {
+            totalRequests: stats.totalRequests,
+            inFlight: stats.inFlight,
+            completed: stats.completed,
+            failedOrTimeout: stats.failedOrTimeout,
+            notifications: stats.notifications
+          }
+        }
+      ]
+    : []
+
   return {
-    connection: {
-      state: 'offline',
-      since: 1_795_666_800_000,
-      transportKind: 'direct',
-      callbackUrl: 'http://127.0.0.1:41937'
-    },
-    targetBot: 'MyBot',
-    appId: 'cli_demo_app',
-    domain: 'https://open.feishu.cn',
-    hasAppSecret: false,
-    webhookConfigured: true,
-    webhookUrlPreview: 'https://hooks.orca.test/…',
-    routes: [
-      {
-        name: 'MyBot',
-        webhookConfigured: true,
-        webhookUrlPreview: 'https://hooks.orca.test/…',
-        isDefault: true
-      },
-      {
-        name: 'Coder',
-        webhookConfigured: true,
-        webhookUrlPreview: 'https://hooks.orca.test/…',
-        isDefault: false
-      }
-    ],
-    allowedChatIds: ['oc_team_1'],
+    apps: overrides.apps ?? defaultApps,
+    connection,
+    targetBot,
+    appId,
+    domain,
+    hasAppSecret,
+    webhookConfigured,
+    webhookUrlPreview,
+    routes,
+    allowedChatIds,
     requestTimeoutSec: 600,
-    allowGroupPrefixWithoutMention: false,
-    groupReplyMode: 'in-place',
-    ownerPairing: {},
+    allowGroupPrefixWithoutMention,
+    groupReplyMode,
+    ownerPairing,
     recentRequests: [],
-    stats: {
-      totalRequests: 0,
-      inFlight: 0,
-      completed: 0,
-      failedOrTimeout: 0,
-      notifications: 0,
-      dedupedMessages: 0,
-      bindingsCount: 0
-    },
+    stats,
     registration: { state: 'idle' },
     setup: {
       pluginDir: '/Users/dev/Library/Application Support/Orca/plugins/lark-bot-bridge',
@@ -61,6 +106,32 @@ function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
       pluginDirSource: 'module'
     },
     ...overrides
+  }
+}
+
+function syncPrimaryApp(state: BridgeSnapshot): BridgeSnapshot {
+  if (state.apps.length === 0) return state
+  const [first, ...rest] = state.apps
+  return {
+    ...state,
+    apps: [
+      {
+        ...first,
+        appId: state.appId,
+        domain: state.domain,
+        targetBot: state.targetBot,
+        hasAppSecret: state.hasAppSecret,
+        webhookConfigured: state.webhookConfigured,
+        webhookUrlPreview: state.webhookUrlPreview,
+        routes: state.routes,
+        allowedChatIds: state.allowedChatIds,
+        allowGroupPrefixWithoutMention: state.allowGroupPrefixWithoutMention,
+        groupReplyMode: state.groupReplyMode,
+        connection: state.connection,
+        ownerPairing: state.ownerPairing
+      },
+      ...rest
+    ]
   }
 }
 
@@ -79,16 +150,16 @@ test('renders bridge status, generates pairing code, saves secret safely, and up
           attempts: 0,
           maxAttempts: 5
         }
-        state = { ...state, ownerPairing: { pendingCode } }
+        state = syncPrimaryApp({ ...state, ownerPairing: { pendingCode } })
         return { code: pendingCode.code, expiresAt: pendingCode.expiresAt }
       },
       'bridge.saveSecret': ({ appSecret }) => {
         savedSecret = appSecret
-        state = { ...state, hasAppSecret: true }
+        state = syncPrimaryApp({ ...state, hasAppSecret: true })
         return { ok: true as const, hasAppSecret: true }
       },
       'bridge.revokePairing': () => {
-        state = { ...state, ownerPairing: {} }
+        state = syncPrimaryApp({ ...state, ownerPairing: {} })
         return { ok: true as const }
       }
     }
@@ -124,7 +195,10 @@ test('renders bridge status, generates pairing code, saves secret safely, and up
         since: 1_795_666_900_000,
         lastEventAt: 1_795_666_950_000,
         transportKind: 'direct',
-        callbackUrl: 'http://127.0.0.1:41937'
+        callbackUrl: 'http://127.0.0.1:41937',
+        botInfoStatus: 'ok',
+        botOpenId: 'ou_…demo',
+        botInfoRetryCount: 0
       },
       ownerPairing: {
         ownerOpenId: 'ou_owner_verified',
@@ -238,7 +312,7 @@ test('group trigger switch and reply-mode select save immediately via bridge.upd
       'bridge.getSnapshot': () => state,
       'bridge.updateSettings': (patch) => {
         patches.push(patch)
-        state = { ...state, ...patch } as typeof state
+        state = syncPrimaryApp({ ...state, ...patch } as typeof state)
         return state
       }
     }
@@ -296,7 +370,13 @@ test('one-click creation: start, waiting link with countdown, open in browser, c
     appId: '',
     hasAppSecret: false,
     webhookConfigured: false,
-    connection: { state: 'unconfigured', since: 1_795_666_800_000, transportKind: 'none' }
+    connection: {
+      state: 'unconfigured',
+      since: 1_795_666_800_000,
+      transportKind: 'none',
+      botInfoStatus: 'idle',
+      botInfoRetryCount: 0
+    }
   })
   const starts: unknown[] = []
   const host = mockHost({
@@ -434,7 +514,7 @@ test('setup wizard: checklist, ready-to-paste commands with the real plugin path
       'bridge.getSnapshot': () => state,
       'bridge.updateSettings': (patch) => {
         patches.push(patch)
-        state = { ...state, webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…' }
+        state = syncPrimaryApp({ ...state, webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…' })
         return state
       }
     }
@@ -506,4 +586,192 @@ test('setup commands quote paths with spaces and quotes so both the shell and Or
     buildMcpToolCommand('/opt/$HOME/x/scripts/mcp-bridge.mjs', '豆芽'),
     `orca bot tools add "node '/opt/\\$HOME/x/scripts/mcp-bridge.mjs'" --name lark-bridge --bot '豆芽'`
   )
+})
+
+test('multi-app panel: shows botInfo retrying status + manual retry, inline webhook paste, manual add, owner reuse, and delete confirmation', async () => {
+  const app1 = {
+    appId: 'cli_app_1',
+    domain: 'https://open.feishu.cn',
+    targetBot: '主理人',
+    enabled: true,
+    legacyPrimary: true,
+    hasAppSecret: true,
+    webhookConfigured: true,
+    webhookUrlPreview: 'https://hooks.orca.test/…',
+    routes: [{ name: '主理人', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: true }],
+    allowedChatIds: ['oc_hq'],
+    allowGroupPrefixWithoutMention: false,
+    groupReplyMode: 'in-place' as const,
+    connection: {
+      state: 'connected' as const,
+      since: 1_795_666_800_000,
+      transportKind: 'direct' as const,
+      callbackUrl: 'http://127.0.0.1:41937',
+      botOpenId: 'ou_…bot1',
+      botInfoStatus: 'ok' as const,
+      botInfoRetryCount: 0
+    },
+    ownerPairing: { ownerOpenId: 'ou_…own1', ownerName: 'Yakun', pairedAt: 1_795_666_800_000 },
+    stats: { totalRequests: 1, inFlight: 0, completed: 1, failedOrTimeout: 0, notifications: 0 }
+  }
+  const app2 = {
+    appId: 'cli_app_2',
+    domain: 'https://open.feishu.cn',
+    targetBot: '研发专家',
+    enabled: true,
+    hasAppSecret: true,
+    webhookConfigured: false,
+    webhookUrlPreview: '',
+    routes: [{ name: '研发专家', webhookConfigured: false, webhookUrlPreview: '', isDefault: true }],
+    allowedChatIds: ['oc_hq'],
+    allowGroupPrefixWithoutMention: false,
+    groupReplyMode: 'in-place' as const,
+    connection: {
+      state: 'connected' as const,
+      since: 1_795_666_800_000,
+      transportKind: 'direct' as const,
+      callbackUrl: 'http://127.0.0.1:41937',
+      botInfoStatus: 'retrying' as const,
+      botInfoError: 'bot/v3/info timeout after 5000ms',
+      botInfoLastAttemptAt: 1_795_666_900_000,
+      botInfoRetryCount: 2
+    },
+    ownerPairing: {},
+    stats: { totalRequests: 0, inFlight: 0, completed: 0, failedOrTimeout: 0, notifications: 0 }
+  }
+
+  let state = makeSnapshot({
+    apps: [app1, app2],
+    appId: app1.appId,
+    targetBot: app1.targetBot,
+    hasAppSecret: true,
+    connection: app1.connection,
+    ownerPairing: app1.ownerPairing
+  })
+
+  const retried: unknown[] = []
+  const upserts: unknown[] = []
+  const copied: unknown[] = []
+  const deleted: unknown[] = []
+
+  const host = mockHost({
+    requests: {
+      'bridge.getSnapshot': () => state,
+      'bridge.retryBotInfo': (input) => {
+        retried.push(input)
+        state = {
+          ...state,
+          apps: state.apps.map((a) => {
+            if (a.appId !== 'cli_app_2') return a
+            const { botInfoError: _drop, ...restConn } = a.connection
+            return {
+              ...a,
+              connection: {
+                ...restConn,
+                botOpenId: 'ou_…bot2',
+                botInfoStatus: 'ok',
+                botInfoRetryCount: 0
+              }
+            }
+          })
+        }
+        return { ok: true, botInfoStatus: 'ok' as const, botOpenId: 'ou_…bot2' }
+      },
+      'bridge.upsertApp': (input) => {
+        upserts.push(input)
+        if (input.mode === 'add') {
+          const added = {
+            ...app2,
+            appId: input.appId,
+            targetBot: input.targetBot || 'Codex',
+            webhookConfigured: Boolean(input.webhookUrl),
+            webhookUrlPreview: input.webhookUrl ? 'https://hooks.orca.test/…' : '',
+            connection: { ...app1.connection, botOpenId: 'ou_…bot3' },
+            ownerPairing: {}
+          }
+          state = { ...state, apps: [...state.apps, added] }
+        } else {
+          state = {
+            ...state,
+            apps: state.apps.map((a) =>
+              a.appId === input.appId
+                ? { ...a, webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…' }
+                : a
+            )
+          }
+        }
+        return state
+      },
+      'bridge.copyOwnerFromApp': (input) => {
+        copied.push(input)
+        state = {
+          ...state,
+          apps: state.apps.map((a) =>
+            a.appId === input.toAppId
+              ? {
+                  ...a,
+                  ownerPairing: {
+                    expectedOwnerUnionId: 'on_…un1',
+                    expectedOwnerAppId: input.toAppId,
+                    copiedFromAppId: input.fromAppId
+                  }
+                }
+              : a
+          )
+        }
+        return state
+      },
+      'bridge.deleteApp': (input) => {
+        deleted.push(input)
+        state = { ...state, apps: state.apps.filter((a) => a.appId !== input.appId) }
+        return state
+      }
+    }
+  })
+
+  view = await mount(panel, { host })
+  assert.ok(view.find({ type: 'Card', label: '飞书应用列表 (2)' }))
+  assert.ok(view.find({ text: '1/2 Online' }) || view.find({ text: '2/2 Online' }))
+  assert.ok(view.find({ text: 'Bot ID 重试中 (2)' }))
+  assert.ok(view.find({ text: /bot\/v3\/info timeout after 5000ms/ }))
+
+  // Retry bot info manually for app2.
+  await view.press({ text: '重试 Bot ID' })
+  assert.deepEqual(retried, [{ appId: 'cli_app_2' }])
+  assert.ok(view.find({ text: 'Bot ID: ou_…bot2' }))
+
+  // Fast inline webhook URL paste on app2 card (never leaks secret path).
+  const secretHook = 'https://hooks.orca.test/wh/super_secret_app2'
+  await view.type({ label: '快速粘贴 研发专家 Webhook URL' }, secretHook)
+  await view.press({ text: '保存' })
+  assert.deepEqual(upserts[0], { mode: 'edit', appId: 'cli_app_2', webhookUrl: secretHook })
+  assert.equal(JSON.stringify(view.tree()).includes('super_secret_app2'), false)
+
+  // Switch selected app to app2 and reuse Owner from app1.
+  await view.press({ text: '管理' })
+  await view.press({ text: '复用 主理人 的 Owner' })
+  assert.deepEqual(copied, [{ fromAppId: 'cli_app_1', toAppId: 'cli_app_2' }])
+  assert.ok(view.find({ text: /已复用来自 cli_app_1/ }))
+
+  // Add a 3rd app manually.
+  await view.press({ text: '添加应用' })
+  await view.select({ label: '添加方式' }, 'manual')
+  await view.type({ label: '新应用 App ID' }, 'cli_app_3')
+  await view.type({ label: '新应用 App Secret' }, 'sec_manual_secret_3')
+  await view.type({ label: '新应用 Target Orca Bot' }, 'Codex')
+  await view.press({ text: '添加并连接' })
+  assert.equal(upserts.length, 2)
+  assert.equal((upserts[1] as { appId: string }).appId, 'cli_app_3')
+  assert.equal(JSON.stringify(view.tree()).includes('sec_manual_secret_3'), false)
+
+  // Two-step delete confirmation for app1.
+  const deleteBtn = view.findAll({ text: '删除' })[0]
+  assert.ok(deleteBtn)
+  await view.press(deleteBtn)
+  await view.press({ text: '确认删除' })
+  assert.deepEqual(deleted, [{ appId: 'cli_app_1' }])
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
 })

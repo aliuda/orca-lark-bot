@@ -79,9 +79,18 @@ export function extractBotRouteCommand(
   return { matched: true, route, prompt: match[2].trim() }
 }
 
-/** `<domain>|<appId>` prefix shared by every conversation of the currently configured Feishu app. */
+/** `<domain>|<appId>` prefix shared by every conversation of a configured Feishu app. */
 export function buildAppScope(domain: string, appId: string): string {
   return `${domain.replace(/\/+$/, '')}|${appId || 'local-app'}`
+}
+
+/** Extracts the Feishu App ID segment from `tenantAppScope` (`<domain>|<appId>|...`). */
+export function parseAppIdFromScope(tenantAppScope: string | undefined): string | undefined {
+  if (!tenantAppScope) return undefined
+  const parts = tenantAppScope.split('|')
+  const candidate = parts[1]?.trim()
+  if (!candidate || candidate === 'local-app') return undefined
+  return candidate
 }
 
 /**
@@ -131,7 +140,12 @@ export type NotifyTargetDecision =
  */
 export function evaluateNotifyTarget(
   target: Pick<ConversationBinding, 'chatId' | 'chatType' | 'tenantAppScope'>,
-  ctx: { ownerState: OwnerPairingState; allowedChatIds: readonly string[]; appScope: string }
+  ctx: {
+    ownerState: OwnerPairingState
+    allowedChatIds: readonly string[]
+    appScope: string
+    legacyPrimary?: boolean
+  }
 ): NotifyTargetDecision {
   if (!ctx.ownerState.ownerOpenId) {
     return {
@@ -140,7 +154,12 @@ export function evaluateNotifyTarget(
       message: 'No Owner is paired with this bridge; proactive messages are disabled until pairing is completed.'
     }
   }
-  if (target.tenantAppScope !== ctx.appScope && !target.tenantAppScope.startsWith(`${ctx.appScope}|`)) {
+  const matchesCurrentScope =
+    target.tenantAppScope === ctx.appScope || target.tenantAppScope.startsWith(`${ctx.appScope}|`)
+  const matchesLegacyLocalApp =
+    Boolean(ctx.legacyPrimary) &&
+    (target.tenantAppScope.includes('|local-app|') || target.tenantAppScope.endsWith('|local-app'))
+  if (!matchesCurrentScope && !matchesLegacyLocalApp) {
     return {
       allowed: false,
       reason: 'app_changed',
@@ -256,12 +275,15 @@ function evaluatePairingVerification(
     }
   }
   if (attempt === pending.code) {
+    const unionId = msg.senderUnionId || ownerState.ownerUnionId
     return {
       action: 'pair_success',
       via: 'code',
       nextOwnerState: {
         ownerOpenId: msg.senderOpenId,
         ownerDmChatId: msg.chatId,
+        ...(unionId ? { ownerUnionId: unionId } : {}),
+        ...(ownerState.ownerName ? { ownerName: ownerState.ownerName } : {}),
         pairedAt: now,
         pendingCode: undefined
       },
@@ -289,25 +311,33 @@ function evaluatePairingVerification(
 }
 
 /**
- * DM while no Owner is paired. A one-click creator's open_id (`expectedOwnerOpenId`) is only a
- * hint: it becomes the Owner solely when this DM's authenticated sender is exactly that open_id
- * under the same configured app. Anyone else gets the normal `/pair` flow (and the mismatch is
- * recorded so the panel can tell the user to pair with a code); nobody is paired implicitly.
+ * DM while no Owner is paired. A one-click creator's open_id (`expectedOwnerOpenId`) or copied
+ * tenant `union_id` (`expectedOwnerUnionId`) is only a hint: it becomes the Owner solely when this
+ * DM's authenticated sender matches under the same configured app. Anyone else gets `/pair`.
  */
 function evaluateUnpairedDm(msg: LarkIncomingMessage, ctx: GuardContext): GuardDecision {
   const { ownerState, now, defaultRoute } = ctx
   const expected = ownerState.expectedOwnerOpenId
-  const sameApp = Boolean(expected && ctx.appId && ownerState.expectedOwnerAppId === ctx.appId)
-  if (sameApp && msg.senderOpenId === expected) {
+  const expectedUnion = ownerState.expectedOwnerUnionId
+  const sameApp = Boolean((expected || expectedUnion) && ctx.appId && ownerState.expectedOwnerAppId === ctx.appId)
+  const matchedOpenId = Boolean(sameApp && expected && msg.senderOpenId === expected)
+  const matchedUnionId = Boolean(sameApp && expectedUnion && msg.senderUnionId && msg.senderUnionId === expectedUnion)
+  if (matchedOpenId || matchedUnionId) {
+    const unionId = msg.senderUnionId || ownerState.ownerUnionId || expectedUnion
     return {
       action: 'pair_success',
       via: 'prebound',
       nextOwnerState: {
         ownerOpenId: msg.senderOpenId,
         ownerDmChatId: msg.chatId,
+        ...(unionId ? { ownerUnionId: unionId } : {}),
+        ...(ownerState.ownerName ? { ownerName: ownerState.ownerName } : {}),
+        ...(ownerState.copiedFromAppId ? { copiedFromAppId: ownerState.copiedFromAppId } : {}),
         pairedAt: now
       },
-      replyText: `已自动完成 Owner 认主：你就是一键创建这个飞书机器人的账号。请重新发送你的需求，或在白名单群内 \`@机器人 /${defaultRoute.name} <需求>\` 触发。`
+      replyText: ownerState.copiedFromAppId
+        ? `已自动完成 Owner 认主（复用已绑定应用的 Owner 身份）。请重新发送你的需求，或在白名单群内 \`@机器人 /${defaultRoute.name} <需求>\` 触发。`
+        : `已自动完成 Owner 认主：你就是一键创建这个飞书机器人的账号。请重新发送你的需求，或在白名单群内 \`@机器人 /${defaultRoute.name} <需求>\` 触发。`
     }
   }
   const decision = evaluatePairingVerification(msg, ownerState, now, defaultRoute.name)
@@ -395,9 +425,16 @@ export function evaluateIncomingMessage(
   // Bare-prefix routing needs the original text itself to start with `/<BotName>`: stripping
   // other people's leading mentions would turn `@Alice /Rotta ...` into a bot command.
   const routeMatch = extractBotRouteCommand(msg.text, routes, { stripMentions: mentioned })
-  if (!routeMatch.matched) {
+  // When a specific Feishu bot app is directly @mentioned in an allowed group without a `/<BotName>`
+  // slash prefix (1-to-1 bot binding), route directly to its `defaultRoute` unless the text starts
+  // with an unrecognized `/slash` command (e.g. legacy `/agent` or prefix-colliding `/MyBot2`).
+  const directMentionAllowed = mentioned && !routeMatch.matched && !routeMatch.prompt.startsWith('/')
+  if (!routeMatch.matched && !directMentionAllowed) {
     return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
   }
+  const selectedRoute = routeMatch.matched ? routeMatch.route : defaultRoute
+  const promptText = routeMatch.matched ? routeMatch.prompt : routeMatch.prompt
+
   if (!mentioned) {
     // Without @bot only the paired Owner may trigger (when opted in); everyone else is ignored
     // silently so the bot never replies to ordinary group chatter.
@@ -411,23 +448,25 @@ export function evaluateIncomingMessage(
     return {
       action: 'reply_only',
       reason: 'unauthorized_sender',
-      replyText: `仅已配对的本机 Owner 可在白名单群内通过 \`@机器人 /${routeMatch.route.name}\` 唤醒 Orca Bot。`
+      replyText: `仅已配对的本机 Owner 可在白名单群内通过 \`@机器人 /${selectedRoute.name}\` 唤醒 Orca Bot。`
     }
   }
 
-  if (!routeMatch.prompt) {
+  if (!promptText) {
     return {
       action: 'reply_only',
       reason: 'empty_prompt',
-      replyText: `请在 \`/${routeMatch.route.name}\` 后附带具体任务内容，例如：\`${mentioned ? '@机器人 ' : ''}/${routeMatch.route.name} 帮我看下当前分支改动\`。`
+      replyText: routeMatch.matched
+        ? `请在 \`/${selectedRoute.name}\` 后附带具体任务内容，例如：\`${mentioned ? '@机器人 ' : ''}/${selectedRoute.name} 帮我看下当前分支改动\`。`
+        : `请在 \`@机器人\` 后附带具体任务内容，例如：\`@机器人 帮我看下当前分支改动\`。`
     }
   }
 
   return {
     action: 'dispatch',
-    targetBot: routeMatch.route.name,
-    webhookUrl: routeMatch.route.webhookUrl,
-    promptText: routeMatch.prompt,
+    targetBot: selectedRoute.name,
+    webhookUrl: selectedRoute.webhookUrl,
+    promptText,
     replyInThreadPreferred: true
   }
 }

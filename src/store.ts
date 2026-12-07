@@ -20,9 +20,15 @@ export const STORAGE_KEYS = {
   bindings: 'bridge:bindings:v1',
   requests: 'bridge:requests:v1',
   owner: 'bridge:owner:v1',
+  owners: 'bridge:owners:v1',
+  apps: 'bridge:apps:v1',
   /** Setup wizard facts that survive restarts (MCP bridge last seen). */
   setup: 'bridge:setup:v1'
 } as const
+
+export function dedupeStorageKey(messageId: string, appId?: string, isLegacyPrimary?: boolean): string {
+  return !appId || isLegacyPrimary ? messageId : `${appId}:${messageId}`
+}
 
 const MAX_DEDUPE_ENTRIES = 1000
 const MAX_BINDING_ENTRIES = 500
@@ -87,6 +93,7 @@ export class BridgeStore {
   private bindingsMap = new Map<string, ConversationBinding>()
   private requestsMap = new Map<string, BridgeRequestRecord>()
   private ownerState: OwnerPairingState = {}
+  private ownersMap = new Map<string, OwnerPairingState>()
   private writeChain: Promise<unknown> = Promise.resolve()
 
   constructor(private readonly storage: KeyValueStorage) {
@@ -112,11 +119,12 @@ export class BridgeStore {
   }
 
   private async loadState(): Promise<void> {
-    const [rawDedupe, rawBindings, rawRequests, rawOwner] = await Promise.all([
+    const [rawDedupe, rawBindings, rawRequests, rawOwner, rawOwners] = await Promise.all([
       this.storage.get(STORAGE_KEYS.dedupe),
       this.bindings.load(),
       this.requests.load(),
-      this.storage.get(STORAGE_KEYS.owner)
+      this.storage.get(STORAGE_KEYS.owner),
+      this.storage.get(STORAGE_KEYS.owners)
     ])
 
     this.dedupeMap.clear()
@@ -147,6 +155,15 @@ export class BridgeStore {
     } else {
       this.ownerState = {}
     }
+
+    this.ownersMap.clear()
+    if (isObject(rawOwners)) {
+      for (const [appId, val] of Object.entries(rawOwners)) {
+        if (appId && isObject(val)) {
+          this.ownersMap.set(appId, val as unknown as OwnerPairingState)
+        }
+      }
+    }
   }
 
   /**
@@ -154,15 +171,21 @@ export class BridgeStore {
    * The claim is written durably before it is published in memory, so a failed write leaves the
    * id unclaimed and a Feishu redelivery is still processed.
    */
-  async claimMessageId(messageId: string, now: number): Promise<boolean> {
+  async claimMessageId(
+    messageId: string,
+    now: number,
+    appId?: string,
+    isLegacyPrimary?: boolean
+  ): Promise<boolean> {
+    const key = dedupeStorageKey(messageId, appId, isLegacyPrimary)
     return this.enqueue(async () => {
       await this.load()
-      if (this.dedupeMap.has(messageId)) {
+      if (this.dedupeMap.has(key)) {
         return false
       }
       const next = new Map(this.dedupeMap)
-      next.set(messageId, now)
-      await this.commitDedupe(next, messageId)
+      next.set(key, now)
+      await this.commitDedupe(next, key)
       return true
     })
   }
@@ -171,12 +194,13 @@ export class BridgeStore {
    * Rolls back a claim whose follow-up acceptance write failed, so the redelivered event is
    * processed instead of being dropped as a duplicate.
    */
-  async releaseMessageId(messageId: string): Promise<void> {
+  async releaseMessageId(messageId: string, appId?: string, isLegacyPrimary?: boolean): Promise<void> {
+    const key = dedupeStorageKey(messageId, appId, isLegacyPrimary)
     return this.enqueue(async () => {
       await this.load()
-      if (!this.dedupeMap.has(messageId)) return
+      if (!this.dedupeMap.has(key)) return
       const next = new Map(this.dedupeMap)
-      next.delete(messageId)
+      next.delete(key)
       await this.commitDedupe(next)
     })
   }
@@ -189,32 +213,79 @@ export class BridgeStore {
     this.dedupeMap = new Map(kept.map(({ messageId, seenAt }) => [messageId, seenAt]))
   }
 
-  hasMessageId(messageId: string): boolean {
-    return this.dedupeMap.has(messageId)
+  hasMessageId(messageId: string, appId?: string, isLegacyPrimary?: boolean): boolean {
+    return this.dedupeMap.has(dedupeStorageKey(messageId, appId, isLegacyPrimary))
   }
 
   dedupeCount(): number {
     return this.dedupeMap.size
   }
 
-  getOwnerState(): OwnerPairingState {
-    return structuredClone(this.ownerState)
+  getOwnerState(appId?: string, isLegacyPrimary?: boolean): OwnerPairingState {
+    if (!appId) return structuredClone(this.ownerState)
+    const explicit = this.ownersMap.get(appId)
+    if (explicit) return structuredClone(explicit)
+    if (isLegacyPrimary) return structuredClone(this.ownerState)
+    return {}
   }
 
-  async saveOwnerState(nextState: OwnerPairingState): Promise<OwnerPairingState> {
+  async saveOwnerState(
+    nextState: OwnerPairingState,
+    appId?: string,
+    isLegacyPrimary?: boolean
+  ): Promise<OwnerPairingState> {
     return this.enqueue(async () => {
       await this.load()
       // Durable first: a failed write keeps memory on the previous (still persisted) owner state.
       const next = structuredClone(nextState)
-      await writeBoundedValue(this.storage, STORAGE_KEYS.owner, next)
-      this.ownerState = next
+      if (!appId || isLegacyPrimary) {
+        await writeBoundedValue(this.storage, STORAGE_KEYS.owner, next)
+        this.ownerState = next
+        if (appId && this.ownersMap.has(appId)) {
+          const nextOwners = new Map(this.ownersMap)
+          nextOwners.set(appId, next)
+          await writeBoundedValue(this.storage, STORAGE_KEYS.owners, Object.fromEntries(nextOwners))
+          this.ownersMap = nextOwners
+        }
+        return structuredClone(next)
+      }
+      const nextOwners = new Map(this.ownersMap)
+      nextOwners.set(appId, next)
+      await writeBoundedValue(this.storage, STORAGE_KEYS.owners, Object.fromEntries(nextOwners))
+      this.ownersMap = nextOwners
       return structuredClone(next)
+    })
+  }
+
+  async deleteOwnerState(appId: string, isLegacyPrimary?: boolean): Promise<void> {
+    return this.enqueue(async () => {
+      await this.load()
+      if (this.ownersMap.has(appId)) {
+        const nextOwners = new Map(this.ownersMap)
+        nextOwners.delete(appId)
+        await writeBoundedValue(this.storage, STORAGE_KEYS.owners, Object.fromEntries(nextOwners))
+        this.ownersMap = nextOwners
+      }
+      if (isLegacyPrimary) {
+        await writeBoundedValue(this.storage, STORAGE_KEYS.owner, {})
+        this.ownerState = {}
+      }
     })
   }
 
   getBinding(conversationKey: string): ConversationBinding | undefined {
     const existing = this.bindingsMap.get(conversationKey)
     return existing ? structuredClone(existing) : undefined
+  }
+
+  findBindingByLegacyChatId(
+    chatId: string,
+    predicate: (binding: ConversationBinding) => boolean
+  ): ConversationBinding | undefined {
+    const matches = Array.from(this.bindingsMap.values())
+      .filter((item) => item.chatId === chatId && predicate(item))
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+    return matches[0] ? structuredClone(matches[0]) : undefined
   }
 
   listBindings(): ConversationBinding[] {
@@ -265,9 +336,16 @@ export class BridgeStore {
   }
 
   /** Whether an accepted request record exists for this Feishu `message_id` (durable acceptance). */
-  hasRequestForMessage(messageId: string): boolean {
+  hasRequestForMessage(
+    messageId: string,
+    appId?: string,
+    resolveAppId?: (rec: BridgeRequestRecord) => string | undefined
+  ): boolean {
     for (const rec of this.requestsMap.values()) {
-      if (rec.messageId === messageId) return true
+      if (rec.messageId !== messageId) continue
+      if (!appId) return true
+      const recAppId = resolveAppId ? resolveAppId(rec) : rec.appId
+      if (recAppId === appId) return true
     }
     return false
   }

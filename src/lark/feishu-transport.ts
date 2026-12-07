@@ -7,6 +7,7 @@ import {
   unmarshalPbbp2Frame,
   type Pbbp2Frame
 } from './pbbp2-frame'
+import { BotInfoTracker, type BotInfoSnapshot, type BotInfoTrackerOptions } from './bot-info-tracker'
 import { describeMessageContent, parseRawMessageItems } from './message-content'
 import type {
   LarkBotInfo,
@@ -34,6 +35,12 @@ export interface FeishuDirectTransportOptions {
   domain: string
   log?: (msg: string) => void
   fetchImpl?: typeof fetch
+  botInfoTrackerOptions?: Partial<
+    Pick<
+      BotInfoTrackerOptions,
+      'initialDelayMs' | 'maxDelayMs' | 'jitterRatio' | 'errorThreshold' | 'lazyThrottleMs' | 'now' | 'random'
+    >
+  >
 }
 
 interface TenantTokenCache {
@@ -126,6 +133,7 @@ export function parseFeishuReceiveEvent(rawPayload: Uint8Array | string): LarkIn
     parentId: msg.parent_id || undefined,
     threadId: msg.thread_id || undefined,
     senderOpenId: sender?.sender_id?.open_id ?? '',
+    senderUnionId: sender?.sender_id?.union_id || undefined,
     senderType: sender?.sender_type ?? 'user',
     messageType,
     rawContent,
@@ -148,7 +156,7 @@ export class FeishuDirectTransport implements LarkTransport {
   private readonly fetchImpl: typeof fetch
 
   private tokenCache: TenantTokenCache | null = null
-  private botInfo: LarkBotInfo = {}
+  private botInfoTracker: BotInfoTracker
   private status: LarkTransportStatus
   private onMessage?: LarkMessageHandler
   private onStatus?: LarkStatusHandler
@@ -164,12 +172,22 @@ export class FeishuDirectTransport implements LarkTransport {
     this.appId = options.appId
     this.appSecret = options.appSecret
     this.domain = options.domain.replace(/\/+$/, '')
-    this.log = options.log ?? (() => undefined)
+    const rawLog = options.log ?? (() => undefined)
+    this.log = (msg) => rawLog(`[${this.appId}] ${msg}`)
     this.fetchImpl = options.fetchImpl ?? fetch
+    this.botInfoTracker = new BotInfoTracker({
+      fetchBotInfo: () => this.fetchBotInfo(),
+      onUpdate: (info) => this.applyBotInfoSnapshot(info),
+      log: this.log,
+      redactValues: [this.appSecret],
+      ...options.botInfoTrackerOptions
+    })
     this.status = {
       state: 'offline',
       since: Date.now(),
-      transportKind: 'direct'
+      transportKind: 'direct',
+      botInfoStatus: 'idle',
+      botInfoRetryCount: 0
     }
   }
 
@@ -177,13 +195,33 @@ export class FeishuDirectTransport implements LarkTransport {
     return { ...this.status }
   }
 
+  async refreshBotInfo(options?: { force?: boolean }): Promise<LarkBotInfo> {
+    return this.botInfoTracker.refresh(options)
+  }
+
+  private applyBotInfoSnapshot(info: BotInfoSnapshot): void {
+    this.setStatus({
+      botOpenId: info.botOpenId,
+      botName: info.botName,
+      botInfoStatus: info.botInfoStatus,
+      botInfoError: info.botInfoError,
+      botInfoLastAttemptAt: info.botInfoLastAttemptAt,
+      botInfoRetryCount: info.botInfoRetryCount
+    })
+  }
+
   private setStatus(next: Partial<LarkTransportStatus>): void {
+    const bot = this.botInfoTracker.getSnapshot()
     this.status = {
       ...this.status,
       ...next,
       transportKind: 'direct',
-      botOpenId: this.botInfo.openId ?? this.status.botOpenId,
-      botName: this.botInfo.appName ?? this.status.botName
+      botOpenId: next.botOpenId ?? bot.botOpenId ?? this.status.botOpenId,
+      botName: next.botName ?? bot.botName ?? this.status.botName,
+      botInfoStatus: next.botInfoStatus ?? bot.botInfoStatus,
+      botInfoError: 'botInfoError' in next ? next.botInfoError : bot.botInfoError,
+      botInfoLastAttemptAt: next.botInfoLastAttemptAt ?? bot.botInfoLastAttemptAt,
+      botInfoRetryCount: next.botInfoRetryCount ?? bot.botInfoRetryCount
     }
     this.onStatus?.(this.getStatus())
   }
@@ -196,18 +234,15 @@ export class FeishuDirectTransport implements LarkTransport {
     this.backoffMs = MIN_BACKOFF_MS
     this.setStatus({ state: 'connecting', since: Date.now(), error: undefined })
 
-    // Best-effort fetch bot info so group @bot checks know exact bot open_id.
-    try {
-      this.botInfo = await this.fetchBotInfo()
-    } catch (err) {
-      this.log(`feishu bot info warning: ${err instanceof Error ? err.message : String(err)}`)
-    }
+    // Best-effort fetch bot info so group @bot checks know exact bot open_id; retries in background on failure.
+    await this.botInfoTracker.start()
 
     await this.connectOnce()
   }
 
   async stop(): Promise<void> {
     this.running = false
+    this.botInfoTracker.stop()
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
@@ -250,6 +285,7 @@ export class FeishuDirectTransport implements LarkTransport {
         this.backoffMs = MIN_BACKOFF_MS
         this.setStatus({ state: 'connected', since: Date.now(), error: undefined })
         this.log('feishu ws connected')
+        this.botInfoTracker.triggerOnConnect()
         this.startPingLoop(ws, serviceId)
       })
 

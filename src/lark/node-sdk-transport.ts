@@ -1,7 +1,9 @@
 import type { TransportMode } from '../types'
+import { BotInfoTracker, type BotInfoSnapshot } from './bot-info-tracker'
 import { FeishuDirectTransport, type FeishuDirectTransportOptions } from './feishu-transport'
 import { describeMessageContent, parseRawMessageItems } from './message-content'
 import type {
+  LarkBotInfo,
   LarkIncomingMessage,
   LarkMessageHandler,
   LarkMessageItem,
@@ -146,6 +148,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
   private readonly client: InstanceType<LarkNodeSdkModule['Client']>
   private readonly logger: SdkLogger
   private wsClient: { start(opts: { eventDispatcher: unknown }): Promise<void>; close?(): Promise<void> | void } | null = null
+  private botInfoTracker: BotInfoTracker
   private status: LarkTransportStatus
   private onStatus?: LarkStatusHandler
 
@@ -154,7 +157,8 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     this.appId = options.appId
     this.appSecret = options.appSecret
     this.domain = options.domain
-    this.log = options.log ?? (() => undefined)
+    const rawLog = options.log ?? (() => undefined)
+    this.log = (msg) => rawLog(`[${this.appId}] ${msg}`)
     this.logger = createSafeSdkLogger(this.log, this.appSecret)
     this.client = new sdk.Client({
       appId: this.appId,
@@ -162,10 +166,19 @@ export class FeishuNodeSdkTransport implements LarkTransport {
       domain: this.domain,
       logger: this.logger
     })
+    this.botInfoTracker = new BotInfoTracker({
+      fetchBotInfo: () => this.fetchBotInfo(),
+      onUpdate: (info) => this.applyBotInfoSnapshot(info),
+      log: this.log,
+      redactValues: [this.appSecret],
+      ...options.botInfoTrackerOptions
+    })
     this.status = {
       state: 'offline',
       since: Date.now(),
-      transportKind: 'node-sdk'
+      transportKind: 'node-sdk',
+      botInfoStatus: 'idle',
+      botInfoRetryCount: 0
     }
   }
 
@@ -173,8 +186,34 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     return { ...this.status }
   }
 
+  async refreshBotInfo(options?: { force?: boolean }): Promise<LarkBotInfo> {
+    return this.botInfoTracker.refresh(options)
+  }
+
+  private applyBotInfoSnapshot(info: BotInfoSnapshot): void {
+    this.setStatus({
+      botOpenId: info.botOpenId,
+      botName: info.botName,
+      botInfoStatus: info.botInfoStatus,
+      botInfoError: info.botInfoError,
+      botInfoLastAttemptAt: info.botInfoLastAttemptAt,
+      botInfoRetryCount: info.botInfoRetryCount
+    })
+  }
+
   private setStatus(next: Partial<LarkTransportStatus>): void {
-    this.status = { ...this.status, ...next, transportKind: 'node-sdk' }
+    const bot = this.botInfoTracker.getSnapshot()
+    this.status = {
+      ...this.status,
+      ...next,
+      transportKind: 'node-sdk',
+      botOpenId: next.botOpenId ?? bot.botOpenId ?? this.status.botOpenId,
+      botName: next.botName ?? bot.botName ?? this.status.botName,
+      botInfoStatus: next.botInfoStatus ?? bot.botInfoStatus,
+      botInfoError: 'botInfoError' in next ? next.botInfoError : bot.botInfoError,
+      botInfoLastAttemptAt: next.botInfoLastAttemptAt ?? bot.botInfoLastAttemptAt,
+      botInfoRetryCount: next.botInfoRetryCount ?? bot.botInfoRetryCount
+    }
     this.onStatus?.(this.getStatus())
   }
 
@@ -192,17 +231,16 @@ export class FeishuNodeSdkTransport implements LarkTransport {
   }
 
   /** `GET /open-apis/bot/v3/info` so group routing can require a verified @bot mention. */
-  private async fetchBotInfo(): Promise<void> {
-    try {
-      const res = await this.call<{ bot?: { open_id?: string; app_name?: string } }>('bot/v3/info', {
-        method: 'GET',
-        url: '/open-apis/bot/v3/info',
-        timeout: BOT_INFO_TIMEOUT_MS
-      })
-      const bot = (res.bot as { open_id?: string; app_name?: string } | undefined) ?? res.data?.bot
-      this.status = { ...this.status, botOpenId: bot?.open_id, botName: bot?.app_name }
-    } catch (err) {
-      this.log(`node-sdk bot info warning: ${err instanceof Error ? err.message : String(err)}`)
+  private async fetchBotInfo(): Promise<LarkBotInfo> {
+    const res = await this.call<{ bot?: { open_id?: string; app_name?: string } }>('bot/v3/info', {
+      method: 'GET',
+      url: '/open-apis/bot/v3/info',
+      timeout: BOT_INFO_TIMEOUT_MS
+    })
+    const bot = (res.bot as { open_id?: string; app_name?: string } | undefined) ?? res.data?.bot
+    return {
+      openId: bot?.open_id,
+      appName: bot?.app_name
     }
   }
 
@@ -212,14 +250,15 @@ export class FeishuNodeSdkTransport implements LarkTransport {
       throw new Error('@larksuiteoapi/node-sdk WSClient / EventDispatcher unavailable')
     }
     this.setStatus({ state: 'connecting', since: Date.now(), error: undefined })
-    // Bounded (BOT_INFO_TIMEOUT_MS): a stalled identity lookup delays the socket by at most 5 s.
-    await this.fetchBotInfo()
+    // Bounded (BOT_INFO_TIMEOUT_MS): a stalled identity lookup delays the socket by at most 5 s,
+    // and failures retry automatically via BotInfoTracker.
+    await this.botInfoTracker.start()
 
     const dispatcher = new this.sdk.EventDispatcher({ logger: this.logger }).register({
       'im.message.receive_v1': async (data: unknown) => {
         const raw = data as {
           event_id?: string
-          sender?: { sender_id?: { open_id?: string }; sender_type?: string }
+          sender?: { sender_id?: { open_id?: string; union_id?: string }; sender_type?: string }
           message?: {
             message_id?: string
             root_id?: string
@@ -244,6 +283,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
           parentId: msg.parent_id || undefined,
           threadId: msg.thread_id || undefined,
           senderOpenId: raw.sender?.sender_id?.open_id ?? '',
+          senderUnionId: raw.sender?.sender_id?.union_id || undefined,
           senderType: raw.sender?.sender_type ?? 'user',
           messageType: msg.message_type ?? 'text',
           rawContent: msg.content ?? '',
@@ -276,15 +316,22 @@ export class FeishuNodeSdkTransport implements LarkTransport {
       // reached after startup retries, fires `onReady`; losing an established connection fires
       // `onReconnecting`, then `onReconnected` on recovery. `connected` is published only from
       // those two readiness callbacks, so the worker flushes on the real handshake.
-      onReady: () => this.setStatus({ state: 'connected', since: Date.now(), error: undefined }),
+      onReady: () => {
+        this.setStatus({ state: 'connected', since: Date.now(), error: undefined })
+        this.botInfoTracker.triggerOnConnect()
+      },
       onReconnecting: () => this.setStatus({ state: 'connecting', since: Date.now() }),
-      onReconnected: () => this.setStatus({ state: 'connected', since: Date.now(), error: undefined }),
+      onReconnected: () => {
+        this.setStatus({ state: 'connected', since: Date.now(), error: undefined })
+        this.botInfoTracker.triggerOnConnect()
+      },
       onError: (err: Error) => this.setStatus({ state: 'error', since: Date.now(), error: err.message })
     })
     await this.wsClient.start({ eventDispatcher: dispatcher })
   }
 
   async stop(): Promise<void> {
+    this.botInfoTracker.stop()
     if (this.wsClient?.close) {
       await this.wsClient.close()
     }
