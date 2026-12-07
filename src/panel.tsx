@@ -3,7 +3,6 @@
 // plugin worker via plugin.request / plugin.on.
 import {
   atom,
-  Badge,
   Box,
   Button,
   Callout,
@@ -13,15 +12,16 @@ import {
   Collapsible,
   EmptyState,
   Heading,
+  IconButton,
   Input,
+  KeyValue,
   Link,
-  List,
-  ListItem,
   plugin,
   read,
   RelativeTime,
   Row,
   Select,
+  Separator,
   set,
   shell,
   Spinner,
@@ -30,22 +30,22 @@ import {
   Tab,
   Tabs,
   Text,
+  type KeyValueItem,
   type OrcaNode,
-  type PanelContext
+  type PanelContext,
+  type Tone
 } from 'orca'
 import { normalizeBotNameKey } from './routes'
-import { buildAutomationCommand, buildAppSetupChecklist, buildMcpToolCommand } from './setup-guide'
+import { buildAppSetupChecklist, buildAutomationCommand, buildMcpToolCommand } from './setup-guide'
 import {
   isGroupReplyMode,
-  maskFeishuId,
   validateRequestTimeoutSec,
   type AppRegistrationSnapshot,
-  type BotInfoStatus,
   type BotRouteSummary,
   type BridgeAppSnapshot,
   type BridgeSnapshot,
-  type ConnectionSnapshot,
   type ConnectionState,
+  type GroupReplyMode,
   type RequestSummary
 } from './types'
 import type { SettingsPatch } from './protocol'
@@ -57,26 +57,38 @@ const noticeAtom = atom<{ tone: 'success' | 'danger' | 'warning' | 'neutral'; te
   null
 )
 
+const activeTabAtom = atom<'apps' | 'requests' | 'settings'>('activeTab', 'apps')
 const selectedAppIdAtom = atom<string | null>('selectedAppId', null)
 const draftSyncedAppIdAtom = atom<string | null>('draftSyncedAppId', null)
 const addingAppAtom = atom<boolean>('addingApp', false)
 const addTabAtom = atom<'oneclick' | 'manual'>('addTab', 'oneclick')
-const replaceDisclosureOpenAtom = atom<boolean>('replaceDisclosureOpen', false)
 const addInheritChatsAtom = atom<boolean>('addInheritChats', true)
-const confirmDeleteAppIdAtom = atom<string | null>('confirmDeleteAppId', null)
 const requestFilterAppIdAtom = atom<string>('requestFilterAppId', 'all')
 
-// Selected-app detail drafts
-const secretDraftAtom = atom('secretDraft', '')
-const appIdDraftAtom = atom('appIdDraft', '')
-const domainDraftAtom = atom('domainDraft', 'https://open.feishu.cn')
-const webhookDraftAtom = atom('webhookDraft', '')
+// Settings tab read-only / edit & two-step confirmation states
+const editingBasicAtom = atom<boolean>('editingBasic', false)
+const editingOwnerNameAtom = atom<boolean>('editingOwnerName', false)
+const confirmRevokeAppIdAtom = atom<string | null>('confirmRevokeAppId', null)
+const editingCredentialsAtom = atom<boolean>('editingCredentials', false)
+const replaceDisclosureOpenAtom = atom<boolean>('replaceDisclosureOpen', false)
+const confirmDeleteAppIdAtom = atom<string | null>('confirmDeleteAppId', null)
+
+// Settings Section 1 drafts (basic & group config)
 const targetBotDraftAtom = atom('targetBotDraft', '')
+const webhookDraftAtom = atom('webhookDraft', '')
 const allowedChatIdsDraftAtom = atom('allowedChatIdsDraft', '')
 const botRoutesDraftAtom = atom('botRoutesDraft', '')
 const timeoutDraftAtom = atom('timeoutDraft', '')
-const wizardWebhookDraftAtom = atom('wizardWebhookDraft', '')
+const allowGroupPrefixDraftAtom = atom<boolean>('allowGroupPrefixDraft', false)
+const groupReplyModeDraftAtom = atom<GroupReplyMode>('groupReplyModeDraft', 'in-place')
+
+// Settings Section 2 draft (owner note)
 const ownerNameDraftAtom = atom('ownerNameDraft', '')
+
+// Settings Section 3 drafts (credentials)
+const appIdDraftAtom = atom('appIdDraft', '')
+const domainDraftAtom = atom('domainDraft', 'https://open.feishu.cn')
+const secretDraftAtom = atom('secretDraft', '')
 
 // Inline per-app fast webhook paste drafts (`appId -> url`)
 const inlineWebhooksAtom = atom<Record<string, string>>('inlineWebhooks', {})
@@ -99,6 +111,9 @@ const addManualCopyOwnerAtom = atom('addManualCopyOwner', AUTO_INHERIT_OWNER_OPT
 
 /** `finishedAt` of the one-click result the user dismissed, so its callout stays hidden. */
 const registrationDismissedAtom = atom<number | null>(null)
+
+const MINIMAL_SCOPE_SUMMARY =
+  'im:message、im:message:send_as_bot、im:message.p2p_msg:readonly、im:message.group_at_msg:readonly、im:message.reactions:write_only'
 
 function resolvedApps(snap: BridgeSnapshot): BridgeAppSnapshot[] {
   if (snap.apps && snap.apps.length > 0) return snap.apps
@@ -137,53 +152,110 @@ function getSelectedApp(snap: BridgeSnapshot): BridgeAppSnapshot | undefined {
   return apps.find((a) => a.appId === selectedId) ?? apps[0]
 }
 
-function loadAppDrafts(app: BridgeAppSnapshot | undefined, snap: BridgeSnapshot): void {
+function resetEditAndConfirmStates(): void {
+  set(editingBasicAtom, false)
+  set(editingOwnerNameAtom, false)
+  set(confirmRevokeAppIdAtom, null)
+  set(editingCredentialsAtom, false)
+  set(replaceDisclosureOpenAtom, false)
+  set(confirmDeleteAppIdAtom, null)
+}
+
+function loadBasicDrafts(app: BridgeAppSnapshot | undefined, snap: BridgeSnapshot): void {
+  set(targetBotDraftAtom, app?.targetBot ?? snap.targetBot ?? '')
+  set(webhookDraftAtom, '')
+  set(allowedChatIdsDraftAtom, (app ? app.allowedChatIds : snap.allowedChatIds).join(', '))
+  set(botRoutesDraftAtom, '')
+  set(timeoutDraftAtom, snap.requestTimeoutSec ? String(snap.requestTimeoutSec) : '600')
+  set(allowGroupPrefixDraftAtom, app?.allowGroupPrefixWithoutMention ?? snap.allowGroupPrefixWithoutMention)
+  set(groupReplyModeDraftAtom, app?.groupReplyMode ?? snap.groupReplyMode)
+}
+
+function loadCredentialDrafts(app: BridgeAppSnapshot | undefined, snap: BridgeSnapshot): void {
   set(appIdDraftAtom, app?.appId ?? snap.appId ?? '')
   set(domainDraftAtom, app?.domain ?? snap.domain ?? 'https://open.feishu.cn')
-  set(targetBotDraftAtom, app?.targetBot ?? snap.targetBot ?? '')
-  set(
-    allowedChatIdsDraftAtom,
-    (app ? app.allowedChatIds : snap.allowedChatIds).join(', ')
-  )
-  set(ownerNameDraftAtom, app?.ownerPairing.ownerName ?? snap.ownerPairing.ownerName ?? '')
   set(secretDraftAtom, '')
-  set(webhookDraftAtom, '')
-  set(botRoutesDraftAtom, '')
-  set(wizardWebhookDraftAtom, '')
+}
+
+function loadAppDrafts(app: BridgeAppSnapshot | undefined, snap: BridgeSnapshot): void {
+  loadBasicDrafts(app, snap)
+  set(ownerNameDraftAtom, app?.ownerPairing.ownerName ?? snap.ownerPairing.ownerName ?? '')
+  loadCredentialDrafts(app, snap)
 }
 
 function syncDraftsFromSnapshot(snap: BridgeSnapshot): void {
   const apps = resolvedApps(snap)
   const currentSelectedId = read(selectedAppIdAtom)
-  const selected = apps.find((a) => a.appId === currentSelectedId) ?? apps[0]
-  if ((selected?.appId ?? null) !== currentSelectedId) {
-    set(selectedAppIdAtom, selected?.appId ?? null)
+  const reg = snap.registration
+  let selected = apps.find((a) => a.appId === currentSelectedId)
+  if (!selected && reg.mode === 'replace' && reg.targetAppId) {
+    selected = apps.find((a) => a.appId === reg.targetAppId)
+  }
+  if (!selected) {
+    selected = apps[0]
+  }
+  const nextSelectedId = selected?.appId ?? null
+  if (nextSelectedId !== currentSelectedId) {
+    set(selectedAppIdAtom, nextSelectedId)
+    resetEditAndConfirmStates()
   }
 
   const targetKey = selected?.appId ?? (snap.appId || null)
   if (read(draftSyncedAppIdAtom) !== targetKey) {
     loadAppDrafts(selected, snap)
     set(draftSyncedAppIdAtom, targetKey)
-  } else {
-    if (!read(appIdDraftAtom) && (selected?.appId || snap.appId)) {
-      set(appIdDraftAtom, selected?.appId || snap.appId)
-    }
-    if (!read(targetBotDraftAtom) && (selected?.targetBot || snap.targetBot)) {
-      set(targetBotDraftAtom, selected?.targetBot || snap.targetBot)
-    }
-  }
-
-  if (!read(timeoutDraftAtom) && snap.requestTimeoutSec) {
-    set(timeoutDraftAtom, String(snap.requestTimeoutSec))
   }
 }
 
 function selectApp(app: BridgeAppSnapshot, snap: BridgeSnapshot): void {
   set(selectedAppIdAtom, app.appId)
   set(draftSyncedAppIdAtom, app.appId)
+  resetEditAndConfirmStates()
+  loadAppDrafts(app, snap)
+}
+
+function openAppSettings(app: BridgeAppSnapshot, snap: BridgeSnapshot): void {
+  selectApp(app, snap)
+  set(activeTabAtom, 'settings')
+}
+
+function beginEditBasic(app: BridgeAppSnapshot, snap: BridgeSnapshot): void {
+  loadBasicDrafts(app, snap)
+  set(confirmRevokeAppIdAtom, null)
+  set(confirmDeleteAppIdAtom, null)
+  set(editingBasicAtom, true)
+}
+
+function cancelEditBasic(app: BridgeAppSnapshot, snap: BridgeSnapshot): void {
+  loadBasicDrafts(app, snap)
+  set(confirmRevokeAppIdAtom, null)
+  set(confirmDeleteAppIdAtom, null)
+  set(editingBasicAtom, false)
+}
+
+function beginEditOwnerName(app: BridgeAppSnapshot): void {
+  set(ownerNameDraftAtom, app.ownerPairing.ownerName ?? '')
+  set(confirmRevokeAppIdAtom, null)
+  set(editingOwnerNameAtom, true)
+}
+
+function cancelEditOwnerName(app: BridgeAppSnapshot): void {
+  set(ownerNameDraftAtom, app.ownerPairing.ownerName ?? '')
+  set(editingOwnerNameAtom, false)
+}
+
+function beginEditCredentials(app: BridgeAppSnapshot, snap: BridgeSnapshot): void {
+  loadCredentialDrafts(app, snap)
   set(confirmDeleteAppIdAtom, null)
   set(replaceDisclosureOpenAtom, false)
-  loadAppDrafts(app, snap)
+  set(editingCredentialsAtom, true)
+}
+
+function cancelEditCredentials(app: BridgeAppSnapshot, snap: BridgeSnapshot): void {
+  loadCredentialDrafts(app, snap)
+  set(confirmDeleteAppIdAtom, null)
+  set(replaceDisclosureOpenAtom, false)
+  set(editingCredentialsAtom, false)
 }
 
 async function refreshSnapshot(): Promise<void> {
@@ -229,63 +301,141 @@ function scopedTargetAppArg(snap: BridgeSnapshot, appId?: string): { targetAppId
   return { targetAppId: appId }
 }
 
-async function handleSaveSecret(snap: BridgeSnapshot, appId?: string): Promise<void> {
-  const secret = read(secretDraftAtom).trim()
-  if (!secret) {
-    set(noticeAtom, { tone: 'warning', text: '请先输入 Feishu App Secret。' })
-    return
-  }
-  await runAction('saveSecret', async () => {
-    await plugin.request('bridge.saveSecret', { ...scopedAppArg(snap, appId), appSecret: secret })
-    set(secretDraftAtom, '')
-    set(noticeAtom, {
-      tone: 'success',
-      text: 'App Secret 已安全写入 Orca secrets:own，凭证就绪后将自动连接。'
-    })
-    await refreshSnapshot()
-  })
-}
-
 async function handleClearSecret(snap: BridgeSnapshot, appId?: string): Promise<void> {
   await runAction('clearSecret', async () => {
     await plugin.request('bridge.clearSecret', scopedAppArg(snap, appId))
     set(secretDraftAtom, '')
+    set(confirmDeleteAppIdAtom, null)
+    set(replaceDisclosureOpenAtom, false)
+    set(editingCredentialsAtom, false)
     set(noticeAtom, { tone: 'neutral', text: '已清除 App Secret 并断开长连接。' })
     await refreshSnapshot()
   })
 }
 
-async function handleSaveQuickConfig(snap: BridgeSnapshot, targetAppId?: string): Promise<void> {
+async function handleSaveCredentials(snap: BridgeSnapshot, selected: BridgeAppSnapshot): Promise<void> {
+  const nextAppId = read(appIdDraftAtom).trim()
+  const nextDomain = read(domainDraftAtom).trim() || selected.domain
+  const nextSecret = read(secretDraftAtom).trim()
+
+  if (!nextAppId) {
+    set(noticeAtom, { tone: 'warning', text: '请输入 Feishu App ID（如 cli_xxxx）。' })
+    return
+  }
+
+  const apps = resolvedApps(snap)
+  const idChanged = nextAppId !== selected.appId
+  const domainChanged = nextDomain !== selected.domain
+
+  if (!idChanged && !domainChanged && !nextSecret) {
+    set(confirmDeleteAppIdAtom, null)
+    set(replaceDisclosureOpenAtom, false)
+    set(editingCredentialsAtom, false)
+    set(noticeAtom, { tone: 'neutral', text: '凭证配置未变更。' })
+    return
+  }
+
+  await runAction('saveCredentials', async () => {
+    if (!idChanged && !domainChanged && nextSecret) {
+      await plugin.request('bridge.saveSecret', {
+        ...scopedAppArg(snap, selected.appId),
+        appSecret: nextSecret
+      })
+      set(secretDraftAtom, '')
+      set(confirmDeleteAppIdAtom, null)
+      set(replaceDisclosureOpenAtom, false)
+      set(editingCredentialsAtom, false)
+      set(noticeAtom, {
+        tone: 'success',
+        text: 'App Secret 已安全写入 Orca secrets:own，凭证就绪后将自动连接。'
+      })
+      await refreshSnapshot()
+      return
+    }
+
+    if (apps.length > 1) {
+      const nextSnap = await plugin.request('bridge.upsertApp', {
+        mode: 'edit',
+        previousAppId: selected.appId,
+        appId: nextAppId,
+        domain: nextDomain,
+        ...(nextSecret ? { appSecret: nextSecret } : {})
+      })
+      set(snapshotAtom, nextSnap)
+      const updatedApp = resolvedApps(nextSnap).find((a) => a.appId === nextAppId)
+      set(selectedAppIdAtom, nextAppId)
+      set(draftSyncedAppIdAtom, nextAppId)
+      loadAppDrafts(updatedApp, nextSnap)
+    } else {
+      const patch: SettingsPatch & { appId?: string } = {}
+      if (idChanged) patch.appId = nextAppId
+      if (domainChanged) patch.domain = nextDomain
+      const nextSnap = await plugin.request('bridge.updateSettings', patch)
+      set(snapshotAtom, nextSnap)
+      const updatedApp = resolvedApps(nextSnap).find((a) => a.appId === nextAppId)
+      set(selectedAppIdAtom, nextAppId)
+      set(draftSyncedAppIdAtom, nextAppId)
+      loadAppDrafts(updatedApp, nextSnap)
+      if (nextSecret) {
+        await plugin.request('bridge.saveSecret', {
+          ...scopedAppArg(nextSnap, nextAppId),
+          appSecret: nextSecret
+        })
+        await refreshSnapshot()
+      }
+    }
+
+    set(secretDraftAtom, '')
+    set(confirmDeleteAppIdAtom, null)
+    set(replaceDisclosureOpenAtom, false)
+    set(editingCredentialsAtom, false)
+    set(noticeAtom, {
+      tone: 'success',
+      text: '应用凭证已保存，凭证就绪后将自动连接。'
+    })
+  })
+}
+
+async function handleSaveBasicConfig(snap: BridgeSnapshot, selected: BridgeAppSnapshot): Promise<void> {
   const timeoutRaw = read(timeoutDraftAtom).trim()
   let requestTimeoutSec: number | undefined
   if (timeoutRaw) {
     const checked = validateRequestTimeoutSec(timeoutRaw)
     if (!checked.ok) {
-      set(noticeAtom, { tone: 'warning', text: '请求超时需为 5–3600 之间的整数秒（默认 600 秒 = 10 分钟）。' })
+      set(noticeAtom, {
+        tone: 'warning',
+        text: '请求超时需为 5–3600 之间的整数秒（默认 600 秒 = 10 分钟）。'
+      })
       return
     }
     requestTimeoutSec = checked.value
   }
-  await runAction('saveConfig', async () => {
-    const patch: SettingsPatch & { appId?: string } = {}
-    const appIdDraft = read(appIdDraftAtom).trim()
-    const domain = read(domainDraftAtom).trim()
+
+  const webhookUrl = read(webhookDraftAtom).trim()
+  if (webhookUrl && !/^https?:\/\/\S+$/i.test(webhookUrl)) {
+    set(noticeAtom, { tone: 'warning', text: 'Webhook URL 需为有效的 https:// 地址（或留空保持不变）。' })
+    return
+  }
+
+  await runAction('saveBasicConfig', async () => {
     const targetBot = read(targetBotDraftAtom).trim()
-    const webhookUrl = read(webhookDraftAtom).trim()
     const allowedChatIds = read(allowedChatIdsDraftAtom).trim()
     const botRoutes = read(botRoutesDraftAtom).trim()
+    const allowGroupPrefixWithoutMention = read(allowGroupPrefixDraftAtom)
+    const groupReplyMode = read(groupReplyModeDraftAtom)
     const apps = resolvedApps(snap)
 
-    if (apps.length > 1 && targetAppId) {
+    if (apps.length > 1) {
       const nextSnap = await plugin.request('bridge.upsertApp', {
         mode: 'edit',
-        previousAppId: targetAppId,
-        appId: appIdDraft || targetAppId,
-        ...(domain ? { domain } : {}),
+        previousAppId: selected.appId,
+        appId: selected.appId,
         ...(targetBot ? { targetBot } : {}),
         ...(webhookUrl ? { webhookUrl } : {}),
         allowedChatIds,
-        ...(botRoutes ? { botRoutes } : {})
+        ...(botRoutes ? { botRoutes } : {}),
+        allowGroupPrefixWithoutMention,
+        groupReplyMode
       })
       if (requestTimeoutSec !== undefined && requestTimeoutSec !== snap.requestTimeoutSec) {
         const withTimeout = await plugin.request('bridge.updateSettings', { requestTimeoutSec })
@@ -294,16 +444,15 @@ async function handleSaveQuickConfig(snap: BridgeSnapshot, targetAppId?: string)
       } else {
         set(snapshotAtom, nextSnap)
       }
-      if (appIdDraft && appIdDraft !== targetAppId) {
-        set(selectedAppIdAtom, appIdDraft)
-        set(draftSyncedAppIdAtom, appIdDraft)
-      }
     } else {
-      if (appIdDraft) patch.appId = appIdDraft
-      if (domain && domain !== snap.domain) patch.domain = domain
+      const patch: SettingsPatch & { targetAppId?: string } = {
+        ...scopedTargetAppArg(snap, selected.appId),
+        allowGroupPrefixWithoutMention,
+        groupReplyMode
+      }
       if (targetBot) patch.targetBot = targetBot
       if (webhookUrl) patch.webhookUrl = webhookUrl
-      if (allowedChatIds !== snap.allowedChatIds.join(', ')) patch.allowedChatIds = allowedChatIds
+      if (allowedChatIds !== selected.allowedChatIds.join(', ')) patch.allowedChatIds = allowedChatIds
       if (botRoutes) patch.botRoutes = botRoutes
       if (requestTimeoutSec !== undefined) patch.requestTimeoutSec = requestTimeoutSec
       const nextSnap = await plugin.request('bridge.updateSettings', patch)
@@ -311,29 +460,13 @@ async function handleSaveQuickConfig(snap: BridgeSnapshot, targetAppId?: string)
       set(timeoutDraftAtom, String(nextSnap.requestTimeoutSec))
     }
 
-    if (webhookUrl) set(webhookDraftAtom, '')
-    if (botRoutes) set(botRoutesDraftAtom, '')
+    set(webhookDraftAtom, '')
+    set(botRoutesDraftAtom, '')
+    set(editingBasicAtom, false)
     set(noticeAtom, {
       tone: 'success',
-      text: '基础配置已保存到插件设置，凭证就绪后将自动连接。'
+      text: '基础与群聊配置已保存。'
     })
-  })
-}
-
-/** Group trigger / reply-mode toggles apply immediately (no separate save button). */
-async function handleGroupSetting(
-  snap: BridgeSnapshot,
-  appId: string | undefined,
-  patch: SettingsPatch,
-  okText: string
-): Promise<void> {
-  await runAction('groupSetting', async () => {
-    const nextSnap = await plugin.request('bridge.updateSettings', {
-      ...patch,
-      ...scopedTargetAppArg(snap, appId)
-    })
-    set(snapshotAtom, nextSnap)
-    set(noticeAtom, { tone: 'success', text: okText })
   })
 }
 
@@ -367,6 +500,7 @@ async function handleStartRegistration(options: {
         addNew: true,
         ...(targetBot ? { targetBot } : {})
       }
+      set(addTabAtom, 'oneclick')
       set(addingAppAtom, false)
     } else if (options.addNew) {
       const oneClickTarget = (options.targetBot ?? read(addOneClickTargetBotAtom)).trim()
@@ -429,24 +563,7 @@ async function handleOpenExternal(url: string): Promise<void> {
   }
 }
 
-async function handleSaveWizardWebhook(snap: BridgeSnapshot, appId?: string): Promise<void> {
-  const webhookUrl = read(wizardWebhookDraftAtom).trim()
-  if (!/^https?:\/\/\S+$/i.test(webhookUrl)) {
-    set(noticeAtom, { tone: 'warning', text: '请粘贴 Orca 自动化卡片上 Copy URL 得到的 https:// 地址。' })
-    return
-  }
-  await runAction('saveWebhook', async () => {
-    const nextSnap = await plugin.request('bridge.updateSettings', {
-      webhookUrl,
-      ...scopedTargetAppArg(snap, appId)
-    })
-    set(snapshotAtom, nextSnap)
-    set(wizardWebhookDraftAtom, '')
-    set(noticeAtom, { tone: 'success', text: 'Webhook URL 已保存到插件设置（面板只显示脱敏预览）。' })
-  })
-}
-
-async function handleSaveInlineWebhook(app: BridgeAppSnapshot): Promise<void> {
+async function handleSaveInlineWebhook(snap: BridgeSnapshot, app: BridgeAppSnapshot): Promise<void> {
   const drafts = read(inlineWebhooksAtom)
   const webhookUrl = (drafts[app.appId] ?? '').trim()
   if (!/^https?:\/\/\S+$/i.test(webhookUrl)) {
@@ -454,11 +571,18 @@ async function handleSaveInlineWebhook(app: BridgeAppSnapshot): Promise<void> {
     return
   }
   await runAction(`inlineWebhook:${app.appId}`, async () => {
-    const nextSnap = await plugin.request('bridge.upsertApp', {
-      mode: 'edit',
-      appId: app.appId,
-      webhookUrl
-    })
+    const apps = resolvedApps(snap)
+    const nextSnap =
+      apps.length > 1
+        ? await plugin.request('bridge.upsertApp', {
+            mode: 'edit',
+            appId: app.appId,
+            webhookUrl
+          })
+        : await plugin.request('bridge.updateSettings', {
+            webhookUrl,
+            ...scopedTargetAppArg(snap, app.appId)
+          })
     set(snapshotAtom, nextSnap)
     const nextDrafts = { ...read(inlineWebhooksAtom) }
     delete nextDrafts[app.appId]
@@ -518,6 +642,7 @@ async function handleAddManualApp(): Promise<void> {
     set(snapshotAtom, nextSnap)
     set(selectedAppIdAtom, appId)
     set(draftSyncedAppIdAtom, null)
+    resetEditAndConfirmStates()
     syncDraftsFromSnapshot(nextSnap)
     set(addingAppAtom, false)
     set(addManualAppIdAtom, '')
@@ -534,13 +659,16 @@ async function handleAddManualApp(): Promise<void> {
 async function handleDeleteApp(appId: string): Promise<void> {
   await runAction(`deleteApp:${appId}`, async () => {
     const nextSnap = await plugin.request('bridge.deleteApp', { appId })
-    set(confirmDeleteAppIdAtom, null)
+    resetEditAndConfirmStates()
     if (read(requestFilterAppIdAtom) === appId) {
       set(requestFilterAppIdAtom, 'all')
     }
     set(snapshotAtom, nextSnap)
     set(draftSyncedAppIdAtom, null)
     syncDraftsFromSnapshot(nextSnap)
+    if (read(activeTabAtom) === 'settings') {
+      set(activeTabAtom, 'apps')
+    }
     set(noticeAtom, { tone: 'neutral', text: `已删除飞书应用 ${appId} 及其密钥和配对状态。` })
   })
 }
@@ -579,7 +707,11 @@ async function handleSaveOwnerName(appId: string): Promise<void> {
   await runAction(`ownerName:${appId}`, async () => {
     const nextSnap = await plugin.request('bridge.updateOwnerName', { appId, ownerName })
     set(snapshotAtom, nextSnap)
-    set(noticeAtom, { tone: 'success', text: ownerName ? `已更新 Owner 备注名：${ownerName}` : '已清除 Owner 备注名。' })
+    set(editingOwnerNameAtom, false)
+    set(noticeAtom, {
+      tone: 'success',
+      text: ownerName ? `已更新 Owner 备注名：${ownerName}` : '已清除 Owner 备注名。'
+    })
   })
 }
 
@@ -597,6 +729,8 @@ async function handleGeneratePairingCode(snap: BridgeSnapshot, appId?: string): 
 async function handleRevokePairing(snap: BridgeSnapshot, appId?: string): Promise<void> {
   await runAction('revokePairing', async () => {
     await plugin.request('bridge.revokePairing', scopedAppArg(snap, appId))
+    set(confirmRevokeAppIdAtom, null)
+    set(editingOwnerNameAtom, false)
     set(noticeAtom, { tone: 'warning', text: '已核销当前 Owner 绑定与待配对码。' })
     await refreshSnapshot()
   })
@@ -606,7 +740,7 @@ async function handleReconnect(snap: BridgeSnapshot, appId?: string): Promise<vo
   await runAction(`reconnect:${appId ?? 'all'}`, async () => {
     const res = await plugin.request('bridge.reconnect', scopedAppArg(snap, appId))
     if (res.ok) {
-      set(noticeAtom, { tone: 'success', text: `飞书长连接状态：${res.state}` })
+      set(noticeAtom, { tone: 'success', text: `飞书长连接状态：${connectionLabel(res.state)}` })
     } else {
       set(noticeAtom, { tone: 'danger', text: res.error ?? '重连失败' })
     }
@@ -620,7 +754,7 @@ async function handleReconnectAll(): Promise<void> {
     if (res.ok) {
       set(noticeAtom, { tone: 'success', text: '已重连所有已启用的飞书应用。' })
     } else {
-      set(noticeAtom, { tone: 'warning', text: res.error ?? '部分应用重连失败，请查看各应用卡片。' })
+      set(noticeAtom, { tone: 'warning', text: res.error ?? '部分应用重连失败，请查看各应用状态。' })
     }
     await refreshSnapshot()
   })
@@ -642,9 +776,7 @@ async function handleDisconnectAll(): Promise<void> {
   })
 }
 
-function connectionTone(
-  state: ConnectionState
-): 'neutral' | 'accent' | 'success' | 'warning' | 'danger' {
+function connectionTone(state: ConnectionState): Tone | undefined {
   switch (state) {
     case 'connected':
       return 'success'
@@ -653,90 +785,105 @@ function connectionTone(
     case 'error':
       return 'danger'
     default:
-      return 'neutral'
+      return undefined
   }
 }
 
 function connectionLabel(state: ConnectionState): string {
   switch (state) {
     case 'connected':
-      return 'Online'
+      return '在线'
     case 'connecting':
-      return 'Connecting'
+      return '连接中'
     case 'error':
-      return 'Error'
+      return '异常'
     case 'offline':
-      return 'Offline'
+      return '离线'
     case 'unconfigured':
-      return 'Setup Required'
+      return '待配置'
   }
 }
 
-function botInfoTone(status: BotInfoStatus, connState: ConnectionState): 'success' | 'warning' | 'danger' | 'neutral' {
-  if (status === 'ok') return 'success'
-  if (status === 'retrying') return 'warning'
-  if (status === 'error') return 'danger'
-  return connState === 'connected' ? 'warning' : 'neutral'
-}
-
-function botInfoLabel(conn: ConnectionSnapshot): string {
-  if (conn.botInfoStatus === 'ok' && conn.botOpenId) return `Bot ID: ${conn.botOpenId}`
-  if (conn.botInfoStatus === 'retrying') return `Bot ID 重试中 (${conn.botInfoRetryCount})`
-  if (conn.botInfoStatus === 'error') return `Bot ID 获取失败 (${conn.botInfoRetryCount})`
-  if (conn.state === 'connected') return 'Bot ID 未获取'
-  return 'Bot ID 待获取'
-}
-
-function aggregatedStatusBadge(snap: BridgeSnapshot): { tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'; label: string } {
+function headerSummaryText(snap: BridgeSnapshot): string {
   const apps = resolvedApps(snap)
-  if (apps.length <= 1) {
-    return { tone: connectionTone(snap.connection.state), label: connectionLabel(snap.connection.state) }
-  }
+  if (apps.length === 0) return '未配置'
+  if (apps.length === 1) return connectionLabel(apps[0].connection.state)
   const enabled = apps.filter((a) => a.enabled)
-  const online = enabled.filter((a) => a.connection.state === 'connected').length
-  const anyError = enabled.some((a) => a.connection.state === 'error')
-  const anyBotIssue = enabled.some(
-    (a) => a.connection.state === 'connected' && (a.connection.botInfoStatus === 'retrying' || a.connection.botInfoStatus === 'error')
-  )
-  const tone =
-    online === enabled.length && enabled.length > 0
-      ? anyBotIssue
-        ? 'warning'
-        : 'success'
-      : online > 0
-        ? 'warning'
-        : anyError
-          ? 'danger'
-          : 'neutral'
-  return { tone, label: `${online}/${enabled.length} Online` }
+  const pool = enabled.length > 0 ? enabled : apps
+  const online = pool.filter((a) => a.connection.state === 'connected').length
+  return `${online}/${pool.length} 在线`
 }
 
-function requestTone(
-  req: RequestSummary
-): 'neutral' | 'accent' | 'success' | 'warning' | 'danger' {
+function requestTone(req: RequestSummary): Tone {
   if (req.outcome === 'completed') return 'success'
-  if (req.outcome === 'timeout') return 'warning'
+  if (req.outcome === 'timeout' || req.status === 'timeout') return 'warning'
   if (req.outcome === 'failed' || req.status === 'failed') return 'danger'
-  if (req.status === 'dispatched') return 'accent'
-  return 'neutral'
+  if (req.status === 'completed') return 'success'
+  return 'accent'
 }
 
 function requestLabel(req: RequestSummary): string {
   if (req.kind === 'notify') {
-    return req.outcome === 'failed' ? 'Failed' : 'Sent'
+    return req.outcome === 'failed' || req.status === 'failed' ? '失败' : '已发送'
   }
   if (req.status === 'posted' && req.outcome) {
     return req.outcome === 'completed'
-      ? 'Completed'
+      ? '已完成'
       : req.outcome === 'timeout'
-        ? 'Timeout'
-        : 'Failed'
+        ? '已超时'
+        : '失败'
   }
-  return req.status
+  switch (req.status) {
+    case 'completed':
+      return '已完成'
+    case 'timeout':
+      return '已超时'
+    case 'failed':
+      return '失败'
+    default:
+      return '执行中'
+  }
 }
 
-const MINIMAL_SCOPE_SUMMARY =
-  'im:message、im:message:send_as_bot、im:message.p2p_msg:readonly、im:message.group_at_msg:readonly、im:message.reactions:write_only'
+function requestChannelLabel(req: RequestSummary): string {
+  if (req.chatType === 'p2p') return '私聊'
+  return req.repliedToOwnerDm ? '群聊→私聊' : '群聊'
+}
+
+function formatDateTime(ms: number): string {
+  const d = new Date(ms)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+function joinWithSeparators(items: ReadonlyArray<{ key: string; node: OrcaNode }>): OrcaNode[] {
+  const out: OrcaNode[] = []
+  items.forEach((item, idx) => {
+    if (idx > 0) out.push(<Separator key={`sep-${item.key}`} />)
+    out.push(item.node)
+  })
+  return out
+}
+
+function joinWithDots(items: ReadonlyArray<{ key: string; node: OrcaNode } | null>): OrcaNode[] {
+  const present = items.filter((item): item is { key: string; node: OrcaNode } => item !== null)
+  const out: OrcaNode[] = []
+  present.forEach((item, idx) => {
+    if (idx > 0) {
+      out.push(
+        <Text key={`dot-${item.key}`} size="xs" muted>
+          ·
+        </Text>
+      )
+    }
+    out.push(item.node)
+  })
+  return out
+}
+
+function isReplaceRegistration(reg: AppRegistrationSnapshot): boolean {
+  return reg.mode === 'replace' || (!reg.mode && Boolean(reg.targetAppId))
+}
 
 function registrationResultVisible(reg: AppRegistrationSnapshot): boolean {
   return (
@@ -767,7 +914,7 @@ function renderRegistrationResult(
           <Text size="sm">
             {reg.ownerPrebound
               ? '已记下创建者的飞书账号：你第一次私聊机器人时，只有账号核对一致才会自动认主，其他账号不会被认主。'
-              : '没有拿到创建者账号，请用下方「生成配对码」，在私聊中发送 /pair <配对码> 认主。'}
+              : '没有拿到创建者账号，请在「设置」Tab 的「Owner 认主配对」里生成配对码并发送 /pair。'}
           </Text>
           <Text size="xs" muted>
             如果机器人收不到消息：在开发者后台确认「事件与回调」的订阅方式是「长连接」且已添加 im.message.receive_v1，或打开
@@ -930,122 +1077,12 @@ function getUnboundDiscoveredBots(snap: BridgeSnapshot): BotRouteSummary[] {
   return Array.from(merged.values())
 }
 
-function renderAddMoreBotsCard(
+function renderAddAppCard(
   snap: BridgeSnapshot,
   busy: string | null,
+  isInitialEmpty: boolean,
   showRegistrationHere: boolean
 ): OrcaNode {
-  const unboundBots = getUnboundDiscoveredBots(snap)
-  const reg = snap.registration
-  const waitingAny = reg.state === 'waiting' && Boolean(reg.verificationUrl)
-
-  return (
-    <Card
-      title={
-        unboundBots.length > 0
-          ? `添加更多 Bot 飞书应用（${unboundBots.length} 个待创建）`
-          : '添加更多 Bot 飞书应用'
-      }
-      description="每个 Orca Bot 绑定独立飞书机器人；新增时自动继承已有 Webhook、白名单群与 Owner"
-    >
-      <Stack gap="sm">
-        {showRegistrationHere
-          ? renderOneClickWaitingOrResult(
-              reg,
-              { addNew: true, targetBot: reg.targetBot, quickAdd: Boolean(reg.targetBot) },
-              busy
-            )
-          : null}
-        {unboundBots.length > 0 ? (
-          <Stack gap="xs">
-            {unboundBots.map((bot) => (
-              <Box key={bot.name} border radius="md" padding="sm">
-                <Row justify="between" align="center" wrap gap="xs">
-                  <Stack gap="xs">
-                    <Row gap="xs" align="center" wrap>
-                      <Text weight="semibold" size="sm">
-                        {bot.name}
-                      </Text>
-                      <Badge tone={bot.webhookConfigured ? 'success' : 'neutral'}>
-                        {bot.webhookConfigured ? '已自动匹配 Webhook' : '待配置 Webhook'}
-                      </Badge>
-                    </Row>
-                    <Text size="xs" muted>
-                      {bot.webhookConfigured
-                        ? `Webhook ${bot.webhookUrlPreview} · 将自动继承白名单群与 Owner`
-                        : '创建后可在应用卡片粘贴 Webhook URL · 将自动继承白名单群与 Owner'}
-                    </Text>
-                  </Stack>
-                  <Row gap="xs" wrap>
-                    <Button
-                      size="sm"
-                      variant="solid"
-                      icon="rocket"
-                      disabled={busy !== null || waitingAny}
-                      onPress={() =>
-                        void handleStartRegistration({
-                          addNew: true,
-                          targetBot: bot.name,
-                          quickAdd: true
-                        })
-                      }
-                    >
-                      一键创建
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      disabled={busy !== null}
-                      onPress={() => {
-                        set(addManualTargetBotAtom, bot.name)
-                        set(addTabAtom, 'manual')
-                        set(addingAppAtom, true)
-                      }}
-                    >
-                      手动填凭证
-                    </Button>
-                  </Row>
-                </Row>
-              </Box>
-            ))}
-          </Stack>
-        ) : (
-          <Text size="xs" muted>
-            需要为新的 Orca Bot 接入飞书吗？点击下方按钮一键新建或手动绑定独立飞书应用。
-          </Text>
-        )}
-        <Row gap="xs" wrap>
-          <Button
-            size="sm"
-            variant={unboundBots.length === 0 ? 'solid' : 'outline'}
-            icon="add"
-            disabled={busy !== null}
-            onPress={() => {
-              set(addTabAtom, 'oneclick')
-              set(addingAppAtom, true)
-            }}
-          >
-            添加自定义 Bot
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            icon="wrench"
-            disabled={busy !== null}
-            onPress={() => {
-              set(addTabAtom, 'manual')
-              set(addingAppAtom, true)
-            }}
-          >
-            手动填写 App ID / Secret
-          </Button>
-        </Row>
-      </Stack>
-    </Card>
-  )
-}
-
-function renderAddAppCard(snap: BridgeSnapshot, busy: string | null, isInitialEmpty: boolean): OrcaNode {
   const apps = resolvedApps(snap)
   const reg = snap.registration
   const waiting = reg.state === 'waiting' && Boolean(reg.verificationUrl)
@@ -1054,20 +1091,20 @@ function renderAddAppCard(snap: BridgeSnapshot, busy: string | null, isInitialEm
 
   return (
     <Card
-      title={isInitialEmpty ? '一键创建飞书机器人' : '添加飞书应用（1 个飞书机器人 ↔ 1 个 Orca Bot）'}
-      description="在飞书里确认一次自动新建应用，或手动输入现有应用的 App ID 与 Secret"
+      title="添加飞书应用"
+      description="每个飞书自建应用独立长连接，1 对 1 绑定本机 Orca Bot"
     >
       <Stack gap="sm">
-        <Row justify="between" align="center">
-          <Text size="xs" muted>
-            支持为每个 Orca Bot 绑定独立飞书机器人，共用本地 MCP 回传服务且零串台。
-          </Text>
-          {!isInitialEmpty && !waiting ? (
+        {!isInitialEmpty && !waiting ? (
+          <Row justify="between" align="center">
+            <Text size="xs" muted>
+              支持一键创建或手动填写凭证，自动继承白名单群与已有 Owner。
+            </Text>
             <Button size="xs" variant="ghost" onPress={() => set(addingAppAtom, false)}>
               收起
             </Button>
-          ) : null}
-        </Row>
+          </Row>
+        ) : null}
 
         <Tabs
           label="添加方式"
@@ -1076,7 +1113,13 @@ function renderAddAppCard(snap: BridgeSnapshot, busy: string | null, isInitialEm
         >
           <Tab value="oneclick" label="一键创建" icon="rocket">
             <Stack gap="sm">
-              {renderOneClickWaitingOrResult(reg, useAddNew ? { addNew: true } : { replaceExisting: false }, busy)}
+              {showRegistrationHere
+                ? renderOneClickWaitingOrResult(
+                    reg,
+                    useAddNew ? { addNew: true } : { replaceExisting: false },
+                    busy
+                  )
+                : null}
               {!waiting ? (
                 <Stack gap="xs">
                   <Text size="xs" muted>
@@ -1085,13 +1128,13 @@ function renderAddAppCard(snap: BridgeSnapshot, busy: string | null, isInitialEm
                   {useAddNew ? (
                     <Stack gap="xs">
                       <Input
-                        label="Target Orca Bot"
+                        label="绑定 Orca Bot"
                         placeholder="例如：Coder / 开发专家（将自动匹配已有 Webhook 路由）"
                         value={read(addOneClickTargetBotAtom)}
                         onChange={(v) => set(addOneClickTargetBotAtom, v)}
                       />
                       <Input
-                        label="Orca Bot Webhook URL（可选）"
+                        label="Webhook URL（可选）"
                         type="password"
                         placeholder="留空时自动按 Bot 名称从已有路由匹配；也可手动粘贴"
                         value={read(addOneClickWebhookAtom)}
@@ -1129,7 +1172,9 @@ function renderAddAppCard(snap: BridgeSnapshot, busy: string | null, isInitialEm
                       variant="solid"
                       icon="rocket"
                       disabled={busy !== null}
-                      onPress={() => void handleStartRegistration(useAddNew ? { addNew: true } : { replaceExisting: false })}
+                      onPress={() =>
+                        void handleStartRegistration(useAddNew ? { addNew: true } : { replaceExisting: false })
+                      }
                     >
                       {useAddNew ? '一键创建新飞书机器人' : '一键创建飞书机器人'}
                     </Button>
@@ -1139,7 +1184,7 @@ function renderAddAppCard(snap: BridgeSnapshot, busy: string | null, isInitialEm
             </Stack>
           </Tab>
 
-          <Tab value="manual" label="手动添加" icon="wrench">
+          <Tab value="manual" label="手动填凭证" icon="wrench">
             <Stack gap="xs">
               <Input
                 label="新应用 App ID"
@@ -1164,7 +1209,7 @@ function renderAddAppCard(snap: BridgeSnapshot, busy: string | null, isInitialEm
                 onChange={(v) => set(addManualDomainAtom, v)}
               />
               <Input
-                label="新应用 Target Orca Bot"
+                label="新应用绑定 Orca Bot"
                 placeholder="例如：Coder / 开发专家"
                 value={read(addManualTargetBotAtom)}
                 onChange={(v) => set(addManualTargetBotAtom, v)}
@@ -1221,273 +1266,44 @@ function renderAddAppCard(snap: BridgeSnapshot, busy: string | null, isInitialEm
   )
 }
 
-function renderOneClickReplaceCard(
-  snap: BridgeSnapshot,
-  selected: BridgeAppSnapshot,
-  busy: string | null,
-  showResultHere = true
-): OrcaNode {
-  const reg = snap.registration
-  const waiting = reg.state === 'waiting' && Boolean(reg.verificationUrl)
-  const replaceRegActive =
-    showResultHere && (waiting || registrationResultVisible(reg))
-  const isOpen = replaceRegActive || read(replaceDisclosureOpenAtom)
-  const retryOpts = { replaceExisting: true, replaceAppId: selected.appId }
-  return (
-    <Card
-      title="替换当前应用凭证（高级）"
-      description={`替换当前选中的 ${selected.targetBot} (${selected.appId}) 的飞书应用与凭证`}
-    >
-      <Stack gap="sm">
-        <Text size="xs" muted>
-          上方「添加更多 Bot 飞书应用」可为其他 Orca Bot 单独新建机器人；此处仅用于覆盖当前应用的 App ID 与 Secret。
-        </Text>
-        <Collapsible
-          title="展开：一键新建并替换当前飞书应用"
-          open={isOpen}
-          onChange={(next) => set(replaceDisclosureOpenAtom, next)}
-        >
-          <Stack gap="sm">
-            {showResultHere ? renderOneClickWaitingOrResult(reg, retryOpts, busy) : null}
-            {!waiting ? (
-              <Stack gap="xs">
-                <Text size="xs" muted>
-                  只申请插件用到的权限：{MINIMAL_SCOPE_SUMMARY}；事件 im.message.receive_v1（长连接接收）。改用一键新建的应用会替换当前 App ID / Secret，并重置该应用的 Owner 认主。
-                </Text>
-                <Row gap="xs">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    tone="warning"
-                    disabled={busy !== null}
-                    onPress={() => void handleStartRegistration(retryOpts)}
-                  >
-                    一键新建并替换当前应用
-                  </Button>
-                </Row>
-              </Stack>
-            ) : null}
-          </Stack>
-        </Collapsible>
-      </Stack>
-    </Card>
-  )
-}
-
-function renderAppCard(
-  snap: BridgeSnapshot,
-  app: BridgeAppSnapshot,
-  isSelected: boolean,
-  busy: string | null
-): OrcaNode {
-  const conn = app.connection
-  const owner = app.ownerPairing
-  const confirmingDelete = read(confirmDeleteAppIdAtom) === app.appId
-  const inlineDraft = read(inlineWebhooksAtom)[app.appId] ?? ''
-  const botInfoNeedsAttention = conn.botInfoStatus === 'retrying' || conn.botInfoStatus === 'error'
-  const showQuickPaste = !app.webhookConfigured
-
-  return (
-    <Box key={app.appId} border={isSelected ? 'accent' : true} radius="md" padding="sm">
-      <Stack gap="xs">
-        <Row justify="between" align="center" wrap>
-          <Row gap="xs" align="center" wrap>
-            <Text weight="semibold" size="sm">
-              {app.targetBot}
-            </Text>
-            <Code>{app.appId}</Code>
-            {app.legacyPrimary ? <Badge tone="neutral">主应用</Badge> : null}
-          </Row>
-          <Row gap="xs" align="center">
-            <Badge tone={connectionTone(conn.state)}>{connectionLabel(conn.state)}</Badge>
-          </Row>
-        </Row>
-
-        <Row gap="xs" align="center" wrap>
-          <Badge tone={botInfoTone(conn.botInfoStatus, conn.state)}>{botInfoLabel(conn)}</Badge>
-          <Badge tone={owner.ownerOpenId ? 'success' : owner.expectedOwnerOpenId || owner.expectedOwnerUnionId ? 'accent' : 'warning'}>
-            {owner.ownerOpenId
-              ? owner.ownerName
-                ? `Owner: ${owner.ownerName}`
-                : `Owner: ${owner.ownerOpenId}`
-              : owner.expectedOwnerOpenId || owner.expectedOwnerUnionId
-                ? 'Awaiting First DM'
-                : 'Unpaired'}
-          </Badge>
-          <Badge tone={app.webhookConfigured ? 'success' : 'warning'}>
-            {app.webhookConfigured ? `Webhook: ${app.webhookUrlPreview}` : 'Webhook 未配置'}
-          </Badge>
-          <Badge tone="neutral">{`白名单群 ${app.allowedChatIds.length}`}</Badge>
-          {app.routes.length > 1 ? <Badge tone="accent">{`+${app.routes.length - 1} 路由`}</Badge> : null}
-        </Row>
-
-        {botInfoNeedsAttention ? (
-          <Callout
-            tone={conn.botInfoStatus === 'error' ? 'danger' : 'warning'}
-            icon="warning"
-            title="Bot Open ID 获取异常"
-          >
-            <Stack gap="xs">
-              <Text size="xs">
-                {conn.botInfoError ?? 'bot/v3/info 请求超时或失败，正在自动重试。'}
-                {conn.botInfoRetryCount > 0 ? `（已重试 ${conn.botInfoRetryCount} 次）` : ''}
-              </Text>
-              {conn.botInfoLastAttemptAt ? (
-                <Text size="xs" muted>
-                  最近尝试：<RelativeTime at={conn.botInfoLastAttemptAt} /> · 获取成功前群聊 @机器人 暂不可用，私聊正常。
-                </Text>
-              ) : null}
-              <Row gap="xs">
-                <Button
-                  size="xs"
-                  variant="outline"
-                  icon="refresh"
-                  disabled={busy !== null}
-                  onPress={() => void handleRetryBotInfo(snap, app.appId)}
-                >
-                  重试 Bot ID
-                </Button>
-              </Row>
-            </Stack>
-          </Callout>
-        ) : null}
-
-        {conn.error ? (
-          <Callout tone="danger" icon="error" title="连接异常">
-            <Text size="xs">{conn.error}</Text>
-          </Callout>
-        ) : null}
-
-        {showQuickPaste ? (
-          <Row gap="xs" align="end">
-            <Box grow>
-              <Input
-                label={`快速粘贴 ${app.targetBot} Webhook URL`}
-                type="password"
-                placeholder="粘贴该 Bot 自动化卡片的 Copy URL"
-                value={inlineDraft}
-                onChange={(val) =>
-                  set(inlineWebhooksAtom, { ...read(inlineWebhooksAtom), [app.appId]: val })
-                }
-                onSubmit={() => void handleSaveInlineWebhook(app)}
-              />
-            </Box>
-            <Button
-              size="sm"
-              variant="solid"
-              disabled={busy !== null}
-              onPress={() => void handleSaveInlineWebhook(app)}
-            >
-              保存
-            </Button>
-          </Row>
-        ) : null}
-
-        <Row gap="xs" wrap align="center" justify="between">
-          <Row gap="xs" wrap>
-            <Button
-              size="xs"
-              variant={isSelected ? 'solid' : 'outline'}
-              onPress={() => selectApp(app, snap)}
-            >
-              {isSelected ? '当前管理' : '管理'}
-            </Button>
-            <Button
-              size="xs"
-              variant="outline"
-              icon="refresh"
-              disabled={busy !== null}
-              onPress={() => void handleReconnect(snap, app.appId)}
-            >
-              Reconnect
-            </Button>
-            <Button
-              size="xs"
-              variant="ghost"
-              icon="stop"
-              disabled={busy !== null || conn.state === 'offline' || conn.state === 'unconfigured'}
-              onPress={() => void handleDisconnect(snap, app.appId)}
-            >
-              Disconnect
-            </Button>
-          </Row>
-
-          {confirmingDelete ? (
-            <Row gap="xs">
-              <Button
-                size="xs"
-                variant="solid"
-                tone="danger"
-                disabled={busy !== null}
-                onPress={() => void handleDeleteApp(app.appId)}
-              >
-                确认删除
-              </Button>
-              <Button size="xs" variant="ghost" onPress={() => set(confirmDeleteAppIdAtom, null)}>
-                取消
-              </Button>
-            </Row>
-          ) : (
-            <Button
-              size="xs"
-              variant="ghost"
-              tone="danger"
-              icon="delete"
-              disabled={busy !== null}
-              onPress={() => set(confirmDeleteAppIdAtom, app.appId)}
-            >
-              删除
-            </Button>
-          )}
-        </Row>
-      </Stack>
-    </Box>
-  )
-}
-
-function renderSetupWizard(snap: BridgeSnapshot, app: BridgeAppSnapshot | undefined, busy: string | null): OrcaNode {
-  const targetApp: Pick<
-    BridgeAppSnapshot,
-    'appId' | 'targetBot' | 'hasAppSecret' | 'connection' | 'webhookConfigured' | 'webhookUrlPreview' | 'ownerPairing'
-  > = app ?? {
-    appId: snap.appId,
-    targetBot: snap.targetBot,
-    hasAppSecret: snap.hasAppSecret,
-    connection: snap.connection,
-    webhookConfigured: snap.webhookConfigured,
-    webhookUrlPreview: snap.webhookUrlPreview,
-    ownerPairing: snap.ownerPairing
-  }
-  const steps = buildAppSetupChecklist(targetApp, snap.setup)
+function renderAppSetupGuide(snap: BridgeSnapshot, app: BridgeAppSnapshot, appCount: number): OrcaNode {
+  const steps = buildAppSetupChecklist(app, snap.setup)
   const remaining = steps.filter((step) => !step.done).length
+  if (remaining === 0) return null
+
   const mcpDone = steps.some((step) => step.id === 'mcp' && step.done)
-  const webhookDone = targetApp.webhookConfigured
+  const webhookDone = app.webhookConfigured
+  const ownerDone = Boolean(app.ownerPairing.ownerOpenId)
   const setupInfo = snap.setup
+
   return (
-    <Card
-      title={`接入向导 (${targetApp.targetBot})`}
-      description={remaining === 0 ? '全部完成，可以在飞书里聊了' : `还差 ${remaining} 项：插件做不了的两步给出了现成命令`}
-    >
+    <Collapsible title={`接入向导（还差 ${remaining} 项）`} defaultOpen={appCount === 1}>
       <Stack gap="sm">
-        <List label="接入检查清单">
+        <Stack gap="xs">
           {steps.map((step) => (
-            <ListItem
-              key={step.id}
-              icon={step.done ? 'check' : 'warning'}
-              title={step.label}
-              description={step.hint}
-            >
-              <Badge tone={step.done ? 'success' : 'warning'}>{step.done ? '完成' : '待完成'}</Badge>
-            </ListItem>
+            <Row key={step.id} justify="between" align="start" gap="xs">
+              <Stack gap="none">
+                <Text size="xs" weight="medium">
+                  {step.label}
+                </Text>
+                <Text size="xs" muted>
+                  {step.hint}
+                </Text>
+              </Stack>
+              <Text size="xs" weight="medium" tone={step.done ? 'success' : 'warning'}>
+                {step.done ? '已完成' : '待完成'}
+              </Text>
+            </Row>
           ))}
-        </List>
-        <Collapsible title="第 2 步：给 Bot 挂回传工具（一次性，所有 Bot 共用）" defaultOpen={!mcpDone}>
+        </Stack>
+
+        {!mcpDone || !setupInfo.pluginDir ? (
           <Stack gap="xs">
-            <Text size="xs" muted>
-              在终端执行（插件目录和 Bot 名已填好）：
+            <Text size="xs" weight="medium">
+              给 Bot 挂载 MCP 回传工具（一次性，所有 Bot 共用）
             </Text>
             <CodeView
-              code={buildMcpToolCommand(setupInfo.mcpBridgePath, targetApp.targetBot)}
+              code={buildMcpToolCommand(setupInfo.mcpBridgePath, app.targetBot)}
               language="bash"
               label="挂载 MCP 工具命令"
               wrap
@@ -1503,45 +1319,1054 @@ function renderSetupWizard(snap: BridgeSnapshot, app: BridgeAppSnapshot | undefi
                 </Text>
               </Callout>
             )}
+          </Stack>
+        ) : null}
+
+        {!webhookDone ? (
+          <Stack gap="xs">
+            <Text size="xs" weight="medium">
+              创建 Webhook 自动化并粘贴 URL
+            </Text>
+            <CodeView
+              code={buildAutomationCommand(app.targetBot)}
+              language="bash"
+              label="创建自动化命令"
+              wrap
+            />
             <Text size="xs" muted>
-              执行后，Bot 下次运行时 MCP 工具会自动上报，清单里的「MCP 工具」会变成完成。
+              在 Orca 中打开该自动化卡片点 Copy URL，再粘贴到上方 Webhook 输入框保存。
             </Text>
           </Stack>
-        </Collapsible>
-        <Collapsible title="第 3 步：创建 webhook 自动化并粘贴 URL（一次性）" defaultOpen={!webhookDone}>
-          <Stack gap="xs">
-            <Text size="xs" muted>
-              在终端执行，给 {targetApp.targetBot} 建一条 webhook.call 自动化：
-            </Text>
-            <CodeView code={buildAutomationCommand(targetApp.targetBot)} language="bash" label="创建自动化命令" wrap />
-            <Text size="xs" muted>
-              然后在 Orca 里打开这条自动化的卡片，点 Copy URL，粘贴到这里。Orca 没有命令能打印这个 URL，只能手动复制。
-            </Text>
-            <Input
-              label="粘贴 Webhook URL"
-              type="password"
-              placeholder={webhookDone ? `已配置（${targetApp.webhookUrlPreview}），粘贴新地址可替换` : 'https://…'}
-              value={read(wizardWebhookDraftAtom)}
-              onChange={(val) => set(wizardWebhookDraftAtom, val)}
-              onSubmit={() => void handleSaveWizardWebhook(snap, targetApp.appId || undefined)}
-            />
-            <Row gap="xs">
+        ) : null}
+
+        {!ownerDone ? (
+          <Text size="xs" muted>
+            私聊机器人发一句话即可核对认主；若需配对码，请点右上角齿轮进入「设置」生成。
+          </Text>
+        ) : null}
+      </Stack>
+    </Collapsible>
+  )
+}
+
+function renderAppRow(
+  snap: BridgeSnapshot,
+  app: BridgeAppSnapshot,
+  appCount: number,
+  busy: string | null
+): OrcaNode {
+  const conn = app.connection
+  const owner = app.ownerPairing
+  const inlineDraft = read(inlineWebhooksAtom)[app.appId] ?? ''
+  const botInfoNeedsAttention = conn.botInfoStatus === 'retrying' || conn.botInfoStatus === 'error'
+  const ownerDone = Boolean(owner.ownerOpenId)
+  const expectedOwner = !ownerDone ? owner.expectedOwnerOpenId ?? owner.expectedOwnerUnionId : undefined
+  const hasIssues =
+    botInfoNeedsAttention ||
+    !ownerDone ||
+    !app.webhookConfigured ||
+    !app.hasAppSecret ||
+    Boolean(conn.error)
+  const connTone = connectionTone(conn.state)
+  const connMuted = conn.state === 'offline' || conn.state === 'unconfigured'
+  const routeSuffix = app.routes.length > 1 ? ` · +${app.routes.length - 1} 路由` : ''
+  const ownerLabel = owner.ownerName || owner.ownerOpenId || ''
+
+  return (
+    <Stack key={app.appId} gap="xs">
+      <Row justify="between" align="center" wrap gap="xs">
+        <Row gap="xs" align="center" wrap>
+          <Text weight="semibold" size="sm">
+            {app.targetBot}
+          </Text>
+          <Text size="xs" muted>
+            {app.appId}
+          </Text>
+        </Row>
+        <Row gap="xs" align="center">
+          <Text size="xs" weight="medium" tone={connTone} muted={connMuted}>
+            {connectionLabel(conn.state)}
+          </Text>
+          <IconButton
+            icon="refresh"
+            label={`重连 ${app.targetBot}`}
+            tooltip="重连"
+            variant="ghost"
+            size="xs"
+            disabled={busy !== null}
+            onPress={() => void handleReconnect(snap, app.appId)}
+          />
+          <IconButton
+            icon="stop"
+            label={`断开 ${app.targetBot}`}
+            tooltip="断开"
+            variant="ghost"
+            size="xs"
+            disabled={busy !== null || connMuted}
+            onPress={() => void handleDisconnect(snap, app.appId)}
+          />
+          <IconButton
+            icon="settings"
+            label={`设置 ${app.targetBot}`}
+            tooltip="设置"
+            variant="ghost"
+            size="xs"
+            onPress={() => openAppSettings(app, snap)}
+          />
+        </Row>
+      </Row>
+
+      {!hasIssues ? (
+        <Text size="xs" muted>
+          {`Owner: ${ownerLabel} · 白名单群 ${app.allowedChatIds.length}${routeSuffix}`}
+          {conn.lastEventAt ? (
+            <>
+              {' · 最近事件 '}
+              <RelativeTime at={conn.lastEventAt} format="short" muted />
+            </>
+          ) : null}
+        </Text>
+      ) : (
+        <Stack gap="xs">
+          <Row gap="xs" align="center" wrap>
+            {joinWithDots([
+              !app.hasAppSecret
+                ? {
+                    key: 'secret',
+                    node: (
+                      <Text key="secret" size="xs" weight="medium" tone="warning">
+                        Secret 未配置
+                      </Text>
+                    )
+                  }
+                : null,
+              !ownerDone
+                ? {
+                    key: 'owner',
+                    node: (
+                      <Text key="owner" size="xs" weight="medium" tone={expectedOwner ? 'accent' : 'warning'}>
+                        {expectedOwner ? '待首条私聊认主' : '未配对'}
+                      </Text>
+                    )
+                  }
+                : null,
+              !app.webhookConfigured
+                ? {
+                    key: 'webhook',
+                    node: (
+                      <Text key="webhook" size="xs" weight="medium" tone="warning">
+                        Webhook 未配置
+                      </Text>
+                    )
+                  }
+                : null,
+              botInfoNeedsAttention
+                ? {
+                    key: 'botinfo',
+                    node: (
+                      <Text
+                        key="botinfo"
+                        size="xs"
+                        weight="medium"
+                        tone={conn.botInfoStatus === 'error' ? 'danger' : 'warning'}
+                      >
+                        {conn.botInfoStatus === 'error'
+                          ? `Bot ID 获取失败 (${conn.botInfoRetryCount})`
+                          : `Bot ID 重试中 (${conn.botInfoRetryCount})`}
+                      </Text>
+                    )
+                  }
+                : null,
+              {
+                key: 'summary',
+                node: (
+                  <Text key="summary" size="xs" muted>
+                    {`${ownerDone ? `Owner: ${ownerLabel} · ` : ''}白名单群 ${app.allowedChatIds.length}${routeSuffix}`}
+                  </Text>
+                )
+              }
+            ])}
+          </Row>
+
+          {botInfoNeedsAttention ? (
+            <Callout
+              tone={conn.botInfoStatus === 'error' ? 'danger' : 'warning'}
+              icon="warning"
+              title="Bot Open ID 获取异常"
+            >
+              <Stack gap="xs">
+                <Text size="xs">
+                  {conn.botInfoError ?? 'bot/v3/info 请求超时或失败，正在自动重试。'}
+                  {conn.botInfoRetryCount > 0 ? `（已重试 ${conn.botInfoRetryCount} 次）` : ''}
+                </Text>
+                {conn.botInfoLastAttemptAt ? (
+                  <Text size="xs" muted>
+                    最近尝试：<RelativeTime at={conn.botInfoLastAttemptAt} /> · 获取成功前群聊 @机器人 暂不可用，私聊正常。
+                  </Text>
+                ) : null}
+                <Row gap="xs">
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    icon="refresh"
+                    disabled={busy !== null}
+                    onPress={() => void handleRetryBotInfo(snap, app.appId)}
+                  >
+                    重试
+                  </Button>
+                </Row>
+              </Stack>
+            </Callout>
+          ) : null}
+
+          {conn.error ? (
+            <Callout tone="danger" icon="error" title="连接异常">
+              <Text size="xs">{conn.error}</Text>
+            </Callout>
+          ) : null}
+
+          {!ownerDone && expectedOwner && owner.expectedOwnerMismatchAt ? (
+            <Callout tone="warning" icon="warning" title="私聊账号与预绑定 Owner 不一致">
+              <Text size="xs">
+                <RelativeTime at={owner.expectedOwnerMismatchAt} /> 有其他飞书账号私聊了机器人，已保持未认主。可点右上角设置生成配对码绑定新账号。
+              </Text>
+            </Callout>
+          ) : null}
+
+          {!app.webhookConfigured ? (
+            <Row gap="xs" align="end">
+              <Box grow>
+                <Input
+                  label={`快速粘贴 ${app.targetBot} Webhook URL`}
+                  type="password"
+                  placeholder="粘贴该 Bot 自动化卡片的 Copy URL"
+                  value={inlineDraft}
+                  onChange={(val) =>
+                    set(inlineWebhooksAtom, { ...read(inlineWebhooksAtom), [app.appId]: val })
+                  }
+                  onSubmit={() => void handleSaveInlineWebhook(snap, app)}
+                />
+              </Box>
               <Button
                 size="sm"
-                variant="outline"
+                variant="solid"
                 disabled={busy !== null}
-                onPress={() => void handleSaveWizardWebhook(snap, targetApp.appId || undefined)}
+                onPress={() => void handleSaveInlineWebhook(snap, app)}
               >
-                保存 Webhook URL
+                保存
               </Button>
             </Row>
-          </Stack>
-        </Collapsible>
-        <Text size="xs" muted>
-          最后私聊机器人发一句话：一键创建或复用 Owner 核对一致会自动认主；否则在「Owner 认主配对」里生成配对码并发送 /pair。
-        </Text>
+          ) : null}
+        </Stack>
+      )}
+
+      {renderAppSetupGuide(snap, app, appCount)}
+    </Stack>
+  )
+}
+
+function renderUnboundBotsCollapsible(
+  snap: BridgeSnapshot,
+  defaultOpen: boolean,
+  busy: string | null
+): OrcaNode {
+  const unboundBots = getUnboundDiscoveredBots(snap)
+  if (unboundBots.length === 0) return null
+  const reg = snap.registration
+  const waitingAny = reg.state === 'waiting' && Boolean(reg.verificationUrl)
+
+  return (
+    <Collapsible title={`未接入飞书的本地 Bot (${unboundBots.length})`} defaultOpen={defaultOpen}>
+      <Stack gap="xs">
+        {joinWithSeparators(
+          unboundBots.map((bot) => ({
+            key: bot.name,
+            node: (
+              <Row key={bot.name} justify="between" align="center" wrap gap="xs">
+                <Stack gap="none">
+                  <Text weight="semibold" size="sm">
+                    {bot.name}
+                  </Text>
+                  <Text size="xs" muted>
+                    {bot.webhookConfigured
+                      ? `已匹配路由（${bot.webhookUrlPreview}）· 自动继承群与 Owner`
+                      : '待配置 Webhook · 自动继承群与 Owner'}
+                  </Text>
+                </Stack>
+                <Row gap="xs">
+                  <Button
+                    size="xs"
+                    variant="solid"
+                    icon="rocket"
+                    disabled={busy !== null || waitingAny}
+                    onPress={() =>
+                      void handleStartRegistration({
+                        addNew: true,
+                        targetBot: bot.name,
+                        quickAdd: true
+                      })
+                    }
+                  >
+                    一键创建
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={busy !== null}
+                    onPress={() => {
+                      set(addManualTargetBotAtom, bot.name)
+                      set(addTabAtom, 'manual')
+                      if (resolvedApps(snap).length > 0) set(addingAppAtom, true)
+                    }}
+                  >
+                    手动
+                  </Button>
+                </Row>
+              </Row>
+            )
+          }))
+        )}
       </Stack>
-    </Card>
+    </Collapsible>
+  )
+}
+
+function renderAppsTab(snap: BridgeSnapshot, apps: BridgeAppSnapshot[], busy: string | null): OrcaNode {
+  return (
+    <Stack gap="sm">
+      <Row justify="between" align="center" wrap gap="xs">
+        <Text size="xs" muted>
+          {`已配置 ${apps.length} 个飞书应用`}
+        </Text>
+        {apps.length > 1 ? (
+          <Row gap="xs">
+            <Button
+              size="xs"
+              variant="ghost"
+              icon="refresh"
+              disabled={busy !== null}
+              onPress={() => void handleReconnectAll()}
+            >
+              全部重连
+            </Button>
+            <Button
+              size="xs"
+              variant="ghost"
+              icon="stop"
+              disabled={busy !== null}
+              onPress={() => void handleDisconnectAll()}
+            >
+              全部断开
+            </Button>
+          </Row>
+        ) : null}
+      </Row>
+
+      <Box border radius="md" padding="sm">
+        <Stack gap="sm">
+          {joinWithSeparators(
+            apps.map((app) => ({
+              key: app.appId,
+              node: renderAppRow(snap, app, apps.length, busy)
+            }))
+          )}
+        </Stack>
+      </Box>
+
+      {renderUnboundBotsCollapsible(snap, false, busy)}
+    </Stack>
+  )
+}
+
+function renderRequestsTab(snap: BridgeSnapshot, apps: BridgeAppSnapshot[]): OrcaNode {
+  const rawFilterAppId = read(requestFilterAppIdAtom)
+  const filterAppId =
+    rawFilterAppId === 'all' || apps.some((a) => a.appId === rawFilterAppId) ? rawFilterAppId : 'all'
+  const filteredRequests =
+    filterAppId === 'all'
+      ? snap.recentRequests
+      : snap.recentRequests.filter((r) => r.appId === filterAppId)
+
+  return (
+    <Stack gap="sm">
+      <Row justify="between" align="center" wrap gap="xs">
+        <Text size="xs" muted>
+          {`共 ${snap.stats.totalRequests} 条 · 进行中 ${snap.stats.inFlight} · 推送 ${snap.stats.notifications}`}
+        </Text>
+        {apps.length > 1 ? (
+          <Select
+            label="按应用筛选"
+            labelHidden
+            value={filterAppId}
+            options={[
+              { value: 'all', label: `全部应用 (${snap.recentRequests.length})` },
+              ...apps.map((a) => ({ value: a.appId, label: `${a.targetBot} (${a.appId})` }))
+            ]}
+            onChange={(v) => set(requestFilterAppIdAtom, v)}
+          />
+        ) : null}
+      </Row>
+
+      {filteredRequests.length === 0 ? (
+        <EmptyState
+          icon="activity"
+          title="暂无飞书请求"
+          description="完成配对并连上飞书长连接后，来自私聊或白名单群的请求（以及 Bot 通过 lark_bridge_notify 主动推送的消息）会显示在这里。"
+        />
+      ) : (
+        <Box border radius="md" padding="sm">
+          <Stack gap="sm">
+            {joinWithSeparators(
+              filteredRequests.slice(0, 12).map((req) => {
+                const detail = req.deliveryError ?? req.errorMessage ?? req.answerPreview
+                const isErrorDetail = Boolean(req.deliveryError || req.errorMessage)
+                const metaParts = [
+                  req.kind === 'notify' ? '主动推送' : null,
+                  req.deliveredLate ? '延迟送达' : null,
+                  req.targetBot,
+                  requestChannelLabel(req)
+                ].filter((part): part is string => Boolean(part))
+
+                return {
+                  key: req.requestId,
+                  node: (
+                    <Stack key={req.requestId} gap="xs">
+                      <Row justify="between" align="start" gap="xs">
+                        <Text weight="medium" size="sm">
+                          {req.promptSummary}
+                        </Text>
+                        <RelativeTime at={req.createdAt} format="short" muted />
+                      </Row>
+                      {detail ? (
+                        <Text
+                          size="xs"
+                          tone={isErrorDetail ? 'danger' : undefined}
+                          muted={!isErrorDetail}
+                        >
+                          {detail}
+                        </Text>
+                      ) : null}
+                      <Row gap="xs" align="center" wrap>
+                        <Text size="xs" weight="medium" tone={requestTone(req)}>
+                          {requestLabel(req)}
+                        </Text>
+                        <Text size="xs" muted>
+                          {metaParts.map((part) => `· ${part}`).join(' ')}
+                        </Text>
+                      </Row>
+                    </Stack>
+                  )
+                }
+              })
+            )}
+          </Stack>
+        </Box>
+      )}
+    </Stack>
+  )
+}
+
+function renderSettingsTab(
+  snap: BridgeSnapshot,
+  apps: BridgeAppSnapshot[],
+  selected: BridgeAppSnapshot,
+  busy: string | null
+): OrcaNode {
+  const conn = selected.connection
+  const owner = selected.ownerPairing
+  const pendingCode = owner.pendingCode
+  const expectedOwner = !owner.ownerOpenId
+    ? owner.expectedOwnerOpenId ?? owner.expectedOwnerUnionId
+    : undefined
+  const editingBasic = read(editingBasicAtom)
+  const editingOwnerName = read(editingOwnerNameAtom)
+  const confirmingRevoke = read(confirmRevokeAppIdAtom) === selected.appId
+  const editingCredentials = read(editingCredentialsAtom)
+  const confirmingDelete = read(confirmDeleteAppIdAtom) === selected.appId
+  const copyCandidates = apps.filter(
+    (a) => a.appId !== selected.appId && Boolean(a.ownerPairing.ownerOpenId)
+  )
+
+  const extraRoutes = selected.routes.filter((r) => !r.isDefault)
+  const extraRoutesLabel =
+    extraRoutes.length > 0
+      ? `${extraRoutes.length} 条（${extraRoutes.map((r) => `/${r.name}`).join('、')}）`
+      : '无'
+
+  const basicItems: KeyValueItem[] = [
+    { label: '绑定 Orca Bot', value: selected.targetBot },
+    {
+      label: 'Webhook 通道',
+      value: selected.webhookConfigured ? `已配置（${selected.webhookUrlPreview}）` : '未配置',
+      tone: selected.webhookConfigured ? 'success' : 'warning'
+    },
+    {
+      label: '白名单群',
+      value: selected.allowedChatIds.length > 0 ? selected.allowedChatIds.join(', ') : '未配置'
+    },
+    {
+      label: '群聊免 @ 触发',
+      value: selected.allowGroupPrefixWithoutMention ? '已开启（仅 Owner）' : '已关闭（需 @机器人）'
+    },
+    {
+      label: '群聊回复方式',
+      value: selected.groupReplyMode === 'owner-dm' ? '私密回复到 Owner 私聊' : '群内回复（默认）'
+    },
+    { label: '请求超时', value: `${snap.requestTimeoutSec} 秒` },
+    { label: '额外 Bot 路由', value: extraRoutesLabel }
+  ]
+
+  const ownerStatusLabel = owner.ownerOpenId ? '已配对' : expectedOwner ? '待首条私聊' : '未配对'
+  const ownerStatusTone: Tone = owner.ownerOpenId ? 'success' : expectedOwner ? 'accent' : 'warning'
+
+  const domainLabel =
+    selected.domain === 'https://open.larksuite.com'
+      ? 'Lark 国际版 (open.larksuite.com)'
+      : '飞书 (open.feishu.cn)'
+  const loopbackText = conn.callbackUrl ? 'Loopback 就绪' : 'Loopback 空闲'
+  const lastEventText = conn.lastEventAt ? `最近入站 ${formatDateTime(conn.lastEventAt)}` : '暂无入站'
+  const credentialItems: KeyValueItem[] = [
+    { label: 'Feishu App ID', value: selected.appId, code: true },
+    {
+      label: 'App Secret',
+      value: selected.hasAppSecret ? '已存于钥匙串' : '未配置',
+      tone: selected.hasAppSecret ? 'success' : 'warning'
+    },
+    { label: 'Open API 域名', value: domainLabel },
+    { label: '传输状态', value: `${conn.transportKind} · ${loopbackText} · ${lastEventText}` }
+  ]
+  if (conn.botOpenId) {
+    credentialItems.push({ label: 'Bot Open ID', value: conn.botOpenId, code: true })
+  }
+
+  const replaceRegistration = isReplaceRegistration(snap.registration)
+  const replaceRegActive =
+    replaceRegistration &&
+    (!snap.registration.targetAppId || snap.registration.targetAppId === selected.appId) &&
+    ((snap.registration.state === 'waiting' && Boolean(snap.registration.verificationUrl)) ||
+      registrationResultVisible(snap.registration))
+  const replaceWaiting =
+    snap.registration.state === 'waiting' && Boolean(snap.registration.verificationUrl) && replaceRegActive
+  const replaceRetryOpts = { replaceExisting: true, replaceAppId: selected.appId }
+
+  return (
+    <Stack gap="sm">
+      {apps.length > 1 ? (
+        <Select
+          label="当前配置应用"
+          value={selected.appId}
+          options={apps.map((a) => ({ value: a.appId, label: `${a.targetBot} (${a.appId})` }))}
+          onChange={(nextId) => {
+            const next = apps.find((a) => a.appId === nextId)
+            if (next) selectApp(next, snap)
+          }}
+        />
+      ) : (
+        <Row justify="between" align="center">
+          <Text size="xs" muted>
+            当前配置应用
+          </Text>
+          <Text size="xs" weight="medium">
+            {`${selected.targetBot} · ${selected.appId}`}
+          </Text>
+        </Row>
+      )}
+
+      <Card>
+        <Stack gap="sm">
+          <Row justify="between" align="center">
+            <Heading level={3}>基础与群聊配置</Heading>
+            {!editingBasic ? (
+              <Button
+                size="xs"
+                variant="outline"
+                icon="edit"
+                disabled={busy !== null}
+                onPress={() => beginEditBasic(selected, snap)}
+              >
+                编辑
+              </Button>
+            ) : null}
+          </Row>
+
+          {!editingBasic ? (
+            <KeyValue label="基础与群聊配置" items={basicItems} />
+          ) : (
+            <Stack gap="xs">
+              <Input
+                label="绑定 Orca Bot"
+                placeholder="MyBot"
+                value={read(targetBotDraftAtom)}
+                onChange={(v) => set(targetBotDraftAtom, v)}
+              />
+              <Input
+                label="Webhook URL"
+                type="password"
+                placeholder={
+                  selected.webhookConfigured
+                    ? `已配置（${selected.webhookUrlPreview}），留空保持不变`
+                    : '粘贴 Bot 自动化卡片 Copy URL'
+                }
+                value={read(webhookDraftAtom)}
+                onChange={(v) => set(webhookDraftAtom, v)}
+              />
+              <Input
+                label="白名单群"
+                placeholder="oc_xxxx, oc_yyyy"
+                value={read(allowedChatIdsDraftAtom)}
+                onChange={(v) => set(allowedChatIdsDraftAtom, v)}
+              />
+              <Switch
+                label="Owner 免 @机器人 直接 /<BotName> 触发"
+                checked={read(allowGroupPrefixDraftAtom)}
+                disabled={busy !== null}
+                onChange={(checked) => set(allowGroupPrefixDraftAtom, checked)}
+              />
+              <Select
+                label="群聊回复方式"
+                value={read(groupReplyModeDraftAtom)}
+                disabled={busy !== null}
+                options={[
+                  { value: 'in-place', label: '群内回复（默认）' },
+                  { value: 'owner-dm', label: '私密回复到 Owner 私聊' }
+                ]}
+                onChange={(v) => {
+                  if (isGroupReplyMode(v)) set(groupReplyModeDraftAtom, v)
+                }}
+              />
+              <Input
+                label="请求超时（秒）"
+                placeholder="600"
+                value={read(timeoutDraftAtom)}
+                onChange={(v) => set(timeoutDraftAtom, v)}
+              />
+              <Collapsible title="次要选项：/<BotName> 额外 Bot 路由（可选）">
+                <Stack gap="xs">
+                  <Text size="xs" muted>
+                    仅当同一飞书机器人还需通过 /BotName 分发给多个 Orca Bot 时填写；格式为 BotName=https://...（每行一条）。留空保持原配置不变。
+                  </Text>
+                  <Input
+                    label="额外 Bot 路由"
+                    type="password"
+                    placeholder="留空保持不变；例如 Coder=https://..."
+                    value={read(botRoutesDraftAtom)}
+                    onChange={(v) => set(botRoutesDraftAtom, v)}
+                  />
+                </Stack>
+              </Collapsible>
+              <Text size="xs" muted>
+                免 @ 触发与群聊「引用消息」上下文均依赖飞书敏感权限 <Code>im:message.group_msg</Code>（非 Owner 未 @ 消息静默忽略）；私密回复时群内不发卡片且私聊附带来源群跳转；超时范围 5–3600 秒（仅对新请求生效）。
+              </Text>
+              <Row gap="xs">
+                <Button
+                  size="sm"
+                  variant="solid"
+                  disabled={busy !== null}
+                  onPress={() => void handleSaveBasicConfig(snap, selected)}
+                >
+                  保存
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy !== null}
+                  onPress={() => cancelEditBasic(selected, snap)}
+                >
+                  取消
+                </Button>
+              </Row>
+            </Stack>
+          )}
+        </Stack>
+      </Card>
+
+      <Card>
+        <Stack gap="sm">
+          <Row justify="between" align="center">
+            <Heading level={3}>Owner 认主配对</Heading>
+            <Text size="xs" weight="medium" tone={ownerStatusTone}>
+              {ownerStatusLabel}
+            </Text>
+          </Row>
+
+          {owner.ownerOpenId ? (
+            <Stack gap="xs">
+              <KeyValue
+                label="Owner 认主配对"
+                items={[
+                  { label: 'Owner 备注', value: owner.ownerName || '未设置' },
+                  { label: 'Open ID（已脱敏）', value: owner.ownerOpenId, code: true },
+                  {
+                    label: '配对时间',
+                    value: owner.pairedAt ? formatDateTime(owner.pairedAt) : '未知'
+                  }
+                ]}
+              />
+
+              {pendingCode ? (
+                <Callout tone="accent" icon="bot" title="当前 6 位配对码">
+                  <Stack gap="xs">
+                    <Text size="sm" weight="semibold">
+                      <Code>{pendingCode.code}</Code>
+                    </Text>
+                    <Text size="xs" muted>
+                      私聊机器人发送 <Code>{`/pair ${pendingCode.code}`}</Code>（剩余尝试{' '}
+                      {pendingCode.maxAttempts - pendingCode.attempts} 次，过期时间{' '}
+                      <RelativeTime at={pendingCode.expiresAt} />）
+                    </Text>
+                  </Stack>
+                </Callout>
+              ) : null}
+
+              {editingOwnerName ? (
+                <Row gap="xs" align="end">
+                  <Box grow>
+                    <Input
+                      label="Owner 备注名称"
+                      placeholder="例如：张三"
+                      value={read(ownerNameDraftAtom)}
+                      onChange={(v) => set(ownerNameDraftAtom, v)}
+                      onSubmit={() => void handleSaveOwnerName(selected.appId)}
+                    />
+                  </Box>
+                  <Button
+                    size="sm"
+                    variant="solid"
+                    disabled={busy !== null}
+                    onPress={() => void handleSaveOwnerName(selected.appId)}
+                  >
+                    保存备注
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy !== null}
+                    onPress={() => cancelEditOwnerName(selected)}
+                  >
+                    取消
+                  </Button>
+                </Row>
+              ) : confirmingRevoke ? (
+                <Row gap="xs" align="center" wrap>
+                  <Text size="xs" tone="danger">
+                    确认核销当前 Owner 绑定与待配对码？
+                  </Text>
+                  <Button
+                    size="xs"
+                    variant="solid"
+                    tone="danger"
+                    disabled={busy !== null}
+                    onPress={() => void handleRevokePairing(snap, selected.appId)}
+                  >
+                    确认核销
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={busy !== null}
+                    onPress={() => set(confirmRevokeAppIdAtom, null)}
+                  >
+                    取消
+                  </Button>
+                </Row>
+              ) : (
+                <Row gap="xs" wrap>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    icon="edit"
+                    disabled={busy !== null}
+                    onPress={() => beginEditOwnerName(selected)}
+                  >
+                    改备注
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    tone="danger"
+                    disabled={busy !== null}
+                    onPress={() => set(confirmRevokeAppIdAtom, selected.appId)}
+                  >
+                    核销重配
+                  </Button>
+                </Row>
+              )}
+            </Stack>
+          ) : (
+            <Stack gap="xs">
+              <Text size="xs" muted>
+                {expectedOwner
+                  ? owner.copiedFromAppId
+                    ? `已复用来自 ${owner.copiedFromAppId} 的 Owner 身份（${expectedOwner}）：该账号首次私聊机器人核对一致后即自动认主。`
+                    : `一键创建者 open_id：${expectedOwner}。仅该账号首次私聊机器人时才会自动认主，此前不算已认主。`
+                  : '每个飞书应用独立配对或一键复用已有应用的 Owner，未配对前不会唤醒本机 Bot。'}
+              </Text>
+
+              {expectedOwner && owner.expectedOwnerMismatchAt ? (
+                <Callout tone="warning" icon="warning" title="私聊账号与预绑定 Owner 不一致">
+                  <Text size="xs">
+                    <RelativeTime at={owner.expectedOwnerMismatchAt} /> 有其他飞书账号私聊了机器人，已保持未认主。如需绑定该账号，请点「生成配对码」，再在私聊里发送 /pair 配对码。
+                  </Text>
+                </Callout>
+              ) : null}
+
+              {pendingCode ? (
+                <Callout tone="accent" icon="bot" title="当前 6 位配对码">
+                  <Stack gap="xs">
+                    <Text size="sm" weight="semibold">
+                      <Code>{pendingCode.code}</Code>
+                    </Text>
+                    <Text size="xs" muted>
+                      私聊机器人发送 <Code>{`/pair ${pendingCode.code}`}</Code>（剩余尝试{' '}
+                      {pendingCode.maxAttempts - pendingCode.attempts} 次，过期时间{' '}
+                      <RelativeTime at={pendingCode.expiresAt} />）
+                    </Text>
+                  </Stack>
+                </Callout>
+              ) : null}
+
+              {copyCandidates.length > 0 ? (
+                <Stack gap="xs">
+                  <Text size="xs" muted>
+                    快速复用已有应用的 Owner（通过同租户 union_id 核对首条私聊自动认主）：
+                  </Text>
+                  <Row gap="xs" wrap>
+                    {copyCandidates.map((src) => {
+                      const hasUnion = Boolean(src.ownerPairing.ownerUnionId)
+                      return (
+                        <Button
+                          key={src.appId}
+                          size="xs"
+                          variant="outline"
+                          disabled={busy !== null || !hasUnion}
+                          onPress={() => void handleCopyOwnerFromApp(src.appId, selected.appId)}
+                        >
+                          {hasUnion
+                            ? `复用 ${src.targetBot} 的 Owner`
+                            : `复用 ${src.targetBot} 的 Owner（待同步 union_id）`}
+                        </Button>
+                      )
+                    })}
+                  </Row>
+                </Stack>
+              ) : null}
+
+              {confirmingRevoke ? (
+                <Row gap="xs" align="center" wrap>
+                  <Text size="xs" tone="danger">
+                    {expectedOwner ? '确认取消预绑定并清除待配对码？' : '确认作废当前配对码？'}
+                  </Text>
+                  <Button
+                    size="xs"
+                    variant="solid"
+                    tone="danger"
+                    disabled={busy !== null}
+                    onPress={() => void handleRevokePairing(snap, selected.appId)}
+                  >
+                    确认取消
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={busy !== null}
+                    onPress={() => set(confirmRevokeAppIdAtom, null)}
+                  >
+                    返回
+                  </Button>
+                </Row>
+              ) : (
+                <Row gap="xs" wrap>
+                  <Button
+                    size="xs"
+                    variant="solid"
+                    disabled={busy !== null}
+                    onPress={() => void handleGeneratePairingCode(snap, selected.appId)}
+                  >
+                    生成配对码
+                  </Button>
+                  {expectedOwner || pendingCode ? (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      tone="danger"
+                      disabled={busy !== null}
+                      onPress={() => set(confirmRevokeAppIdAtom, selected.appId)}
+                    >
+                      {expectedOwner ? '取消预绑定' : '作废配对码'}
+                    </Button>
+                  ) : null}
+                </Row>
+              )}
+            </Stack>
+          )}
+        </Stack>
+      </Card>
+
+      <Card>
+        <Stack gap="sm">
+          <Row justify="between" align="center">
+            <Heading level={3}>应用凭证与连接诊断</Heading>
+            {!editingCredentials ? (
+              <Button
+                size="xs"
+                variant="outline"
+                icon="edit"
+                disabled={busy !== null}
+                onPress={() => beginEditCredentials(selected, snap)}
+              >
+                修改凭证
+              </Button>
+            ) : null}
+          </Row>
+
+          {!editingCredentials ? (
+            <Stack gap="xs">
+              <KeyValue label="应用凭证与连接诊断" items={credentialItems} />
+              {conn.error ? (
+                <Callout tone="danger" icon="error" title="连接异常">
+                  <Text size="xs">{conn.error}</Text>
+                </Callout>
+              ) : null}
+              {replaceRegActive
+                ? renderOneClickWaitingOrResult(snap.registration, replaceRetryOpts, busy)
+                : null}
+            </Stack>
+          ) : (
+            <Stack gap="xs">
+              <Input
+                label="Feishu App ID"
+                placeholder="cli_xxxxxxxxxxxx"
+                value={read(appIdDraftAtom)}
+                onChange={(v) => set(appIdDraftAtom, v)}
+              />
+              <Select
+                label="Open API 域名"
+                value={read(domainDraftAtom)}
+                options={[
+                  { value: 'https://open.feishu.cn', label: '飞书 (open.feishu.cn)' },
+                  { value: 'https://open.larksuite.com', label: 'Lark 国际版 (open.larksuite.com)' }
+                ]}
+                onChange={(v) => set(domainDraftAtom, v)}
+              />
+              <Input
+                label="Feishu App Secret"
+                type="password"
+                placeholder={
+                  selected.hasAppSecret
+                    ? '留空保持当前 Secret 不变'
+                    : '输入自建应用 App Secret（保存后自动清空）'
+                }
+                value={read(secretDraftAtom)}
+                onChange={(v) => set(secretDraftAtom, v)}
+                onSubmit={() => void handleSaveCredentials(snap, selected)}
+              />
+              <Row gap="xs" wrap>
+                <Button
+                  size="sm"
+                  variant="solid"
+                  disabled={busy !== null}
+                  onPress={() => void handleSaveCredentials(snap, selected)}
+                >
+                  保存凭证
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  tone="danger"
+                  disabled={busy !== null || !selected.hasAppSecret}
+                  onPress={() => void handleClearSecret(snap, selected.appId)}
+                >
+                  清除 Secret
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy !== null}
+                  onPress={() => cancelEditCredentials(selected, snap)}
+                >
+                  取消
+                </Button>
+              </Row>
+
+              <Separator />
+
+              <Collapsible
+                title="一键新建并替换当前飞书应用"
+                open={replaceRegActive || read(replaceDisclosureOpenAtom)}
+                onChange={(next) => set(replaceDisclosureOpenAtom, next)}
+              >
+                <Stack gap="xs">
+                  {replaceRegActive
+                    ? renderOneClickWaitingOrResult(snap.registration, replaceRetryOpts, busy)
+                    : null}
+                  {!replaceWaiting ? (
+                    <Stack gap="xs">
+                      <Text size="xs" muted>
+                        只申请插件用到的权限：{MINIMAL_SCOPE_SUMMARY}；事件 im.message.receive_v1（长连接接收）。改用一键新建会替换当前 App ID / Secret，并重置该应用的 Owner 认主。
+                      </Text>
+                      <Row gap="xs">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          tone="warning"
+                          disabled={busy !== null}
+                          onPress={() => void handleStartRegistration(replaceRetryOpts)}
+                        >
+                          一键新建并替换当前应用
+                        </Button>
+                      </Row>
+                    </Stack>
+                  ) : null}
+                </Stack>
+              </Collapsible>
+            </Stack>
+          )}
+
+          <Separator />
+
+          {confirmingDelete ? (
+            <Row gap="xs" align="center" wrap>
+              <Text size="xs" tone="danger">
+                {`确认删除 ${selected.targetBot} (${selected.appId})？将清除密钥与配对状态。`}
+              </Text>
+              <Button
+                size="xs"
+                variant="solid"
+                tone="danger"
+                disabled={busy !== null}
+                onPress={() => void handleDeleteApp(selected.appId)}
+              >
+                确认删除
+              </Button>
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={busy !== null}
+                onPress={() => set(confirmDeleteAppIdAtom, null)}
+              >
+                取消
+              </Button>
+            </Row>
+          ) : (
+            <Row justify="between" align="center">
+              <Text size="xs" muted>
+                删除应用将断开长连接并清除密钥与配对状态。
+              </Text>
+              <Button
+                size="xs"
+                variant="ghost"
+                tone="danger"
+                icon="delete"
+                disabled={busy !== null}
+                onPress={() => set(confirmDeleteAppIdAtom, selected.appId)}
+              >
+                删除应用
+              </Button>
+            </Row>
+          )}
+        </Stack>
+      </Card>
+    </Stack>
   )
 }
 
@@ -1565,7 +2390,7 @@ export default function LarkBotPanel() {
   if (loading && !snap) {
     return (
       <Stack gap="md" align="center">
-        <Spinner label="Loading Lark Bot Bridge status" />
+        <Spinner label="正在加载 Lark Bot 桥接状态" />
         <Text muted size="sm">
           正在连接插件 Worker…
         </Text>
@@ -1589,56 +2414,35 @@ export default function LarkBotPanel() {
 
   const apps = resolvedApps(snap)
   const selected = getSelectedApp(snap)
-  const conn = selected?.connection ?? snap.connection
-  const owner = selected?.ownerPairing ?? snap.ownerPairing
-  const targetBot = selected?.targetBot ?? snap.targetBot
-  const appId = selected?.appId ?? snap.appId
-  const hasAppSecret = selected?.hasAppSecret ?? snap.hasAppSecret
-  const webhookConfigured = selected?.webhookConfigured ?? snap.webhookConfigured
-  const webhookUrlPreview = selected?.webhookUrlPreview ?? snap.webhookUrlPreview
-  const routes = selected?.routes ?? snap.routes
-  const allowGroupPrefixWithoutMention =
-    selected?.allowGroupPrefixWithoutMention ?? snap.allowGroupPrefixWithoutMention
-  const groupReplyMode = selected?.groupReplyMode ?? snap.groupReplyMode
-  const pendingCode = owner.pendingCode
-  const expectedOwner = !owner.ownerOpenId ? owner.expectedOwnerOpenId ?? owner.expectedOwnerUnionId : undefined
-  const configured = Boolean(appId && hasAppSecret)
-  const headerBadge = aggregatedStatusBadge(snap)
-  const isAddRegistration =
-    snap.registration.mode === 'add' || (!snap.registration.mode && !snap.registration.targetAppId)
-  const showAddCard = apps.length === 0 || read(addingAppAtom)
-  const addMoreRegistrationVisible =
-    apps.length > 0 &&
-    !showAddCard &&
-    isAddRegistration &&
+  const addingOpen = read(addingAppAtom)
+  const showAddCard = apps.length === 0 || addingOpen
+  const replaceRegistration = isReplaceRegistration(snap.registration)
+  const addRegActive =
+    !replaceRegistration &&
     ((snap.registration.state === 'waiting' && Boolean(snap.registration.verificationUrl)) ||
       registrationResultVisible(snap.registration))
-  const copyCandidates = apps.filter((a) => a.appId !== appId && Boolean(a.ownerPairing.ownerOpenId))
-  const rawFilterAppId = read(requestFilterAppIdAtom)
-  const filterAppId =
-    rawFilterAppId === 'all' || apps.some((a) => a.appId === rawFilterAppId) ? rawFilterAppId : 'all'
-  const filteredRequests =
-    filterAppId === 'all'
-      ? snap.recentRequests
-      : snap.recentRequests.filter((r) => r.appId === filterAppId)
-  const appLabelById = new Map(apps.map((a) => [a.appId, a.targetBot]))
+
+  const currentTab = read(activeTabAtom)
+  const requestsTabLabel = snap.stats.inFlight > 0 ? `请求 (${snap.stats.inFlight})` : '请求'
 
   return (
     <Stack gap="md">
       <Row justify="between" align="center" wrap>
         <Row gap="xs" align="center">
           <Heading level={2}>Lark Bot</Heading>
-          <Badge tone={headerBadge.tone}>{headerBadge.label}</Badge>
+          <Text size="xs" muted>
+            {headerSummaryText(snap)}
+          </Text>
         </Row>
         {apps.length > 0 ? (
           <Button
             size="sm"
             variant="outline"
-            icon="add"
+            icon={addingOpen ? undefined : 'add'}
             disabled={busy !== null}
             onPress={() => set(addingAppAtom, !read(addingAppAtom))}
           >
-            {read(addingAppAtom) ? '收起添加' : '添加应用'}
+            {addingOpen ? '收起添加' : '添加应用'}
           </Button>
         ) : null}
       </Row>
@@ -1649,477 +2453,43 @@ export default function LarkBotPanel() {
         </Callout>
       ) : null}
 
-      {apps.length > 0 ? (
-        <Card
-          title={`飞书应用列表 (${apps.length})`}
-          description="每个飞书自建应用独立长连接，1 对 1 绑定本机 Orca Bot（点击「管理」编辑详情）"
-        >
-          <Stack gap="sm">
-            {apps.length > 1 ? (
-              <Row gap="xs" wrap>
-                <Button
-                  size="xs"
-                  variant="outline"
-                  icon="refresh"
-                  disabled={busy !== null}
-                  onPress={() => void handleReconnectAll()}
-                >
-                  全部重连
-                </Button>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  icon="stop"
-                  disabled={busy !== null}
-                  onPress={() => void handleDisconnectAll()}
-                >
-                  全部断开
-                </Button>
-              </Row>
-            ) : null}
-            {apps.map((app) => renderAppCard(snap, app, app.appId === selected?.appId, busy))}
-          </Stack>
-        </Card>
-      ) : null}
+      {showAddCard ? renderAddAppCard(snap, busy, apps.length === 0, addRegActive) : null}
 
-      {apps.length > 0 ? renderAddMoreBotsCard(snap, busy, addMoreRegistrationVisible) : null}
+      {apps.length === 0 ? renderUnboundBotsCollapsible(snap, true, busy) : null}
 
-      {showAddCard ? renderAddAppCard(snap, busy, apps.length === 0) : null}
-
-      {renderSetupWizard(snap, selected, busy)}
-
-      <Card
-        title={selected ? `连接与目标 Bot (${targetBot})` : '连接与目标 Bot'}
-        description="飞书官方长连接（免公网域名）+ /<BotName> 次要路径路由"
-      >
-        <Stack gap="sm">
-          <Row justify="between" align="center">
-            <Text size="sm" muted>
-              默认 Orca Bot
-            </Text>
-            <Badge tone="accent">{targetBot}</Badge>
-          </Row>
-          <Row justify="between" align="center">
-            <Text size="sm" muted>
-              Bot Open ID 状态
-            </Text>
-            <Row gap="xs" align="center">
-              <Badge tone={botInfoTone(conn.botInfoStatus, conn.state)}>{botInfoLabel(conn)}</Badge>
-              {conn.botInfoStatus === 'retrying' || conn.botInfoStatus === 'error' ? (
-                <Button
-                  size="xs"
-                  variant="outline"
-                  icon="refresh"
-                  disabled={busy !== null}
-                  onPress={() => void handleRetryBotInfo(snap, appId || undefined)}
-                >
-                  重试
-                </Button>
-              ) : null}
-            </Row>
-          </Row>
-          <Row justify="between" align="center">
-            <Text size="sm" muted>
-              Webhook 通道
-            </Text>
-            <Badge tone={webhookConfigured ? 'success' : 'warning'}>
-              {webhookConfigured ? 'Configured' : 'Not Set'}
-            </Badge>
-          </Row>
-          <Row justify="between" align="center" wrap>
-            <Text size="sm" muted>
-              已配置路由 ({routes.length})
-            </Text>
-            <Row gap="xs" wrap>
-              {routes.map((route) => (
-                <Badge key={route.name} tone={route.webhookConfigured ? 'success' : 'warning'}>
-                  {`/${route.name}`}
-                </Badge>
-              ))}
-            </Row>
-          </Row>
-          <Text size="xs" muted>
-            白名单群请使用 <Code>{`@${targetBot} <需求>`}</Code> 或{' '}
-            <Code>{`@机器人 /${targetBot} <需求>`}</Code>
-            {allowGroupPrefixWithoutMention ? '（Owner 可省略 @机器人）' : ''}；私聊默认直通。
-          </Text>
-          <Row justify="between" align="center">
-            <Text size="sm" muted>
-              传输模式 / 回调服务
-            </Text>
-            <Text size="xs" muted>
-              {conn.transportKind} · {conn.callbackUrl ? 'Loopback Ready' : 'Idle'}
-            </Text>
-          </Row>
-          {conn.lastEventAt ? (
-            <Row justify="between" align="center">
-              <Text size="sm" muted>
-                最近入站事件
-              </Text>
-              <RelativeTime at={conn.lastEventAt} muted />
-            </Row>
-          ) : null}
-          {conn.error ? (
-            <Callout tone="danger" icon="error" title="连接异常">
-              <Text size="xs">{conn.error}</Text>
-            </Callout>
-          ) : null}
-          <Row gap="xs">
-            <Button
-              size="sm"
-              icon="refresh"
-              disabled={busy !== null}
-              onPress={() => void handleReconnect(snap, appId || undefined)}
-            >
-              Reconnect
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              icon="stop"
-              disabled={busy !== null || conn.state === 'offline' || conn.state === 'unconfigured'}
-              onPress={() => void handleDisconnect(snap, appId || undefined)}
-            >
-              Disconnect
-            </Button>
-          </Row>
-        </Stack>
-      </Card>
-
-      <Card title="群聊触发与回复" description="仅对当前应用白名单群生效；私聊行为不受影响">
-        <Stack gap="sm">
-          <Switch
-            label="Owner 免 @机器人 直接 /<BotName> 触发"
-            checked={allowGroupPrefixWithoutMention}
-            disabled={busy !== null}
-            onChange={(checked) =>
-              void handleGroupSetting(
-                snap,
-                appId || undefined,
-                { allowGroupPrefixWithoutMention: checked },
-                checked ? '已开启：白名单群内 Owner 可直接发送 /<BotName> 触发。' : '已关闭：白名单群需 @机器人 触发。'
-              )
-            }
-          />
-          <Text size="xs" muted>
-            需飞书敏感权限 <Code>im:message.group_msg</Code>（接收群内全部消息）；非 Owner 未 @ 的消息一律静默忽略。
-          </Text>
-          <Select
-            label="群聊回复方式"
-            value={groupReplyMode}
-            disabled={busy !== null}
-            options={[
-              { value: 'in-place', label: '群内回复（默认）' },
-              { value: 'owner-dm', label: '私密回复到 Owner 私聊' }
-            ]}
-            onChange={(value) => {
-              if (!isGroupReplyMode(value) || value === groupReplyMode) return
-              void handleGroupSetting(
-                snap,
-                appId || undefined,
-                { groupReplyMode: value },
-                value === 'owner-dm' ? '群聊请求的进度与结果将私信给 Owner。' : '群聊请求将在群内回复。'
-              )
-            }}
-          />
-          <Text size="xs" muted>
-            私密回复时群内不加表情、不发卡片；私聊卡片附带「回到来源群聊」跳转按钮。
-          </Text>
-          <Text size="xs" muted>
-            群聊「引用消息」上下文同样依赖 <Code>im:message.group_msg</Code>：仅开通 @ 消息权限时，引用内容降级为一行提示；私聊引用与合并转发不受影响。
-          </Text>
-        </Stack>
-      </Card>
-
-      <Card title="Owner 认主配对" description="每个飞书应用独立配对或一键复用已有应用的 Owner，未配对前不会唤醒本机 Bot">
-        <Stack gap="sm">
-          <Row justify="between" align="center">
-            <Text size="sm" muted>
-              Owner 绑定状态
-            </Text>
-            <Badge tone={owner.ownerOpenId ? 'success' : expectedOwner ? 'accent' : 'warning'}>
-              {owner.ownerOpenId ? 'Paired' : expectedOwner ? 'Awaiting First DM' : 'Unpaired'}
-            </Badge>
-          </Row>
-          {expectedOwner ? (
-            <Text size="xs" muted>
-              {owner.copiedFromAppId
-                ? `已复用来自 ${owner.copiedFromAppId} 的 Owner 身份（${expectedOwner}）：Owner 第一次私聊本机器人核对一致后即自动认主。`
-                : `一键创建者 open_id：${expectedOwner}。只有该账号第一次私聊机器人时才会自动认主，此前不算已认主。`}
-            </Text>
-          ) : null}
-          {expectedOwner && owner.expectedOwnerMismatchAt ? (
-            <Callout tone="warning" icon="warning" title="私聊账号与预绑定 Owner 不一致">
-              <Text size="xs">
-                <RelativeTime at={owner.expectedOwnerMismatchAt} /> 有其他飞书账号私聊了机器人，已保持未认主。如需绑定该账号，请点「生成配对码」，再在私聊里发送 /pair 配对码。
-              </Text>
-            </Callout>
-          ) : null}
-          {owner.ownerOpenId ? (
-            <Stack gap="xs">
-              <Text size="xs" muted>
-                Owner open_id（已脱敏）: <Code>{owner.ownerOpenId}</Code>
-                {owner.ownerName ? ` · 备注：${owner.ownerName}` : ''}
-              </Text>
-              {owner.pairedAt ? (
-                <Text size="xs" muted>
-                  配对时间：<RelativeTime at={owner.pairedAt} muted />
-                </Text>
-              ) : null}
-            </Stack>
-          ) : null}
-          {!owner.ownerOpenId && copyCandidates.length > 0 && appId ? (
-            <Stack gap="xs">
-              <Text size="xs" muted>
-                快速复用已有应用的 Owner（通过同租户 union_id 核对首条私聊自动认主）：
-              </Text>
-              <Row gap="xs" wrap>
-                {copyCandidates.map((src) => {
-                  const hasUnion = Boolean(src.ownerPairing.ownerUnionId)
-                  return (
-                    <Button
-                      key={src.appId}
-                      size="xs"
-                      variant="outline"
-                      disabled={busy !== null || !hasUnion}
-                      onPress={() => void handleCopyOwnerFromApp(src.appId, appId)}
-                    >
-                      {hasUnion ? `复用 ${src.targetBot} 的 Owner` : `复用 ${src.targetBot} 的 Owner（待同步 union_id）`}
-                    </Button>
-                  )
-                })}
-              </Row>
-              {copyCandidates.some((src) => !src.ownerPairing.ownerUnionId) ? (
-                <Text size="xs" muted>
-                  若源应用按钮为「待同步 union_id」，请先用 Owner 账号向该机器人发一条消息以同步 union_id，或直接使用下方配对码。
-                </Text>
-              ) : null}
-            </Stack>
-          ) : null}
-          {owner.ownerOpenId && appId ? (
-            <Row gap="xs" align="end">
-              <Box grow>
-                <Input
-                  label="Owner 备注名称（可选）"
-                  placeholder="例如：张三"
-                  value={read(ownerNameDraftAtom)}
-                  onChange={(v) => set(ownerNameDraftAtom, v)}
-                  onSubmit={() => void handleSaveOwnerName(appId)}
-                />
-              </Box>
-              <Button size="sm" variant="outline" disabled={busy !== null} onPress={() => void handleSaveOwnerName(appId)}>
-                保存备注
-              </Button>
-            </Row>
-          ) : null}
-          {pendingCode ? (
-            <Callout tone="accent" icon="bot" title="当前 6 位配对码">
-              <Stack gap="xs">
-                <Text size="sm" weight="semibold">
-                  <Code>{pendingCode.code}</Code>
-                </Text>
-                <Text size="xs" muted>
-                  私聊机器人发送 <Code>{`/pair ${pendingCode.code}`}</Code>（剩余尝试{' '}
-                  {pendingCode.maxAttempts - pendingCode.attempts} 次，过期时间{' '}
-                  <RelativeTime at={pendingCode.expiresAt} />）
-                </Text>
-              </Stack>
-            </Callout>
-          ) : null}
-          <Row gap="xs">
-            <Button
-              size="sm"
-              variant="solid"
-              disabled={busy !== null}
-              onPress={() => void handleGeneratePairingCode(snap, appId || undefined)}
-            >
-              生成配对码
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              tone="danger"
-              disabled={busy !== null || (!owner.ownerOpenId && !pendingCode && !expectedOwner)}
-              onPress={() => void handleRevokePairing(snap, appId || undefined)}
-            >
-              核销配对
-            </Button>
-          </Row>
-        </Stack>
-      </Card>
-
-      <Card title="飞书凭证与基础配置" description="App Secret 加密保存在 Orca secrets:own，不落盘明文">
-        <Stack gap="sm">
-          <Row justify="between" align="center">
-            <Text size="sm" muted>
-              App Secret
-            </Text>
-            <Badge tone={hasAppSecret ? 'success' : 'warning'}>
-              {hasAppSecret ? 'Saved in Keyring' : 'Missing'}
-            </Badge>
-          </Row>
-          <Input
-            label="Feishu App Secret"
-            type="password"
-            placeholder="输入自建应用 App Secret（保存后自动清空输入框）"
-            value={read(secretDraftAtom)}
-            onChange={(val) => set(secretDraftAtom, val)}
-            onSubmit={() => void handleSaveSecret(snap, appId || undefined)}
-          />
-          <Row gap="xs">
-            <Button
-              size="sm"
-              disabled={busy !== null}
-              onPress={() => void handleSaveSecret(snap, appId || undefined)}
-            >
-              保存 Secret
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              tone="danger"
-              disabled={busy !== null || !hasAppSecret}
-              onPress={() => void handleClearSecret(snap, appId || undefined)}
-            >
-              清除 Secret
-            </Button>
-          </Row>
-
-          <Input
-            label="Feishu App ID"
-            placeholder="cli_xxxxxxxxxxxx"
-            value={read(appIdDraftAtom)}
-            onChange={(val) => set(appIdDraftAtom, val)}
-          />
-          <Select
-            label="Feishu Open API Domain"
-            value={read(domainDraftAtom)}
-            options={[
-              { value: 'https://open.feishu.cn', label: 'Feishu (open.feishu.cn)' },
-              { value: 'https://open.larksuite.com', label: 'Lark (open.larksuite.com)' }
-            ]}
-            onChange={(val) => set(domainDraftAtom, val)}
-          />
-          <Input
-            label="Target Orca Bot"
-            placeholder="MyBot"
-            value={read(targetBotDraftAtom)}
-            onChange={(val) => set(targetBotDraftAtom, val)}
-          />
-          <Input
-            label="Orca Bot Webhook URL"
-            type="password"
-            placeholder={
-              webhookConfigured
-                ? `已配置（${webhookUrlPreview}），留空保持不变`
-                : '粘贴 Bot 自动化卡片 Copy URL'
-            }
-            value={read(webhookDraftAtom)}
-            onChange={(val) => set(webhookDraftAtom, val)}
-          />
-          <Input
-            label="Allowed Group Chat IDs"
-            placeholder="oc_xxxx, oc_yyyy"
-            value={read(allowedChatIdsDraftAtom)}
-            onChange={(val) => set(allowedChatIdsDraftAtom, val)}
-          />
-          <Collapsible title="次要选项：/<BotName> 额外 Bot 路由（可选）">
-            <Stack gap="xs">
-              <Text size="xs" muted>
-                仅当同一飞书机器人还需通过 /BotName 分发给多个 Orca Bot 时填写；格式为 BotName=https://...（每行一条）。留空保持原配置不变。
-              </Text>
-              <Input
-                label="Additional Bot Routes"
-                type="password"
-                placeholder="留空保持不变；例如 Coder=https://..."
-                value={read(botRoutesDraftAtom)}
-                onChange={(val) => set(botRoutesDraftAtom, val)}
-              />
-            </Stack>
-          </Collapsible>
-          <Input
-            label="Request Timeout (s)"
-            placeholder="600"
-            value={read(timeoutDraftAtom)}
-            onChange={(val) => set(timeoutDraftAtom, val)}
-          />
-          <Text size="xs" muted>
-            Bot 未回调时超过该秒数即标记超时并更新飞书卡片（5–3600，默认 600 秒 = 10 分钟；仅对新请求生效）。
-          </Text>
-          <Row gap="xs">
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy !== null}
-              onPress={() => void handleSaveQuickConfig(snap, appId || undefined)}
-            >
-              保存基础配置
-            </Button>
-          </Row>
-        </Stack>
-      </Card>
-
-      {configured && selected
-        ? renderOneClickReplaceCard(
-            snap,
-            selected,
-            busy,
-            !isAddRegistration && (!snap.registration.targetAppId || snap.registration.targetAppId === selected.appId)
+      {apps.length > 0 && !showAddCard && addRegActive
+        ? renderOneClickWaitingOrResult(
+            snap.registration,
+            snap.registration.targetBot
+              ? { addNew: true, targetBot: snap.registration.targetBot, quickAdd: true }
+              : { addNew: true },
+            busy
           )
         : null}
 
-      <Card
-        title="最近飞书请求"
-        description={`共 ${snap.stats.totalRequests} 条 · 进行中 ${snap.stats.inFlight} · 主动推送 ${snap.stats.notifications} 条 · 已去重消息 ${snap.stats.dedupedMessages} 条`}
-      >
-        <Stack gap="sm">
-          {apps.length > 1 ? (
-            <Select
-              label="按应用筛选"
-              value={filterAppId}
-              options={[
-                { value: 'all', label: `全部应用 (${snap.recentRequests.length})` },
-                ...apps.map((a) => ({ value: a.appId, label: `${a.targetBot} (${a.appId})` }))
-              ]}
-              onChange={(v) => set(requestFilterAppIdAtom, v)}
-            />
-          ) : null}
-          {filteredRequests.length === 0 ? (
-            <EmptyState
-              icon="activity"
-              title="暂无飞书请求"
-              description="完成配对并连上飞书长连接后，来自私聊或白名单群的请求（以及 Bot 通过 lark_bridge_notify 主动推送的消息）会显示在这里。"
-            />
-          ) : (
-            <List label="Recent Feishu requests">
-              {filteredRequests.slice(0, 12).map((req) => (
-                <ListItem
-                  key={req.requestId}
-                  icon={req.chatType === 'p2p' ? 'bot' : 'agent'}
-                  title={req.promptSummary}
-                  description={req.deliveryError ?? req.errorMessage ?? req.answerPreview ?? req.requestId}
-                >
-                  <Row gap="xs" align="center" justify="between">
-                    <Row gap="xs" align="center" wrap>
-                      <Badge tone={requestTone(req)}>{requestLabel(req)}</Badge>
-                      {req.kind === 'notify' ? <Badge tone="accent">Notify</Badge> : null}
-                      {req.deliveredLate ? <Badge tone="warning">Late</Badge> : null}
-                      <Badge tone="accent">{req.targetBot}</Badge>
-                      {apps.length > 1 && req.appId ? (
-                        <Badge tone="neutral">{`${appLabelById.get(req.appId) ?? req.appId} (${maskFeishuId(req.appId)})`}</Badge>
-                      ) : null}
-                      <Badge tone="neutral">
-                        {req.chatType === 'p2p' ? 'DM' : req.repliedToOwnerDm ? 'Group → DM' : 'Group'}
-                      </Badge>
-                    </Row>
-                    <RelativeTime at={req.createdAt} muted />
-                  </Row>
-                </ListItem>
-              ))}
-            </List>
-          )}
-        </Stack>
-      </Card>
+      {apps.length > 0 && selected ? (
+        <Tabs
+          label="主导航"
+          value={currentTab}
+          onChange={(v) => {
+            const nextTab = v === 'requests' || v === 'settings' ? v : 'apps'
+            if (read(activeTabAtom) === 'settings' && nextTab !== 'settings') {
+              resetEditAndConfirmStates()
+            }
+            set(activeTabAtom, nextTab)
+          }}
+        >
+          <Tab value="apps" label={`应用 (${apps.length})`} icon="bot">
+            {renderAppsTab(snap, apps, busy)}
+          </Tab>
+          <Tab value="requests" label={requestsTabLabel} icon="activity">
+            {renderRequestsTab(snap, apps)}
+          </Tab>
+          <Tab value="settings" label="设置" icon="settings">
+            {renderSettingsTab(snap, apps, selected, busy)}
+          </Tab>
+        </Tabs>
+      ) : null}
     </Stack>
   )
 }
