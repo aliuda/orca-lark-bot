@@ -480,6 +480,9 @@ async function handleDeleteApp(appId: string): Promise<void> {
   await runAction(`deleteApp:${appId}`, async () => {
     const nextSnap = await plugin.request('bridge.deleteApp', { appId })
     set(confirmDeleteAppIdAtom, null)
+    if (read(requestFilterAppIdAtom) === appId) {
+      set(requestFilterAppIdAtom, 'all')
+    }
     set(snapshotAtom, nextSnap)
     set(draftSyncedAppIdAtom, null)
     syncDraftsFromSnapshot(nextSnap)
@@ -792,15 +795,25 @@ function renderOneClickWaitingOrResult(
   )
 }
 
-function pairedOwnerOptions(apps: readonly BridgeAppSnapshot[]): Array<{ value: string; label: string }> {
+function pairedOwnerOptions(
+  apps: readonly BridgeAppSnapshot[]
+): Array<{ value: string; label: string; disabled?: boolean }> {
   return [
     { value: INDEPENDENT_OWNER_OPTION, label: '独立配对（默认：新应用单独认主）' },
     ...apps
       .filter((a) => Boolean(a.ownerPairing.ownerOpenId))
-      .map((a) => ({
-        value: a.appId,
-        label: `复用 ${a.targetBot} 的 Owner (${a.ownerPairing.ownerName || a.ownerPairing.ownerOpenId})`
-      }))
+      .map((a) =>
+        a.ownerPairing.ownerUnionId
+          ? {
+              value: a.appId,
+              label: `复用 ${a.targetBot} 的 Owner (${a.ownerPairing.ownerName || a.ownerPairing.ownerOpenId})`
+            }
+          : {
+              value: a.appId,
+              disabled: true,
+              label: `复用 ${a.targetBot} 的 Owner（需先给 ${a.targetBot} 发一条消息同步 union_id）`
+            }
+      )
   ]
 }
 
@@ -821,7 +834,7 @@ function renderAddAppCard(snap: BridgeSnapshot, busy: string | null, isInitialEm
           <Text size="xs" muted>
             支持为每个 Orca Bot 绑定独立飞书机器人，共用本地 MCP 回传服务且零串台。
           </Text>
-          {!isInitialEmpty ? (
+          {!isInitialEmpty && !waiting ? (
             <Button size="xs" variant="ghost" onPress={() => set(addingAppAtom, false)}>
               收起
             </Button>
@@ -966,9 +979,7 @@ function renderOneClickReplaceCard(
 ): OrcaNode {
   const reg = snap.registration
   const waiting = reg.state === 'waiting' && Boolean(reg.verificationUrl)
-  const apps = resolvedApps(snap)
-  const retryOpts =
-    apps.length > 1 ? { replaceExisting: true, replaceAppId: selected.appId } : { replaceExisting: true }
+  const retryOpts = { replaceExisting: true, replaceAppId: selected.appId }
   return (
     <Card
       title="一键新建并替换飞书应用"
@@ -1339,7 +1350,9 @@ export default function LarkBotPanel() {
     !snap.registration.targetAppId &&
     registrationResultVisible(snap.registration)
   const copyCandidates = apps.filter((a) => a.appId !== appId && Boolean(a.ownerPairing.ownerOpenId))
-  const filterAppId = read(requestFilterAppIdAtom)
+  const rawFilterAppId = read(requestFilterAppIdAtom)
+  const filterAppId =
+    rawFilterAppId === 'all' || apps.some((a) => a.appId === rawFilterAppId) ? rawFilterAppId : 'all'
   const filteredRequests =
     filterAppId === 'all'
       ? snap.recentRequests
@@ -1409,7 +1422,7 @@ export default function LarkBotPanel() {
         </Card>
       ) : null}
 
-      {showAddCard && (apps.length === 0 || read(addingAppAtom)) ? renderAddAppCard(snap, busy, apps.length === 0) : null}
+      {showAddCard ? renderAddAppCard(snap, busy, apps.length === 0) : null}
 
       {renderSetupWizard(snap, selected, busy)}
 
@@ -1599,18 +1612,26 @@ export default function LarkBotPanel() {
                 快速复用已有应用的 Owner（通过同租户 union_id 核对首条私聊自动认主）：
               </Text>
               <Row gap="xs" wrap>
-                {copyCandidates.map((src) => (
-                  <Button
-                    key={src.appId}
-                    size="xs"
-                    variant="outline"
-                    disabled={busy !== null}
-                    onPress={() => void handleCopyOwnerFromApp(src.appId, appId)}
-                  >
-                    {`复用 ${src.targetBot} 的 Owner`}
-                  </Button>
-                ))}
+                {copyCandidates.map((src) => {
+                  const hasUnion = Boolean(src.ownerPairing.ownerUnionId)
+                  return (
+                    <Button
+                      key={src.appId}
+                      size="xs"
+                      variant="outline"
+                      disabled={busy !== null || !hasUnion}
+                      onPress={() => void handleCopyOwnerFromApp(src.appId, appId)}
+                    >
+                      {hasUnion ? `复用 ${src.targetBot} 的 Owner` : `复用 ${src.targetBot} 的 Owner（待同步 union_id）`}
+                    </Button>
+                  )
+                })}
               </Row>
+              {copyCandidates.some((src) => !src.ownerPairing.ownerUnionId) ? (
+                <Text size="xs" muted>
+                  若源应用按钮为「待同步 union_id」，请先用 Owner 账号向该机器人发一条消息以同步 union_id，或直接使用下方配对码。
+                </Text>
+              ) : null}
             </Stack>
           ) : null}
           {owner.ownerOpenId && appId ? (
@@ -1777,7 +1798,12 @@ export default function LarkBotPanel() {
       </Card>
 
       {configured && selected
-        ? renderOneClickReplaceCard(snap, selected, busy, !topRegistrationVisible && !read(addingAppAtom))
+        ? renderOneClickReplaceCard(
+            snap,
+            selected,
+            busy,
+            !showAddCard && !topRegistrationVisible && (!snap.registration.targetAppId || snap.registration.targetAppId === selected.appId)
+          )
         : null}
 
       <Card

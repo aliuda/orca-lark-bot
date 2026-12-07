@@ -73,6 +73,7 @@ interface AppRuntime {
   appSecret: string | null
   transport: LarkTransport | null
   status: LarkTransportStatus
+  connectSeq: number
   reconnectInFlight: Promise<{
     ok: boolean
     state: ConnectionSnapshot['state']
@@ -228,6 +229,9 @@ export class BridgeWorkerController {
   private apps: BridgeAppConfig[] = []
   private readonly runtimes = new Map<string, AppRuntime>()
   private callbackServer: LocalCallbackServer | null = null
+  private callbackServerStarting: Promise<{ callbackUrl: string; token: string } | null> | null = null
+  private configChain: Promise<unknown> = Promise.resolve()
+  private configLoaded = false
   private stopped = false
   private updatingSettingsFromPanel = false
   private dispatcher: BotDispatcher
@@ -319,6 +323,19 @@ export class BridgeWorkerController {
     return this.apps.find((a) => a.legacyPrimary) ?? this.apps[0]
   }
 
+  private getLegacyPrimaryApp(): BridgeAppConfig | undefined {
+    return this.apps.find((a) => a.legacyPrimary)
+  }
+
+  private withConfigLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.configChain.then(fn, fn)
+    this.configChain = next.then(
+      () => undefined,
+      () => undefined
+    )
+    return next
+  }
+
   private resolveAppId(appId?: string): string | undefined {
     if (appId !== undefined) return appId
     return this.getPrimaryApp()?.appId
@@ -332,6 +349,7 @@ export class BridgeWorkerController {
         appSecret: null,
         transport: null,
         status: idleTransportStatus('unconfigured', this.nowMs()),
+        connectSeq: 0,
         reconnectInFlight: null,
         reconnectQueued: false,
         coalescedSnapshotTimer: null
@@ -583,6 +601,17 @@ export class BridgeWorkerController {
       await this.orca.settings.set('allowedChatIds', app.allowedChatIds)
       await this.orca.settings.set('allowGroupPrefixWithoutMention', app.allowGroupPrefixWithoutMention)
       await this.orca.settings.set('groupReplyMode', app.groupReplyMode)
+      this.settings = {
+        ...this.settings,
+        appId: app.appId,
+        domain: app.domain,
+        targetBot: app.targetBot,
+        webhookUrl: app.webhookUrl,
+        botRoutes: app.botRoutes,
+        allowedChatIds: app.allowedChatIds,
+        allowGroupPrefixWithoutMention: app.allowGroupPrefixWithoutMention,
+        groupReplyMode: app.groupReplyMode
+      }
     } finally {
       this.updatingSettingsFromPanel = false
     }
@@ -591,8 +620,9 @@ export class BridgeWorkerController {
   /**
    * Loads `orca.settings`, `bridge:apps:v1` from `storage:own`, and per-app secrets from
    * `secrets:own`. Automatically migrates legacy single-app installations on first load.
+   * Must be called while holding `withConfigLock`.
    */
-  private async reloadConfig(): Promise<void> {
+  private async reloadConfigUnlocked(): Promise<void> {
     const rawSettings = await this.orca.settings.get()
     const nextSettings = parseSettings(rawSettings)
     const now = this.nowMs()
@@ -632,15 +662,18 @@ export class BridgeWorkerController {
     const activeAppIds = new Set(this.apps.map((a) => a.appId))
     for (const [id, rt] of this.runtimes) {
       if (!activeAppIds.has(id)) {
+        rt.connectSeq++
+        rt.reconnectQueued = false
         if (rt.coalescedSnapshotTimer) {
           clearTimeout(rt.coalescedSnapshotTimer)
           rt.coalescedSnapshotTimer = null
         }
-        if (rt.transport) {
-          await rt.transport.stop().catch(() => undefined)
-          rt.transport = null
-        }
+        const prevTransport = rt.transport
+        rt.transport = null
         this.runtimes.delete(id)
+        if (prevTransport) {
+          await prevTransport.stop().catch(() => undefined)
+        }
       }
     }
 
@@ -662,11 +695,14 @@ export class BridgeWorkerController {
         rt.status = idleTransportStatus('unconfigured', now)
       }
     }
+    this.configLoaded = true
   }
 
-  private async syncSettingsChangeIntoPrimaryApp(): Promise<Array<{ appId: string; endpointChanged: boolean }>> {
+  private async syncSettingsChangeIntoPrimaryAppUnlocked(): Promise<
+    Array<{ appId: string; endpointChanged: boolean }>
+  > {
     const prevSettings = this.settings
-    const prevPrimary = this.getPrimaryApp()
+    const prevLegacyPrimary = this.getLegacyPrimaryApp()
     const rawSettings = await this.orca.settings.get()
     const nextSettings = parseSettings(rawSettings)
     this.settings = nextSettings
@@ -683,11 +719,12 @@ export class BridgeWorkerController {
 
     if (primaryChanged) {
       const now = this.nowMs()
-      if (prevPrimary) {
-        const nextAppId = nextSettings.appId || prevPrimary.appId
-        const endpointChanged = nextAppId !== prevPrimary.appId || nextSettings.domain !== prevPrimary.domain
+      if (prevLegacyPrimary) {
+        const nextAppId = nextSettings.appId || prevLegacyPrimary.appId
+        const endpointChanged =
+          nextAppId !== prevLegacyPrimary.appId || nextSettings.domain !== prevLegacyPrimary.domain
         const updated: BridgeAppConfig = {
-          ...prevPrimary,
+          ...prevLegacyPrimary,
           appId: nextAppId,
           domain: nextSettings.domain,
           targetBot: nextSettings.targetBot,
@@ -698,11 +735,11 @@ export class BridgeWorkerController {
           groupReplyMode: nextSettings.groupReplyMode,
           updatedAt: now
         }
-        this.apps = this.apps.map((a) => (a.appId === prevPrimary.appId ? updated : a))
+        this.apps = this.apps.map((a) => (a.appId === prevLegacyPrimary.appId ? updated : a))
         await this.persistApps()
-        await this.reloadConfig()
+        await this.reloadConfigUnlocked()
         return [{ appId: updated.appId, endpointChanged }]
-      } else if (nextSettings.appId) {
+      } else if (this.apps.length === 0 && nextSettings.appId) {
         const created: BridgeAppConfig = {
           appId: nextSettings.appId,
           domain: nextSettings.domain,
@@ -717,20 +754,20 @@ export class BridgeWorkerController {
           createdAt: now,
           updatedAt: now
         }
-        this.apps = [created, ...this.apps]
+        this.apps = [created]
         await this.persistApps()
-        await this.reloadConfig()
+        await this.reloadConfigUnlocked()
         return [{ appId: created.appId, endpointChanged: true }]
       }
     }
 
-    await this.reloadConfig()
-    return this.apps.map((a) => ({ appId: a.appId, endpointChanged: false }))
+    await this.reloadConfigUnlocked()
+    return prevLegacyPrimary ? [{ appId: prevLegacyPrimary.appId, endpointChanged: false }] : []
   }
 
   async start(): Promise<void> {
     this.stopped = false
-    await this.reloadConfig()
+    await this.withConfigLock(() => this.reloadConfigUnlocked())
     await this.loadSetupState()
     await this.engine.initialize()
 
@@ -741,7 +778,7 @@ export class BridgeWorkerController {
       this.orca.settings.onDidChange(() => {
         if (this.updatingSettingsFromPanel) return
         void (async () => {
-          const updates = await this.syncSettingsChangeIntoPrimaryApp()
+          const updates = await this.withConfigLock(() => this.syncSettingsChangeIntoPrimaryAppUnlocked())
           if (this.hasAnyWebhookConfigured() && !this.callbackServer) {
             await this.ensureCallbackServer()
           }
@@ -796,6 +833,7 @@ export class BridgeWorkerController {
     }
     this.disposables.length = 0
     for (const rt of this.runtimes.values()) {
+      rt.connectSeq++
       rt.reconnectQueued = false
       if (rt.coalescedSnapshotTimer) {
         clearTimeout(rt.coalescedSnapshotTimer)
@@ -805,12 +843,16 @@ export class BridgeWorkerController {
     this.engine.dispose()
     await Promise.allSettled(
       Array.from(this.runtimes.values()).map(async (rt) => {
-        if (rt.transport) {
-          await rt.transport.stop().catch(() => undefined)
-          rt.transport = null
+        const prev = rt.transport
+        rt.transport = null
+        if (prev) {
+          await prev.stop().catch(() => undefined)
         }
       })
     )
+    if (this.callbackServerStarting) {
+      await this.callbackServerStarting.catch(() => undefined)
+    }
     if (this.callbackServer) {
       await this.callbackServer.stop().catch(() => undefined)
       this.callbackServer = null
@@ -827,31 +869,42 @@ export class BridgeWorkerController {
         token: this.callbackServer.getToken()
       }
     }
+    if (this.callbackServerStarting) {
+      return this.callbackServerStarting
+    }
     const handlers: CallbackHandlers = {
       onProgress: (input) => this.engine.handleBotProgress(input),
       onComplete: (input) => this.engine.handleBotComplete(input),
       onFail: (input) => this.engine.handleBotFail(input),
       onNotify: (input) => this.engine.handleBotNotify(input)
     }
-    const server = new LocalCallbackServer({
-      port: this.settings.callbackPort,
-      runtimeFilePath: this.overrides?.runtimeFilePath,
-      handlers,
-      log: (msg) => this.orca.log(msg),
-      onActivity: () => this.markMcpActivity()
+    const run = (async (): Promise<{ callbackUrl: string; token: string } | null> => {
+      const server = new LocalCallbackServer({
+        port: this.settings.callbackPort,
+        runtimeFilePath: this.overrides?.runtimeFilePath,
+        handlers,
+        log: (msg) => this.orca.log(msg),
+        onActivity: () => this.markMcpActivity()
+      })
+      const info = await server.start()
+      if (this.stopped) {
+        await server.stop().catch(() => undefined)
+        return null
+      }
+      this.callbackServer = server
+      this.engine.emitSnapshot()
+      return { callbackUrl: info.callbackUrl, token: info.token }
+    })().finally(() => {
+      if (this.callbackServerStarting === run) {
+        this.callbackServerStarting = null
+      }
     })
-    const info = await server.start()
-    if (this.stopped) {
-      await server.stop().catch(() => undefined)
-      return null
-    }
-    this.callbackServer = server
-    this.engine.emitSnapshot()
-    return { callbackUrl: info.callbackUrl, token: info.token }
+    this.callbackServerStarting = run
+    return run
   }
 
   async connectTransport(appId?: string): Promise<{ ok: boolean; state: ConnectionSnapshot['state']; error?: string }> {
-    await this.reloadConfig()
+    await this.withConfigLock(() => this.reloadConfigUnlocked())
     if (this.stopped) {
       return { ok: false, state: 'offline', error: 'Worker stopped' }
     }
@@ -891,6 +944,13 @@ export class BridgeWorkerController {
       return { ok: false, state: 'unconfigured', error: '请先填写 Feishu App ID 并保存 App Secret' }
     }
     const rt = this.ensureRuntime(app.appId)
+    const myGen = ++rt.connectSeq
+    const isStale = (): boolean =>
+      this.stopped ||
+      this.runtimes.get(app.appId) !== rt ||
+      rt.connectSeq !== myGen ||
+      !this.apps.some((a) => a.appId === app.appId && a.enabled)
+
     if (!app.enabled) {
       await this.disconnectApp(app.appId)
       return { ok: false, state: 'offline', error: '该应用已禁用' }
@@ -905,19 +965,27 @@ export class BridgeWorkerController {
       return { ok: false, state: 'unconfigured', error: rt.status.error }
     }
 
-    if (rt.transport) {
-      await rt.transport.stop().catch(() => undefined)
-      rt.transport = null
+    const prevTransport = rt.transport
+    rt.transport = null
+    if (prevTransport) {
+      await prevTransport.stop().catch(() => undefined)
+    }
+    if (isStale()) {
+      return { ok: false, state: 'offline', error: 'Connection superseded' }
     }
 
     if (this.hasAnyWebhookConfigured() || this.overrides?.startCallbackServer === true) {
       await this.ensureCallbackServer()
+      if (isStale()) {
+        return { ok: false, state: 'offline', error: 'Connection superseded' }
+      }
     }
 
+    let transport: LarkTransport | null = null
     try {
       const secret = rt.appSecret!
       const appSettings = this.buildSettingsForApp(app)
-      const transport = this.overrides?.createTransport
+      transport = this.overrides?.createTransport
         ? await this.overrides.createTransport(appSettings, secret)
         : await createLarkTransport(this.settings.transportMode, {
             appId: app.appId,
@@ -926,9 +994,9 @@ export class BridgeWorkerController {
             log: (msg) => this.orca.log(msg)
           })
 
-      if (this.stopped) {
+      if (isStale()) {
         await transport.stop().catch(() => undefined)
-        return { ok: false, state: 'offline', error: 'Worker stopped' }
+        return { ok: false, state: 'offline', error: 'Connection superseded' }
       }
 
       rt.transport = transport
@@ -941,19 +1009,40 @@ export class BridgeWorkerController {
       }
       this.engine.emitSnapshot()
 
+      const ownedTransport = transport
       await transport.start(
         // Resolves after durable acceptance (Phase 1) so the transport can ACK; `completion`
         // carries the asynchronous Phase 2.
         (msg) => this.engine.acceptIncomingMessage(msg, app.appId),
         (status) => {
-          if (rt.transport === transport) this.applyTransportStatus(app.appId, status)
+          if (
+            this.runtimes.get(app.appId) === rt &&
+            rt.transport === ownedTransport &&
+            rt.connectSeq === myGen
+          ) {
+            this.applyTransportStatus(app.appId, status)
+          }
         }
       )
+
+      if (isStale() || rt.transport !== transport) {
+        await transport.stop().catch(() => undefined)
+        return { ok: false, state: 'offline', error: 'Connection superseded' }
+      }
 
       rt.status = transport.getStatus()
       this.engine.emitSnapshot()
       return { ok: true, state: rt.status.state }
     } catch (err) {
+      if (isStale()) {
+        if (transport) {
+          await transport.stop().catch(() => undefined)
+        }
+        return { ok: false, state: 'offline', error: 'Connection superseded' }
+      }
+      if (transport && rt.transport === transport) {
+        rt.transport = null
+      }
       const error = err instanceof Error ? err.message : String(err)
       rt.status = idleTransportStatus('error', this.nowMs(), error)
       this.engine.emitSnapshot()
@@ -963,7 +1052,8 @@ export class BridgeWorkerController {
 
   /** Connection-state changes push immediately; `lastEventAt`-only churn is coalesced. */
   private applyTransportStatus(appId: string, status: LarkTransportStatus): void {
-    const rt = this.ensureRuntime(appId)
+    const rt = this.runtimes.get(appId)
+    if (!rt || this.stopped) return
     const prev = rt.status
     rt.status = status
     // Any recovery into `connected` (incl. transport-managed reconnects) retries undelivered terminal cards for this app.
@@ -1007,14 +1097,18 @@ export class BridgeWorkerController {
   private async disconnectApp(appId: string): Promise<void> {
     const rt = this.runtimes.get(appId)
     if (!rt) return
+    rt.connectSeq++
+    rt.reconnectQueued = false
     if (rt.coalescedSnapshotTimer) {
       clearTimeout(rt.coalescedSnapshotTimer)
       rt.coalescedSnapshotTimer = null
     }
-    if (rt.transport) {
-      await rt.transport.stop().catch(() => undefined)
-      rt.transport = null
+    const prevTransport = rt.transport
+    rt.transport = null
+    if (prevTransport) {
+      await prevTransport.stop().catch(() => undefined)
     }
+    if (this.runtimes.get(appId) !== rt) return
     rt.status = idleTransportStatus(
       this.hasCredentialsReady(appId) ? 'offline' : 'unconfigured',
       this.nowMs()
@@ -1025,8 +1119,9 @@ export class BridgeWorkerController {
   /**
    * Persists panel-editable settings for `targetAppId` (or the primary app when omitted).
    * Validated first so a bad timeout or option never half-applies.
+   * Must be called while holding `withConfigLock`.
    */
-  private async writeSettingsPatch(
+  private async writeSettingsPatchUnlocked(
     patch: SettingsPatch & { appId?: string },
     targetAppId?: string
   ): Promise<{ affectedAppId?: string; endpointChanged: boolean }> {
@@ -1051,6 +1146,10 @@ export class BridgeWorkerController {
       ? this.apps.find((a) => a.appId === explicitTarget)
       : this.getPrimaryApp()
 
+    if (explicitTarget && !targetApp) {
+      throw Object.assign(new Error(`未找到应用配置：${explicitTarget}`), { code: 'invalid_params' })
+    }
+
     const now = this.nowMs()
     let endpointChanged = false
     let affectedAppId: string | undefined = targetApp?.appId
@@ -1059,12 +1158,13 @@ export class BridgeWorkerController {
       this.updatingSettingsFromPanel = true
       try {
         await this.orca.settings.set('requestTimeoutSec', requestTimeoutSec)
+        this.settings = { ...this.settings, requestTimeoutSec }
       } finally {
         this.updatingSettingsFromPanel = false
       }
-      this.settings = { ...this.settings, requestTimeoutSec }
     }
 
+    let renamedFromOldId: string | null = null
     if (targetApp) {
       const newAppId = typeof patch.appId === 'string' && patch.appId.trim() ? patch.appId.trim() : targetApp.appId
       if (newAppId !== targetApp.appId && this.apps.some((a) => a.appId === newAppId)) {
@@ -1074,16 +1174,16 @@ export class BridgeWorkerController {
         typeof patch.domain === 'string' && patch.domain.trim() ? patch.domain.trim() : targetApp.domain
       endpointChanged = newAppId !== targetApp.appId || newDomain !== targetApp.domain
 
-      // If App ID changed on an existing app, migrate its stored secret to the new per-app key.
+      // If App ID changed on an existing app, migrate its secret and purge old app-scoped secret/owner state.
       if (newAppId !== targetApp.appId) {
+        renamedFromOldId = targetApp.appId
         const oldRt = this.runtimes.get(targetApp.appId)
         if (oldRt?.appSecret) {
           await this.orca.secrets.set(appSecretKey(newAppId), oldRt.appSecret)
         }
-        if (oldRt?.transport) {
-          await oldRt.transport.stop().catch(() => undefined)
-          oldRt.transport = null
-        }
+        await this.disconnectApp(targetApp.appId)
+        await this.orca.secrets.delete(appSecretKey(targetApp.appId)).catch(() => undefined)
+        await this.store.deleteOwnerState(targetApp.appId, targetApp.legacyPrimary)
       }
 
       const updated: BridgeAppConfig = {
@@ -1108,7 +1208,7 @@ export class BridgeWorkerController {
         await this.mirrorPrimaryToSettings(updated)
       }
       affectedAppId = updated.appId
-    } else {
+    } else if (this.apps.length === 0) {
       // No app configured yet: write legacy settings; if patch provides appId, create the primary app entry.
       const keys = ['appId', 'domain', 'targetBot', 'webhookUrl', 'botRoutes', 'allowedChatIds'] as const
       this.updatingSettingsFromPanel = true
@@ -1125,11 +1225,11 @@ export class BridgeWorkerController {
         if (patch.allowGroupPrefixWithoutMention !== undefined) {
           await this.orca.settings.set('allowGroupPrefixWithoutMention', patch.allowGroupPrefixWithoutMention)
         }
+        const nextRaw = await this.orca.settings.get()
+        this.settings = parseSettings(nextRaw)
       } finally {
         this.updatingSettingsFromPanel = false
       }
-      const nextRaw = await this.orca.settings.get()
-      this.settings = parseSettings(nextRaw)
       if (this.settings.appId) {
         const created: BridgeAppConfig = {
           appId: this.settings.appId,
@@ -1152,7 +1252,10 @@ export class BridgeWorkerController {
       }
     }
 
-    await this.reloadConfig()
+    await this.reloadConfigUnlocked()
+    if (renamedFromOldId && affectedAppId) {
+      await this.engine.revokeOwnerPairing(affectedAppId)
+    }
     return { affectedAppId, endpointChanged }
   }
 
@@ -1244,7 +1347,9 @@ export class BridgeWorkerController {
 
     this.registrationIntent = {
       mode,
-      replaceAppId: input?.replaceAppId?.trim() || undefined,
+      replaceAppId:
+        input?.replaceAppId?.trim() ||
+        (mode === 'primary' && input?.replaceExisting ? this.getPrimaryApp()?.appId : undefined),
       targetBot: input?.targetBot?.trim() || undefined,
       webhookUrl: input?.webhookUrl?.trim() || undefined,
       allowedChatIds: input?.allowedChatIds,
@@ -1347,76 +1452,84 @@ export class BridgeWorkerController {
     const intent = this.registrationIntent
     const now = this.nowMs()
     try {
-      let targetAppId = result.appId
-      let secretChanged = false
-      let endpointChanged = true
-      let isLegacyPrimary = false
+      const persisted = await this.withConfigLock(async () => {
+        let targetAppId = result.appId
+        let secretChanged = false
+        let endpointChanged = true
+        let isLegacyPrimary = false
 
-      if (intent.mode === 'add' && this.apps.length > 0) {
-        const botName = intent.targetBot || this.nextAutoBotName()
-        const newApp: BridgeAppConfig = {
-          appId: result.appId,
-          domain,
-          targetBot: botName,
-          webhookUrl: intent.webhookUrl ?? '',
-          botRoutes: '',
-          allowedChatIds: intent.allowedChatIds ?? '',
-          allowGroupPrefixWithoutMention: false,
-          groupReplyMode: 'in-place',
-          enabled: true,
-          createdAt: now,
-          updatedAt: now
-        }
-        this.apps = [...this.apps.filter((a) => a.appId !== result.appId), newApp]
-        await this.persistApps()
-        await this.reloadConfig()
-        secretChanged = await this.writeAppSecret(result.appSecret, result.appId)
-        await this.engine.prebindOwner(result.openId, result.appId, {
-          legacyPrimary: false,
-          copyOwnerFromAppId: intent.copyOwnerFromAppId
-        })
-      } else {
-        const replaceId = intent.mode === 'replace' ? intent.replaceAppId : this.getPrimaryApp()?.appId
-        const existingApp = replaceId ? this.apps.find((a) => a.appId === replaceId) : undefined
-        const prevDomain = existingApp?.domain ?? this.settings.domain
-        if (existingApp) {
-          isLegacyPrimary = Boolean(existingApp.legacyPrimary)
-          const res = await this.writeSettingsPatch(
-            {
+        if (intent.mode === 'add' && this.apps.length > 0) {
+          const botName = intent.targetBot || this.nextAutoBotName()
+          const newApp: BridgeAppConfig = {
+            appId: result.appId,
+            domain,
+            targetBot: botName,
+            webhookUrl: intent.webhookUrl ?? '',
+            botRoutes: '',
+            allowedChatIds: intent.allowedChatIds ?? '',
+            allowGroupPrefixWithoutMention: false,
+            groupReplyMode: 'in-place',
+            enabled: true,
+            createdAt: now,
+            updatedAt: now
+          }
+          this.apps = [...this.apps.filter((a) => a.appId !== result.appId), newApp]
+          await this.persistApps()
+          await this.reloadConfigUnlocked()
+          secretChanged = await this.writeAppSecret(result.appSecret, result.appId)
+          await this.engine.prebindOwner(result.openId, result.appId, {
+            legacyPrimary: false,
+            copyOwnerFromAppId: intent.copyOwnerFromAppId
+          })
+        } else {
+          const replaceId = intent.mode === 'replace' ? intent.replaceAppId : this.getPrimaryApp()?.appId
+          const existingApp = replaceId ? this.apps.find((a) => a.appId === replaceId) : undefined
+          const prevDomain = existingApp?.domain ?? this.settings.domain
+          if (existingApp) {
+            isLegacyPrimary = Boolean(existingApp.legacyPrimary)
+            const res = await this.writeSettingsPatchUnlocked(
+              {
+                appId: result.appId,
+                domain,
+                ...(intent.targetBot ? { targetBot: intent.targetBot } : {}),
+                ...(intent.webhookUrl ? { webhookUrl: intent.webhookUrl } : {}),
+                ...(intent.allowedChatIds !== undefined ? { allowedChatIds: intent.allowedChatIds } : {})
+              },
+              existingApp.appId
+            )
+            targetAppId = res.affectedAppId ?? result.appId
+            endpointChanged = res.endpointChanged || domain !== prevDomain
+          } else {
+            isLegacyPrimary = true
+            const res = await this.writeSettingsPatchUnlocked({
               appId: result.appId,
               domain,
               ...(intent.targetBot ? { targetBot: intent.targetBot } : {}),
               ...(intent.webhookUrl ? { webhookUrl: intent.webhookUrl } : {}),
               ...(intent.allowedChatIds !== undefined ? { allowedChatIds: intent.allowedChatIds } : {})
-            },
-            existingApp.appId
-          )
-          targetAppId = res.affectedAppId ?? result.appId
-          endpointChanged = res.endpointChanged || domain !== prevDomain
-        } else {
-          isLegacyPrimary = true
-          const res = await this.writeSettingsPatch({
-            appId: result.appId,
-            domain,
-            ...(intent.targetBot ? { targetBot: intent.targetBot } : {}),
-            ...(intent.webhookUrl ? { webhookUrl: intent.webhookUrl } : {}),
-            ...(intent.allowedChatIds !== undefined ? { allowedChatIds: intent.allowedChatIds } : {})
+            })
+            targetAppId = res.affectedAppId ?? result.appId
+            endpointChanged = res.endpointChanged || domain !== prevDomain
+          }
+          secretChanged = await this.writeAppSecret(result.appSecret, targetAppId)
+          await this.engine.prebindOwner(result.openId, targetAppId, {
+            legacyPrimary: isLegacyPrimary,
+            copyOwnerFromAppId: intent.copyOwnerFromAppId
           })
-          targetAppId = res.affectedAppId ?? result.appId
-          endpointChanged = res.endpointChanged || domain !== prevDomain
         }
-        secretChanged = await this.writeAppSecret(result.appSecret, targetAppId)
-        await this.engine.prebindOwner(result.openId, targetAppId, {
-          legacyPrimary: isLegacyPrimary,
-          copyOwnerFromAppId: intent.copyOwnerFromAppId
-        })
-      }
+        return {
+          targetAppId,
+          secretChanged,
+          endpointChanged,
+          resolvedBotName: this.apps.find((a) => a.appId === targetAppId)?.targetBot ?? intent.targetBot
+        }
+      })
 
       this.registration = {
         state: 'succeeded',
         appId: result.appId,
-        targetAppId,
-        targetBot: this.apps.find((a) => a.appId === targetAppId)?.targetBot ?? intent.targetBot,
+        targetAppId: persisted.targetAppId,
+        targetBot: persisted.resolvedBotName,
         brand: result.brand,
         ownerPrebound: Boolean(result.openId || intent.copyOwnerFromAppId),
         followUpUrl: buildPrefillUrl(domain, result.appId),
@@ -1428,13 +1541,15 @@ export class BridgeWorkerController {
           result.openId
         )}`
       )
-      await this.applyConfigChange(targetAppId, secretChanged || endpointChanged)
+      await this.applyConfigChange(persisted.targetAppId, persisted.secretChanged || persisted.endpointChanged)
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err)
       this.orca.log(`one-click Feishu app created but saving credentials failed: ${reason}`)
       this.setRegistration({
         state: 'failed',
         appId: result.appId,
+        targetAppId: intent.replaceAppId,
+        targetBot: intent.targetBot,
         brand: result.brand,
         errorCode: 'save_failed',
         error: `应用已创建（App ID ${result.appId}），但保存凭证失败：${reason}。请在下方手动填写 App ID 与 App Secret（可在飞书开发者后台查看）。`,
@@ -1452,6 +1567,8 @@ export class BridgeWorkerController {
     this.orca.log('one-click Feishu app creation cancelled')
     this.setRegistration({
       state: 'cancelled',
+      targetAppId: this.registrationIntent.replaceAppId,
+      targetBot: this.registrationIntent.targetBot,
       errorCode: 'cancelled',
       error: describeRegistrationError(new AppRegistrationError('cancelled', 'cancelled')).message,
       finishedAt: this.nowMs()
@@ -1459,7 +1576,12 @@ export class BridgeWorkerController {
     return this.registration
   }
 
-  private async upsertApp(input: UpsertAppInput): Promise<BridgeSnapshot> {
+  private async upsertAppUnlocked(input: UpsertAppInput): Promise<{
+    snap: BridgeSnapshot
+    appId: string
+    reconnectNeeded: boolean
+    shouldDisconnect: boolean
+  }> {
     const appId = input.appId.trim()
     if (!appId) {
       throw Object.assign(new Error('Feishu App ID 不能为空'), { code: 'invalid_params' })
@@ -1500,14 +1622,14 @@ export class BridgeWorkerController {
       if (isPrimary) {
         await this.mirrorPrimaryToSettings(newApp)
       }
-      await this.reloadConfig()
+      await this.reloadConfigUnlocked()
       if (input.appSecret?.trim()) {
         await this.writeAppSecret(input.appSecret.trim(), appId)
       }
       if (input.copyOwnerFromAppId) {
         await this.engine.copyOwnerFromApp(input.copyOwnerFromAppId, appId)
       }
-      return this.applyConfigChange(appId, true)
+      return { snap: this.engine.getSnapshot(), appId, reconnectNeeded: true, shouldDisconnect: !newApp.enabled }
     }
 
     // mode === 'edit'
@@ -1531,6 +1653,8 @@ export class BridgeWorkerController {
         await this.orca.secrets.set(appSecretKey(appId), oldRt.appSecret)
       }
       await this.disconnectApp(existing.appId)
+      await this.orca.secrets.delete(appSecretKey(existing.appId)).catch(() => undefined)
+      await this.store.deleteOwnerState(existing.appId, existing.legacyPrimary)
     }
 
     const updated: BridgeAppConfig = {
@@ -1553,7 +1677,7 @@ export class BridgeWorkerController {
     if (updated.legacyPrimary) {
       await this.mirrorPrimaryToSettings(updated)
     }
-    await this.reloadConfig()
+    await this.reloadConfigUnlocked()
 
     let secretChanged = false
     if (input.appSecret?.trim()) {
@@ -1567,42 +1691,64 @@ export class BridgeWorkerController {
     }
     if (!updated.enabled) {
       await this.disconnectApp(appId)
-      return this.engine.getSnapshot()
+      return { snap: this.engine.getSnapshot(), appId, reconnectNeeded: false, shouldDisconnect: true }
     }
-    return this.applyConfigChange(appId, secretChanged || endpointChanged || (!prevEnabled && updated.enabled))
+    return {
+      snap: this.engine.getSnapshot(),
+      appId,
+      reconnectNeeded: secretChanged || endpointChanged || (!prevEnabled && updated.enabled),
+      shouldDisconnect: false
+    }
   }
 
-  private async deleteApp(appId: string): Promise<BridgeSnapshot> {
+  private async upsertApp(input: UpsertAppInput): Promise<BridgeSnapshot> {
+    const res = await this.withConfigLock(() => this.upsertAppUnlocked(input))
+    if (res.shouldDisconnect) {
+      this.engine.emitSnapshot()
+      return res.snap
+    }
+    return this.applyConfigChange(res.appId, res.reconnectNeeded)
+  }
+
+  private async deleteAppUnlocked(appId: string): Promise<BridgeSnapshot> {
     const cleanId = appId.trim()
     const target = this.apps.find((a) => a.appId === cleanId)
     if (!target) {
       throw Object.assign(new Error(`未找到应用配置：${cleanId}`), { code: 'invalid_params' })
     }
-    await this.disconnectApp(cleanId)
     this.apps = this.apps.filter((a) => a.appId !== cleanId)
+    await this.disconnectApp(cleanId)
     await this.persistApps()
     await this.orca.secrets.delete(appSecretKey(cleanId)).catch(() => undefined)
+    await this.store.deleteOwnerState(cleanId, target.legacyPrimary)
     if (target.legacyPrimary) {
       await this.orca.secrets.delete(SECRET_APP_SECRET).catch(() => undefined)
       this.updatingSettingsFromPanel = true
       try {
         await this.orca.settings.set('appId', '')
         await this.orca.settings.set('webhookUrl', '')
+        const raw = await this.orca.settings.get()
+        this.settings = parseSettings(raw)
       } finally {
         this.updatingSettingsFromPanel = false
       }
     }
-    await this.store.deleteOwnerState(cleanId, target.legacyPrimary)
-    await this.reloadConfig()
+    await this.reloadConfigUnlocked()
     const snap = this.engine.getSnapshot()
     this.engine.emitSnapshot()
     return snap
   }
 
+  private async deleteApp(appId: string): Promise<BridgeSnapshot> {
+    return this.withConfigLock(() => this.deleteAppUnlocked(appId))
+  }
+
   private registerHandlers(): void {
     this.disposables.push(
       this.orca.panels.handle('bridge.getSnapshot', async () => {
-        await this.reloadConfig()
+        if (!this.configLoaded) {
+          await this.withConfigLock(() => this.reloadConfigUnlocked())
+        }
         return this.engine.getSnapshot()
       }),
 
@@ -1611,24 +1757,29 @@ export class BridgeWorkerController {
         if (!trimmed) {
           throw Object.assign(new Error('App Secret cannot be empty'), { code: 'invalid_params' })
         }
-        const resolvedId = this.resolveAppId(appId)
-        const secretChanged = await this.writeAppSecret(trimmed, resolvedId)
+        const { resolvedId, secretChanged } = await this.withConfigLock(async () => {
+          const id = this.resolveAppId(appId)
+          const changed = await this.writeAppSecret(trimmed, id)
+          return { resolvedId: id, secretChanged: changed }
+        })
         await this.applyConfigChange(resolvedId, secretChanged)
         return { ok: true as const, hasAppSecret: true }
       }),
 
       this.orca.panels.handle('bridge.clearSecret', async (input) => {
-        const resolvedId = this.resolveAppId(input?.appId)
-        const target = resolvedId ? this.apps.find((a) => a.appId === resolvedId) : this.getPrimaryApp()
-        if (resolvedId) {
-          await this.orca.secrets.delete(appSecretKey(resolvedId)).catch(() => undefined)
-          const rt = this.runtimes.get(resolvedId)
-          if (rt) rt.appSecret = null
-          await this.disconnectApp(resolvedId)
-        }
-        if (!resolvedId || target?.legacyPrimary) {
-          await this.orca.secrets.delete(SECRET_APP_SECRET).catch(() => undefined)
-        }
+        await this.withConfigLock(async () => {
+          const resolvedId = this.resolveAppId(input?.appId)
+          const target = resolvedId ? this.apps.find((a) => a.appId === resolvedId) : this.getPrimaryApp()
+          if (resolvedId) {
+            await this.orca.secrets.delete(appSecretKey(resolvedId)).catch(() => undefined)
+            const rt = this.runtimes.get(resolvedId)
+            if (rt) rt.appSecret = null
+            await this.disconnectApp(resolvedId)
+          }
+          if (!resolvedId || target?.legacyPrimary) {
+            await this.orca.secrets.delete(SECRET_APP_SECRET).catch(() => undefined)
+          }
+        })
         return { ok: true as const, hasAppSecret: false }
       }),
 
@@ -1652,7 +1803,7 @@ export class BridgeWorkerController {
 
       this.orca.panels.handle('bridge.updateSettings', async (patch) => {
         const { targetAppId, ...settingsPatch } = patch
-        const res = await this.writeSettingsPatch(settingsPatch, targetAppId)
+        const res = await this.withConfigLock(() => this.writeSettingsPatchUnlocked(settingsPatch, targetAppId))
         return this.applyConfigChange(res.affectedAppId, res.endpointChanged)
       }),
 

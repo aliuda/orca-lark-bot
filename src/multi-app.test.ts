@@ -1325,3 +1325,436 @@ test('live loopback E2E: two concurrent real WS+HTTP Feishu bots + isolated runt
   assert.match(sendsBText, /ASYNC_NOTIFY_B/)
   assert.equal(sendsBText.includes('ASYNC_NOTIFY_A'), false)
 })
+
+test('B1 & B2 regressions: missing targetAppId throws without wiping apps; deleting legacyPrimary preserves App 2 and rejects unattributed legacy routes', async () => {
+  const t1 = new MockLarkTransport({ botOpenId: 'ou_bot_b1' })
+  const t2 = new MockLarkTransport({ botOpenId: 'ou_bot_b2' })
+  setWorkerTestOverrides({
+    createTransport: async (settings) => (settings.appId === 'cli_legacy_1' ? t1 : t2),
+    startCallbackServer: false
+  })
+
+  const host = mockHost({
+    settings: {
+      appId: 'cli_legacy_1',
+      domain: 'https://open.feishu.cn',
+      targetBot: '主理人',
+      webhookUrl: 'https://hooks.orca.test/legacy_primary',
+      allowedChatIds: 'oc_hq',
+      autoConnect: true
+    },
+    secrets: {
+      [SECRET_APP_SECRET]: 'sec_legacy_1',
+      [appSecretKey('cli_legacy_1')]: 'sec_legacy_1',
+      [appSecretKey('cli_app_2')]: 'sec_app_2'
+    },
+    storage: {
+      [STORAGE_KEYS.apps]: [
+        {
+          appId: 'cli_legacy_1',
+          domain: 'https://open.feishu.cn',
+          targetBot: '主理人',
+          webhookUrl: 'https://hooks.orca.test/legacy_primary',
+          botRoutes: '',
+          allowedChatIds: 'oc_hq',
+          allowGroupPrefixWithoutMention: false,
+          groupReplyMode: 'in-place',
+          enabled: true,
+          legacyPrimary: true,
+          createdAt: 1_795_000_000_000,
+          updatedAt: 1_795_000_000_000
+        },
+        {
+          appId: 'cli_app_2',
+          domain: 'https://open.feishu.cn',
+          targetBot: '研发专家',
+          webhookUrl: 'https://hooks.orca.test/app_2_keep',
+          botRoutes: '',
+          allowedChatIds: 'oc_dev',
+          allowGroupPrefixWithoutMention: false,
+          groupReplyMode: 'in-place',
+          enabled: true,
+          createdAt: 1_795_000_000_000,
+          updatedAt: 1_795_000_000_000
+        }
+      ],
+      [STORAGE_KEYS.owner]: { ownerOpenId: 'ou_own_1', ownerDmChatId: 'oc_dm_1', pairedAt: 1_795_000_000_000 },
+      [STORAGE_KEYS.owners]: {
+        cli_app_2: { ownerOpenId: 'ou_own_2', ownerDmChatId: 'oc_dm_2', pairedAt: 1_795_000_000_000 }
+      },
+      [STORAGE_KEYS.bindings]: [
+        {
+          conversationKey: 'conv_app2_only',
+          appId: 'cli_app_2',
+          chatId: 'oc_dm_2',
+          chatType: 'p2p',
+          threadOrRootId: 'dm:ou_own_2',
+          lastMessageId: 'om_app2_1',
+          targetBot: '研发专家',
+          tenantAppScope: 'https://open.feishu.cn|cli_app_2',
+          updatedAt: 1_795_000_200_000
+        },
+        {
+          conversationKey: 'conv_unattributed_old_hq',
+          chatId: 'oc_hq',
+          chatType: 'group',
+          threadOrRootId: 'omt_old',
+          lastMessageId: 'om_old',
+          targetBot: '主理人',
+          tenantAppScope: 'https://open.feishu.cn',
+          updatedAt: 1_795_000_100_000
+        }
+      ],
+      [STORAGE_KEYS.requests]: [
+        {
+          requestId: 'req_legacy_unattributed',
+          messageId: 'om_old_req',
+          chatId: 'oc_evicted_chat',
+          chatType: 'p2p',
+          conversationKey: 'conv_evicted_key',
+          senderOpenId: 'ou_own_1',
+          senderName: 'Owner',
+          rawText: 'old task',
+          promptText: 'old task',
+          targetBot: '主理人',
+          status: 'dispatched',
+          progressHistory: [],
+          createdAt: 1_795_000_100_000,
+          updatedAt: 1_795_000_100_000,
+          deadlineAt: Date.now() + 60_000
+        }
+      ]
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const ctrl = getActiveBridgeController()
+  assert.ok(ctrl)
+
+  // B1: updateSettings with missing/stale targetAppId MUST reject and leave both apps intact.
+  await assert.rejects(
+    worker.request('bridge.updateSettings', { targetAppId: 'cli_stale_deleted', targetBot: 'Clobbered' }),
+    /未找到应用配置/
+  )
+  const snapAfterB1 = await worker.request('bridge.getSnapshot')
+  assert.equal(snapAfterB1.apps.length, 2)
+  assert.equal(snapAfterB1.apps[1].targetBot, '研发专家')
+
+  // B2: Deleting legacyPrimary must NOT clobber App 2 even if Orca emits settings.onDidChange later.
+  const snapAfterDelete = await worker.request('bridge.deleteApp', { appId: 'cli_legacy_1' })
+  assert.equal(snapAfterDelete.apps.length, 1)
+  assert.equal(snapAfterDelete.apps[0].appId, 'cli_app_2')
+
+  await ctrl['orca'].settings.set('targetBot', 'ShouldNotOverwriteApp2')
+  await new Promise((r) => setTimeout(r, 30))
+
+  const snapAfterSettingsEdit = await worker.request('bridge.getSnapshot')
+  assert.equal(snapAfterSettingsEdit.apps.length, 1)
+  assert.equal(snapAfterSettingsEdit.apps[0].appId, 'cli_app_2')
+  assert.equal(snapAfterSettingsEdit.apps[0].targetBot, '研发专家')
+  assert.equal(snapAfterSettingsEdit.apps[0].webhookConfigured, true)
+
+  // B2: Unattributed legacy binding & evicted-binding legacy request MUST NOT route to App 2!
+  const unattributedNotify = await ctrl.engine.handleBotNotify({
+    conversationKey: 'conv_unattributed_old_hq',
+    text: 'Should not go to App 2'
+  })
+  assert.equal(unattributedNotify.ok, false)
+  assert.equal(unattributedNotify.code, 'forbidden')
+
+  const unattributedComplete = await ctrl.engine.handleBotComplete({
+    requestId: 'req_legacy_unattributed',
+    answer: 'Should not land on App 2'
+  })
+  assert.equal(unattributedComplete.code, 'delivery_failed')
+  assert.equal(t2.cardReplies.length, 0)
+  assert.equal(t2.cardSends.length, 0)
+})
+
+test('B3 regressions: superseded/deleted slow connectApp never leaves zombie transport, concurrent ensureCallbackServer coalesces, config mutations serialize, and transports respect stop() during start()', async () => {
+  // 1. Slow FeishuNodeSdkTransport stopped mid-start never constructs WSClient.
+  let wsClientCreated = 0
+  let releaseSdkBotInfo!: () => void
+  const sdkBotGate = new Promise<void>((r) => {
+    releaseSdkBotInfo = r
+  })
+  const sdkMock: ConstructorParameters<typeof FeishuNodeSdkTransport>[0] = {
+    Client: class {
+      async request() {
+        await sdkBotGate
+        return { code: 0, bot: { open_id: 'ou_sdk', app_name: 'Sdk' } }
+      }
+    },
+    EventDispatcher: class {
+      register() {
+        return this
+      }
+    },
+    WSClient: class {
+      constructor() {
+        wsClientCreated++
+      }
+      async start() {
+        return
+      }
+      async close() {
+        return
+      }
+    }
+  }
+  const sdkTransport = new FeishuNodeSdkTransport(sdkMock, {
+    appId: 'cli_sdk_abort',
+    appSecret: 'sec_sdk_abort',
+    domain: 'https://open.feishu.cn'
+  })
+  const sdkStartP = sdkTransport.start(async () => ({ completion: Promise.resolve({ handled: true }) }))
+  await sdkTransport.stop()
+  releaseSdkBotInfo()
+  await sdkStartP
+  assert.equal(wsClientCreated, 0, 'stopped NodeSdkTransport must never construct WSClient after await')
+  assert.equal(sdkTransport.getStatus().state, 'offline')
+
+  // 2. Slow FeishuDirectTransport stopped while fetchWsEndpoint is in flight never opens WebSocket.
+  let directWsAttempts = 0
+  let releaseEndpoint!: () => void
+  const endpointGate = new Promise<void>((r) => {
+    releaseEndpoint = r
+  })
+  const directTransport = new FeishuDirectTransport({
+    appId: 'cli_direct_abort',
+    appSecret: 'sec_direct_abort',
+    domain: 'https://open.feishu.cn',
+    fetchImpl: (async (url) => {
+      const s = String(url)
+      if (s.includes('/open-apis/auth/v3/tenant_access_token/internal')) {
+        return new Response(JSON.stringify({ code: 0, tenant_access_token: 't_ok', expire: 7200 }), { status: 200 })
+      }
+      if (s.includes('/open-apis/bot/v3/info')) {
+        return new Response(JSON.stringify({ code: 0, bot: { open_id: 'ou_direct', app_name: 'Direct' } }), {
+          status: 200
+        })
+      }
+      if (s.includes('/callback/ws/endpoint')) {
+        directWsAttempts++
+        await endpointGate
+        return new Response(JSON.stringify({ code: 0, data: { URL: 'ws://127.0.0.1:1/unreachable' } }), {
+          status: 200
+        })
+      }
+      throw new Error(`unexpected URL: ${s}`)
+    }) as typeof fetch
+  })
+  const directStartP = directTransport.start(async () => ({ completion: Promise.resolve({ handled: true }) }))
+  await new Promise((r) => setTimeout(r, 20))
+  await directTransport.stop()
+  releaseEndpoint()
+  await directStartP
+  assert.equal(directWsAttempts, 1)
+  assert.equal(directTransport.getStatus().state, 'offline')
+
+  // 3. Concurrent ensureCallbackServer() coalescing + slow connectApp superseded by deleteApp + serialized upsertApp.
+  const runtimeDir = join(tmpdir(), `orca-lark-b3-${process.pid}-${Date.now()}`)
+  await mkdir(runtimeDir, { recursive: true })
+  const runtimeFilePath = join(runtimeDir, 'runtime.json')
+  cleanupFns.push(async () => {
+    await unlink(runtimeFilePath).catch(() => undefined)
+  })
+
+  let releaseSlowStart!: () => void
+  const slowStartGate = new Promise<void>((r) => {
+    releaseSlowStart = r
+  })
+  let slowStopped = 0
+  let slowAttempt = 0
+  setWorkerTestOverrides({
+    startCallbackServer: true,
+    runtimeFilePath,
+    createTransport: async (settings) => {
+      if (settings.appId === 'cli_slow_race') {
+        slowAttempt++
+        const t = new MockLarkTransport({ botOpenId: `ou_slow_${slowAttempt}` })
+        if (slowAttempt === 1) {
+          t.start = async () => {
+            await slowStartGate
+          }
+          t.stop = async () => {
+            slowStopped++
+          }
+        }
+        return t
+      }
+      return new MockLarkTransport({ botOpenId: `ou_${settings.appId}` })
+    }
+  })
+
+  const host = mockHost({
+    settings: {
+      appId: 'cli_base',
+      domain: 'https://open.feishu.cn',
+      targetBot: '主理人',
+      webhookUrl: 'https://hooks.orca.test/base',
+      autoConnect: true
+    },
+    secrets: {
+      [appSecretKey('cli_base')]: 'sec_base',
+      [appSecretKey('cli_slow_race')]: 'sec_slow'
+    },
+    storage: {
+      [STORAGE_KEYS.apps]: [
+        {
+          appId: 'cli_base',
+          domain: 'https://open.feishu.cn',
+          targetBot: '主理人',
+          webhookUrl: 'https://hooks.orca.test/base',
+          botRoutes: '',
+          allowedChatIds: '',
+          allowGroupPrefixWithoutMention: false,
+          groupReplyMode: 'in-place',
+          enabled: true,
+          legacyPrimary: true,
+          createdAt: 1_795_000_000_000,
+          updatedAt: 1_795_000_000_000
+        }
+      ]
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const ctrl = getActiveBridgeController()
+  assert.ok(ctrl)
+
+  // Single-flight callback server coalescing under concurrent callers.
+  const [cb1, cb2] = await Promise.all([ctrl.ensureCallbackServer(), ctrl.ensureCallbackServer()])
+  assert.ok(cb1 && cb2)
+  assert.equal(cb1.callbackUrl, cb2.callbackUrl)
+  assert.equal(cb1.token, cb2.token)
+
+  // Concurrent upsertApp adds must serialize cleanly with zero lost writes.
+  await Promise.all([
+    worker.request('bridge.upsertApp', {
+      mode: 'add',
+      appId: 'cli_slow_race',
+      appSecret: 'sec_slow',
+      targetBot: 'SlowBot'
+    }),
+    worker.request('bridge.upsertApp', {
+      mode: 'add',
+      appId: 'cli_concurrent_2',
+      appSecret: 'sec_c2',
+      targetBot: 'FastBot2'
+    }),
+    worker.request('bridge.getSnapshot')
+  ])
+  const afterConcurrent = await worker.request('bridge.getSnapshot')
+  assert.equal(afterConcurrent.apps.length, 3)
+
+  // Delete `cli_slow_race` while its slow first start() is still blocked -> stale transport stopped, runtime gone!
+  await worker.request('bridge.deleteApp', { appId: 'cli_slow_race' })
+  releaseSlowStart()
+  await new Promise((r) => setTimeout(r, 30))
+
+  assert.equal(slowStopped >= 1, true, 'deleted/superseded transport must be stopped cleanly')
+  assert.equal(ctrl.getTransport('cli_slow_race'), null)
+  const afterDelete = await worker.request('bridge.getSnapshot')
+  assert.equal(afterDelete.apps.some((a) => a.appId === 'cli_slow_race'), false)
+})
+
+test('NB1 & NB2 regressions: copyOwnerFromApp rejects missing union_id; renaming appId cleans old secrets and owners', async () => {
+  setWorkerTestOverrides({
+    createTransport: async (s) => new MockLarkTransport({ botOpenId: `ou_${s.appId}` }),
+    startCallbackServer: false
+  })
+
+  const host = mockHost({
+    settings: {
+      appId: 'cli_old_primary',
+      domain: 'https://open.feishu.cn',
+      targetBot: '主理人',
+      webhookUrl: 'https://hooks.orca.test/p',
+      autoConnect: true
+    },
+    secrets: {
+      [SECRET_APP_SECRET]: 'sec_old_p',
+      [appSecretKey('cli_old_primary')]: 'sec_old_p',
+      [appSecretKey('cli_old_secondary')]: 'sec_old_s'
+    },
+    storage: {
+      [STORAGE_KEYS.apps]: [
+        {
+          appId: 'cli_old_primary',
+          domain: 'https://open.feishu.cn',
+          targetBot: '主理人',
+          webhookUrl: 'https://hooks.orca.test/p',
+          botRoutes: '',
+          allowedChatIds: '',
+          allowGroupPrefixWithoutMention: false,
+          groupReplyMode: 'in-place',
+          enabled: true,
+          legacyPrimary: true,
+          createdAt: 1_795_000_000_000,
+          updatedAt: 1_795_000_000_000
+        },
+        {
+          appId: 'cli_old_secondary',
+          domain: 'https://open.feishu.cn',
+          targetBot: '研发专家',
+          webhookUrl: 'https://hooks.orca.test/s',
+          botRoutes: '',
+          allowedChatIds: '',
+          allowGroupPrefixWithoutMention: false,
+          groupReplyMode: 'in-place',
+          enabled: true,
+          createdAt: 1_795_000_000_000,
+          updatedAt: 1_795_000_000_000
+        },
+        {
+          appId: 'cli_third',
+          domain: 'https://open.feishu.cn',
+          targetBot: 'Codex',
+          webhookUrl: 'https://hooks.orca.test/c',
+          botRoutes: '',
+          allowedChatIds: '',
+          allowGroupPrefixWithoutMention: false,
+          groupReplyMode: 'in-place',
+          enabled: true,
+          createdAt: 1_795_000_000_000,
+          updatedAt: 1_795_000_000_000
+        }
+      ],
+      [STORAGE_KEYS.owner]: { ownerOpenId: 'ou_legacy_no_union', ownerDmChatId: 'oc_dm_old', pairedAt: 1_795_000_000_000 },
+      [STORAGE_KEYS.owners]: {
+        cli_old_secondary: { ownerOpenId: 'ou_sec_old', ownerUnionId: 'on_sec', pairedAt: 1_795_000_000_000 }
+      }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+
+  // NB1: copyOwnerFromApp rejects legacy source lacking ownerUnionId instead of copying app-scoped open_id.
+  await assert.rejects(
+    worker.request('bridge.copyOwnerFromApp', { fromAppId: 'cli_old_primary', toAppId: 'cli_third' }),
+    /union_id/
+  )
+  const ownersBefore = (host.data().storage[STORAGE_KEYS.owners] ?? {}) as Record<string, { expectedOwnerOpenId?: string }>
+  assert.equal(ownersBefore.cli_third?.expectedOwnerOpenId, undefined)
+
+  // NB2: Renaming appId via bridge.upsertApp cleans up old secret & old owners entry and revokes stale Owner.
+  await worker.request('bridge.upsertApp', {
+    mode: 'edit',
+    previousAppId: 'cli_old_secondary',
+    appId: 'cli_new_secondary'
+  })
+  assert.equal(host.data().secrets[appSecretKey('cli_old_secondary')], undefined)
+  assert.equal(host.data().secrets[appSecretKey('cli_new_secondary')], 'sec_old_s')
+  const ownersAfterUpsert = (host.data().storage[STORAGE_KEYS.owners] ?? {}) as Record<string, unknown>
+  assert.equal('cli_old_secondary' in ownersAfterUpsert, false)
+
+  // NB2: Renaming primary appId via bridge.updateSettings cleans old secret & resets primary Owner pairing.
+  const snapAfterRename = await worker.request('bridge.updateSettings', {
+    targetAppId: 'cli_old_primary',
+    appId: 'cli_new_primary'
+  })
+  assert.equal(host.data().secrets[appSecretKey('cli_old_primary')], undefined)
+  assert.equal(host.data().secrets[appSecretKey('cli_new_primary')], 'sec_old_p')
+  assert.equal(snapAfterRename.ownerPairing.ownerOpenId, undefined)
+})

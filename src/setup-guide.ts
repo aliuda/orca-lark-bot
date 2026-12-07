@@ -127,7 +127,7 @@ export function buildAppSetupChecklist(
 }
 
 export function buildSetupChecklist(snap: BridgeSnapshot): SetupStep[] {
-  const primary = snap.apps?.[0]
+  const primary = snap.apps?.find((a) => a.legacyPrimary) ?? snap.apps?.[0]
   if (primary) {
     return buildAppSetupChecklist(primary, snap.setup)
   }

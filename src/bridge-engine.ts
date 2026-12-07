@@ -169,6 +169,10 @@ export class BridgeEngine {
     return apps.find((a) => a.legacyPrimary) ?? apps[0]
   }
 
+  private getLegacyPrimaryApp(): BridgeAppConfig | undefined {
+    return this.getResolvedApps().find((a) => a.legacyPrimary)
+  }
+
   private getAppById(appId?: string): BridgeAppConfig | undefined {
     const apps = this.getResolvedApps()
     if (!appId) return apps.find((a) => a.legacyPrimary) ?? apps[0]
@@ -179,18 +183,18 @@ export class BridgeEngine {
     if (binding.appId) return binding.appId
     const fromScope = parseAppIdFromScope(binding.tenantAppScope)
     if (fromScope) return fromScope
-    return this.getPrimaryApp()?.appId
+    return this.getLegacyPrimaryApp()?.appId
   }
 
   private resolveRecordAppId(record: Pick<BridgeRequestRecord, 'appId' | 'conversationKey'>): string | undefined {
     if (record.appId) return record.appId
     const binding = this.store.getBinding(record.conversationKey)
     if (binding) return this.resolveBindingAppId(binding)
-    return this.getPrimaryApp()?.appId
+    return this.getLegacyPrimaryApp()?.appId
   }
 
   private getStrictAppForId(resolvedAppId: string | undefined): BridgeAppConfig | undefined {
-    if (resolvedAppId === undefined) return this.getPrimaryApp()
+    if (resolvedAppId === undefined) return undefined
     return this.getResolvedApps().find((a) => a.appId === resolvedAppId)
   }
 
@@ -452,12 +456,10 @@ export class BridgeEngine {
         const sourceOwner = sourceApp
           ? this.store.getOwnerState(sourceApp.appId, sourceApp.legacyPrimary)
           : undefined
-        if (sourceOwner?.ownerOpenId) {
+        if (sourceOwner?.ownerOpenId && sourceOwner.ownerUnionId) {
           await this.store.saveOwnerState(
             {
-              ...(sourceOwner.ownerUnionId
-                ? { expectedOwnerUnionId: sourceOwner.ownerUnionId }
-                : { expectedOwnerOpenId: sourceOwner.ownerOpenId }),
+              expectedOwnerUnionId: sourceOwner.ownerUnionId,
               ...(sourceOwner.ownerName ? { ownerName: sourceOwner.ownerName } : {}),
               expectedOwnerAppId: appId,
               expectedOwnerSetAt: this.now(),
@@ -474,7 +476,7 @@ export class BridgeEngine {
     this.emitSnapshot()
   }
 
-  /** Copies an already-paired Owner identity (union_id + fallback open_id) to an unpaired app. */
+  /** Copies an already-paired Owner identity (requires tenant union_id) to an unpaired app. */
   async copyOwnerFromApp(fromAppId: string, toAppId: string): Promise<void> {
     await this.store.load()
     await this.serializeGuard(async () => {
@@ -490,11 +492,17 @@ export class BridgeEngine {
       if (!sourceOwner.ownerOpenId) {
         throw Object.assign(new Error('源应用尚未完成 Owner 认主，无法复用'), { code: 'invalid_params' })
       }
+      if (!sourceOwner.ownerUnionId) {
+        throw Object.assign(
+          new Error(
+            `源应用（${fromApp.targetBot}）尚未同步飞书 union_id。请先用 Owner 账号给「${fromApp.targetBot}」发一条消息以同步 union_id 后再复用，或直接在本应用使用 /pair 配对码认主。`
+          ),
+          { code: 'invalid_params' }
+        )
+      }
       await this.store.saveOwnerState(
         {
-          ...(sourceOwner.ownerUnionId
-            ? { expectedOwnerUnionId: sourceOwner.ownerUnionId }
-            : { expectedOwnerOpenId: sourceOwner.ownerOpenId }),
+          expectedOwnerUnionId: sourceOwner.ownerUnionId,
           ...(sourceOwner.ownerName ? { ownerName: sourceOwner.ownerName } : {}),
           expectedOwnerAppId: toApp.appId,
           expectedOwnerSetAt: this.now(),
@@ -1024,8 +1032,8 @@ export class BridgeEngine {
     await this.store.load()
     let binding = this.store.getBinding(input.conversationKey)
     if (!binding && input.conversationKey.startsWith('oc_')) {
-      const primary = this.getPrimaryApp()
-      if (primary?.legacyPrimary) {
+      const primary = this.getLegacyPrimaryApp()
+      if (primary) {
         binding = this.store.findBindingByLegacyChatId(
           input.conversationKey,
           (candidate) => this.resolveBindingAppId(candidate) === primary.appId

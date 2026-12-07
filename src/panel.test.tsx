@@ -1,6 +1,6 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
-import { buildMcpToolCommand } from './setup-guide'
+import { buildMcpToolCommand, buildSetupChecklist } from './setup-guide'
 import type { BridgeSnapshot } from './types'
 
 let view: TestPanel | undefined
@@ -495,7 +495,7 @@ test('one-click creation with credentials configured asks to replace explicitly;
   view = await mount(panel, { host })
   assert.equal(view.find({ text: '一键创建飞书机器人' }), null)
   await view.press({ text: '一键新建并替换当前应用' })
-  assert.deepEqual(starts, [{ replaceExisting: true }])
+  assert.deepEqual(starts, [{ replaceExisting: true, replaceAppId: 'cli_existing' }])
 
   assert.ok(view.find({ text: 'Awaiting First DM' }))
   assert.ok(view.find({ text: /有其他飞书账号私聊了机器人，已保持未认主/ }))
@@ -611,7 +611,7 @@ test('multi-app panel: shows botInfo retrying status + manual retry, inline webh
       botInfoStatus: 'ok' as const,
       botInfoRetryCount: 0
     },
-    ownerPairing: { ownerOpenId: 'ou_…own1', ownerName: 'Yakun', pairedAt: 1_795_666_800_000 },
+    ownerPairing: { ownerOpenId: 'ou_…own1', ownerUnionId: 'on_…un1', ownerName: 'Yakun', pairedAt: 1_795_666_800_000 },
     stats: { totalRequests: 1, inFlight: 0, completed: 1, failedOrTimeout: 0, notifications: 0 }
   }
   const app2 = {
@@ -770,6 +770,150 @@ test('multi-app panel: shows botInfo retrying status + manual retry, inline webh
   await view.press(deleteBtn)
   await view.press({ text: '确认删除' })
   assert.deepEqual(deleted, [{ appId: 'cli_app_1' }])
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('NB1 & NB3 regressions: disabled owner reuse without union_id, waiting add-app callout routing, filter reset on delete, and legacyPrimary checklist preference', async () => {
+  const appLegacyNoUnion = {
+    appId: 'cli_legacy_nouid',
+    domain: 'https://open.feishu.cn',
+    targetBot: '主理人',
+    enabled: true,
+    legacyPrimary: true,
+    hasAppSecret: true,
+    webhookConfigured: true,
+    webhookUrlPreview: 'https://hooks.orca.test/…',
+    routes: [{ name: '主理人', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: true }],
+    allowedChatIds: ['oc_hq'],
+    allowGroupPrefixWithoutMention: false,
+    groupReplyMode: 'in-place' as const,
+    connection: {
+      state: 'connected' as const,
+      since: 1_795_666_800_000,
+      transportKind: 'direct' as const,
+      botOpenId: 'ou_…bot1',
+      botInfoStatus: 'ok' as const,
+      botInfoRetryCount: 0
+    },
+    ownerPairing: { ownerOpenId: 'ou_…own_legacy', ownerName: 'Owner', pairedAt: 1_795_666_800_000 },
+    stats: { totalRequests: 1, inFlight: 0, completed: 1, failedOrTimeout: 0, notifications: 0 }
+  }
+  const { botOpenId: _dropBotOpenId, ...baseConnNoBotId } = appLegacyNoUnion.connection
+  const app2 = {
+    ...appLegacyNoUnion,
+    appId: 'cli_second_app',
+    targetBot: '研发专家',
+    legacyPrimary: false,
+    connection: {
+      ...baseConnNoBotId,
+      state: 'offline' as const,
+      botInfoStatus: 'idle' as const
+    },
+    ownerPairing: {}
+  }
+
+  let state = makeSnapshot({
+    apps: [appLegacyNoUnion, app2],
+    appId: appLegacyNoUnion.appId,
+    targetBot: appLegacyNoUnion.targetBot,
+    hasAppSecret: true,
+    connection: appLegacyNoUnion.connection,
+    ownerPairing: appLegacyNoUnion.ownerPairing,
+    recentRequests: [
+      {
+        requestId: 'req_f_1',
+        appId: 'cli_legacy_nouid',
+        kind: 'request',
+        messageId: 'om_f_1',
+        chatId: 'oc_…1',
+        chatType: 'p2p',
+        conversationKey: 'k1',
+        targetBot: '主理人',
+        status: 'posted',
+        outcome: 'completed',
+        promptSummary: '主理人任务',
+        createdAt: 1_795_666_900_000,
+        updatedAt: 1_795_666_910_000
+      },
+      {
+        requestId: 'req_f_2',
+        appId: 'cli_second_app',
+        kind: 'request',
+        messageId: 'om_f_2',
+        chatId: 'oc_…2',
+        chatType: 'p2p',
+        conversationKey: 'k2',
+        targetBot: '研发专家',
+        status: 'posted',
+        outcome: 'completed',
+        promptSummary: '研发专家任务',
+        createdAt: 1_795_666_920_000,
+        updatedAt: 1_795_666_930_000
+      }
+    ]
+  })
+
+  // NB3.4: buildSetupChecklist prefers legacyPrimary even when placed at index 1.
+  const reorderedSnap = makeSnapshot({ apps: [app2, appLegacyNoUnion] })
+  const checklist = buildSetupChecklist(reorderedSnap)
+  assert.match(checklist.find((s) => s.id === 'owner')?.hint ?? '', /Owner 已绑定/)
+
+  const host = mockHost({
+    requests: {
+      'bridge.getSnapshot': () => state,
+      'bridge.deleteApp': ({ appId }) => {
+        state = { ...state, apps: state.apps.filter((a) => a.appId !== appId) }
+        return state
+      }
+    }
+  })
+
+  view = await mount(panel, { host })
+
+  // NB1: Select option in Add App is disabled when source lacks ownerUnionId, and reuse button on App 2 is disabled.
+  await view.press({ text: '添加应用' })
+  const ownerSel = view.find({ type: 'Select', label: 'Owner 认主方式' })
+  assert.ok(ownerSel)
+  const opts = ownerSel.props.options as Array<{ value: string; label: string; disabled?: boolean }>
+  const legacyOpt = opts.find((o) => o.value === 'cli_legacy_nouid')
+  assert.equal(legacyOpt?.disabled, true)
+  assert.match(legacyOpt?.label ?? '', /同步 union_id/)
+  await view.press({ text: '收起添加' })
+
+  const manageBtns = view.findAll({ text: '管理' })
+  assert.ok(manageBtns.length >= 1)
+  await view.press(manageBtns[0])
+  const disabledReuseBtn = view.find({ text: /复用 主理人 的 Owner（待同步 union_id）/ })
+  assert.ok(disabledReuseBtn)
+  assert.equal(disabledReuseBtn.disabled, true)
+
+  // NB3.1: Waiting add-new registration keeps waiting callout inside Add App card even without clicking Add App again,
+  // and does NOT duplicate the waiting link into renderOneClickReplaceCard.
+  await view.post('bridge.snapshot', {
+    ...state,
+    registration: {
+      state: 'waiting',
+      verificationUrl: LINK,
+      startedAt: 1_795_666_800_000,
+      expiresAt: 1_795_667_400_000,
+      targetBot: 'Planner'
+    }
+  })
+  assert.equal(view.findAll({ type: 'Callout', label: '等待在飞书中确认' }).length, 1)
+  assert.equal(view.findAll({ type: 'CodeView', label: '飞书确认链接' }).length, 1)
+  assert.equal(view.find({ text: '收起' }), null)
+
+  // NB3.3: Selecting app 1 in request filter and deleting app 1 resets filter back to 'all'.
+  await view.select({ label: '按应用筛选' }, 'cli_legacy_nouid')
+  assert.equal(view.valueOf({ label: '按应用筛选' }), 'cli_legacy_nouid')
+  assert.equal(view.find({ type: 'ListItem', text: /研发专家任务/ }), null)
+
+  await view.press(view.findAll({ text: '删除' })[0])
+  await view.press({ text: '确认删除' })
+  assert.ok(view.find({ type: 'ListItem', text: /研发专家任务/ }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

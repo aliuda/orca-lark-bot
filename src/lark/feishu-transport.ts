@@ -236,6 +236,7 @@ export class FeishuDirectTransport implements LarkTransport {
 
     // Best-effort fetch bot info so group @bot checks know exact bot open_id; retries in background on failure.
     await this.botInfoTracker.start()
+    if (!this.running) return
 
     await this.connectOnce()
   }
@@ -266,6 +267,7 @@ export class FeishuDirectTransport implements LarkTransport {
     if (!this.running) return
     try {
       const { url, config } = await this.fetchWsEndpoint()
+      if (!this.running) return
       if (config?.PingInterval && config.PingInterval > 0) {
         this.pingIntervalMs = config.PingInterval * 1000
       }

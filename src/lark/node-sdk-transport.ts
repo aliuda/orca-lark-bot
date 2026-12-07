@@ -150,6 +150,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
   private wsClient: { start(opts: { eventDispatcher: unknown }): Promise<void>; close?(): Promise<void> | void } | null = null
   private botInfoTracker: BotInfoTracker
   private status: LarkTransportStatus
+  private running = false
   private onStatus?: LarkStatusHandler
 
   constructor(sdk: LarkNodeSdkModule, options: FeishuDirectTransportOptions) {
@@ -246,16 +247,20 @@ export class FeishuNodeSdkTransport implements LarkTransport {
 
   async start(onMessage: LarkMessageHandler, onStatus?: LarkStatusHandler): Promise<void> {
     this.onStatus = onStatus
+    if (this.running) return
     if (!this.sdk.WSClient || !this.sdk.EventDispatcher) {
       throw new Error('@larksuiteoapi/node-sdk WSClient / EventDispatcher unavailable')
     }
+    this.running = true
     this.setStatus({ state: 'connecting', since: Date.now(), error: undefined })
     // Bounded (BOT_INFO_TIMEOUT_MS): a stalled identity lookup delays the socket by at most 5 s,
     // and failures retry automatically via BotInfoTracker.
     await this.botInfoTracker.start()
+    if (!this.running) return
 
     const dispatcher = new this.sdk.EventDispatcher({ logger: this.logger }).register({
       'im.message.receive_v1': async (data: unknown) => {
+        if (!this.running) return
         const raw = data as {
           event_id?: string
           sender?: { sender_id?: { open_id?: string; union_id?: string }; sender_type?: string }
@@ -306,7 +311,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
       }
     })
 
-    this.wsClient = new this.sdk.WSClient({
+    const wsClient = new this.sdk.WSClient({
       appId: this.appId,
       appSecret: this.appSecret,
       domain: this.domain,
@@ -317,25 +322,42 @@ export class FeishuNodeSdkTransport implements LarkTransport {
       // `onReconnecting`, then `onReconnected` on recovery. `connected` is published only from
       // those two readiness callbacks, so the worker flushes on the real handshake.
       onReady: () => {
+        if (!this.running || this.wsClient !== wsClient) return
         this.setStatus({ state: 'connected', since: Date.now(), error: undefined })
         this.botInfoTracker.triggerOnConnect()
       },
-      onReconnecting: () => this.setStatus({ state: 'connecting', since: Date.now() }),
+      onReconnecting: () => {
+        if (!this.running || this.wsClient !== wsClient) return
+        this.setStatus({ state: 'connecting', since: Date.now() })
+      },
       onReconnected: () => {
+        if (!this.running || this.wsClient !== wsClient) return
         this.setStatus({ state: 'connected', since: Date.now(), error: undefined })
         this.botInfoTracker.triggerOnConnect()
       },
-      onError: (err: Error) => this.setStatus({ state: 'error', since: Date.now(), error: err.message })
+      onError: (err: Error) => {
+        if (!this.running || this.wsClient !== wsClient) return
+        this.setStatus({ state: 'error', since: Date.now(), error: err.message })
+      }
     })
-    await this.wsClient.start({ eventDispatcher: dispatcher })
+    this.wsClient = wsClient
+    await wsClient.start({ eventDispatcher: dispatcher })
+    if (!this.running || this.wsClient !== wsClient) {
+      if (wsClient.close) {
+        await wsClient.close()
+      }
+      return
+    }
   }
 
   async stop(): Promise<void> {
+    this.running = false
     this.botInfoTracker.stop()
-    if (this.wsClient?.close) {
-      await this.wsClient.close()
-    }
+    const ws = this.wsClient
     this.wsClient = null
+    if (ws?.close) {
+      await ws.close()
+    }
     this.setStatus({ state: 'offline', since: Date.now(), error: undefined })
   }
 
