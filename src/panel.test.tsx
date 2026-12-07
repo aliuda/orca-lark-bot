@@ -494,6 +494,10 @@ test('one-click creation with credentials configured asks to replace explicitly;
   })
   view = await mount(panel, { host })
   assert.equal(view.find({ text: '一键创建飞书机器人' }), null)
+  // Replace section is collapsed by default and directs users to the quick-create card above.
+  assert.ok(view.find({ text: /上方「添加更多 Bot 飞书应用」/ }))
+  assert.equal(view.find({ text: '一键新建并替换当前应用' }), null)
+  await view.toggle({ type: 'Collapsible', label: '展开：一键新建并替换当前飞书应用' })
   await view.press({ text: '一键新建并替换当前应用' })
   assert.deepEqual(starts, [{ replaceExisting: true, replaceAppId: 'cli_existing' }])
 
@@ -914,6 +918,126 @@ test('NB1 & NB3 regressions: disabled owner reuse without union_id, waiting add-
   await view.press(view.findAll({ text: '删除' })[0])
   await view.press({ text: '确认删除' })
   assert.ok(view.find({ type: 'ListItem', text: /研发专家任务/ }))
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('unbound bots quick-create section: discovers routes whitespace-insensitively, starts one-click creation, prefills manual form, and auto-opens replace collapsible on active replace', async () => {
+  const app1 = {
+    appId: 'cli_app_1',
+    domain: 'https://open.feishu.cn',
+    targetBot: '主理人',
+    enabled: true,
+    legacyPrimary: true,
+    hasAppSecret: true,
+    webhookConfigured: true,
+    webhookUrlPreview: 'https://hooks.orca.test/…',
+    routes: [{ name: '主理人', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: true }],
+    allowedChatIds: ['oc_hq'],
+    allowGroupPrefixWithoutMention: false,
+    groupReplyMode: 'in-place' as const,
+    connection: {
+      state: 'connected' as const,
+      since: 1_795_666_800_000,
+      transportKind: 'direct' as const,
+      botOpenId: 'ou_…bot1',
+      botInfoStatus: 'ok' as const,
+      botInfoRetryCount: 0
+    },
+    ownerPairing: { ownerOpenId: 'ou_…own1', ownerUnionId: 'on_…un1', pairedAt: 1_795_666_800_000 },
+    stats: { totalRequests: 0, inFlight: 0, completed: 0, failedOrTimeout: 0, notifications: 0 }
+  }
+  const appCodex = {
+    ...app1,
+    appId: 'cli_app_codex',
+    targetBot: 'Codex 账号池管家',
+    legacyPrimary: false,
+    routes: [{ name: 'Codex 账号池管家', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: true }]
+  }
+
+  let state = makeSnapshot({
+    apps: [app1, appCodex],
+    appId: app1.appId,
+    targetBot: app1.targetBot,
+    hasAppSecret: true,
+    connection: app1.connection,
+    ownerPairing: app1.ownerPairing,
+    routes: app1.routes,
+    discoveredBotRoutes: [
+      { name: '主理人', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: true },
+      { name: 'Codex账号池管家', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: false },
+      { name: '开发专家', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: false },
+      { name: '运维小助手', webhookConfigured: false, webhookUrlPreview: '', isDefault: false }
+    ]
+  })
+
+  const starts: unknown[] = []
+  const host = mockHost({
+    requests: {
+      'bridge.getSnapshot': () => state,
+      'bridge.startAppRegistration': (input) => {
+        starts.push(input)
+        state = {
+          ...state,
+          registration: {
+            state: 'waiting',
+            mode: input.addNew ? 'add' : 'replace',
+            ...(input.targetBot ? { targetBot: input.targetBot } : {}),
+            ...(input.replaceAppId ? { targetAppId: input.replaceAppId } : {}),
+            verificationUrl: LINK,
+            startedAt: 1_795_666_800_000,
+            expiresAt: 1_795_667_400_000
+          }
+        }
+        return state.registration
+      },
+      'bridge.cancelAppRegistration': () => {
+        state = { ...state, registration: { state: 'idle' } }
+        return state.registration
+      }
+    }
+  })
+
+  view = await mount(panel, { host })
+  assert.ok(view.find({ type: 'Card', label: '添加更多 Bot 飞书应用（2 个待创建）' }))
+  assert.ok(view.find({ text: '开发专家' }))
+  assert.ok(view.find({ text: '运维小助手' }))
+  assert.equal(view.find({ text: 'Codex账号池管家' }), null, 'whitespace-normalized bound bot is excluded')
+  assert.equal(view.findAll({ text: '已自动匹配 Webhook' }).length, 1)
+  assert.equal(view.findAll({ text: '待配置 Webhook' }).length, 1)
+  assert.equal(view.find({ text: '一键新建并替换当前应用' }), null, 'replace card collapsed by default')
+
+  const quickCreateBtns = view.findAll({ text: '一键创建' })
+  assert.equal(quickCreateBtns.length, 2)
+  await view.press(quickCreateBtns[0])
+  assert.deepEqual(starts, [{ addNew: true, targetBot: '开发专家' }])
+  assert.ok(view.find({ text: /正在为「开发专家」创建飞书机器人/ }))
+  assert.equal(view.findAll({ type: 'Callout', label: '等待在飞书中确认' }).length, 1)
+  assert.equal(view.find({ text: '一键新建并替换当前应用' }), null, 'add registration never opens replace collapsible')
+
+  await view.press({ text: '取消' })
+
+  const manualBtns = view.findAll({ text: '手动填凭证' })
+  assert.equal(manualBtns.length, 2)
+  await view.press(manualBtns[1])
+  assert.ok(view.find({ type: 'Card', label: /添加飞书应用/ }))
+  assert.equal(view.valueOf({ label: '新应用 Target Orca Bot' }), '运维小助手')
+
+  // Active replace registration for selected app opens the replace collapsible automatically.
+  await view.post('bridge.snapshot', {
+    ...state,
+    registration: {
+      state: 'waiting',
+      mode: 'replace',
+      targetAppId: 'cli_app_1',
+      verificationUrl: LINK,
+      startedAt: 1_795_666_800_000,
+      expiresAt: 1_795_667_400_000
+    }
+  })
+  assert.equal(view.findAll({ type: 'Callout', label: '等待在飞书中确认' }).length, 1)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])

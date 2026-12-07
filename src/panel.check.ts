@@ -156,6 +156,11 @@ export default defineCheck({
       domain: 'https://open.feishu.cn',
       targetBot: '主理人',
       webhookUrl: 'https://hooks.example.test/primary',
+      botRoutes: [
+        '产品顾问=https://hooks.example.test/product',
+        '运维小助手=https://hooks.example.test/ops',
+        'Issue管家=https://hooks.example.test/issue'
+      ].join('\n'),
       allowedChatIds: 'oc_orca_hq'
     },
     secrets: {
@@ -411,6 +416,38 @@ export default defineCheck({
               webhookConfigured: true,
               webhookUrlPreview: 'https://hooks.orca.test/…',
               isDefault: true
+            }
+          ],
+          discoveredBotRoutes: [
+            {
+              name: '主理人',
+              webhookConfigured: true,
+              webhookUrlPreview: 'https://hooks.orca.test/…',
+              isDefault: true
+            },
+            {
+              name: '研发专家',
+              webhookConfigured: true,
+              webhookUrlPreview: 'https://hooks.orca.test/…',
+              isDefault: false
+            },
+            {
+              name: '产品顾问',
+              webhookConfigured: true,
+              webhookUrlPreview: 'https://hooks.orca.test/…',
+              isDefault: false
+            },
+            {
+              name: '运维小助手',
+              webhookConfigured: true,
+              webhookUrlPreview: 'https://hooks.orca.test/…',
+              isDefault: false
+            },
+            {
+              name: 'Issue管家',
+              webhookConfigured: true,
+              webhookUrlPreview: 'https://hooks.orca.test/…',
+              isDefault: false
             }
           ],
           allowedChatIds: ['oc_orca_hq'],

@@ -14,7 +14,7 @@ import {
 import { buildNoticeCard, buildNotifyCard, buildStageCard, type BuildProgressCardParams } from './lark/cards'
 import { buildMessageContext, composePromptWithContext, CONTEXT_LIMITS } from './lark/message-context'
 import type { LarkIncomingMessage, LarkReplyResult, LarkTransport } from './lark/types'
-import { maskWebhookUrl, resolveBotRoutes, summarizeBotRoutes } from './routes'
+import { collectAllBotRouteSummaries, maskWebhookUrl, resolveBotRoutes, summarizeBotRoutes } from './routes'
 import type { BridgeStore } from './store'
 import {
   maskFeishuId,
@@ -355,6 +355,14 @@ export class BridgeEngine {
       webhookUrl: settings.webhookUrl,
       botRoutes: settings.botRoutes
     })
+    const discoveredBotRoutes = collectAllBotRouteSummaries([
+      { targetBot: settings.targetBot, webhookUrl: settings.webhookUrl, botRoutes: settings.botRoutes },
+      ...resolvedApps.map((app) => ({
+        targetBot: app.targetBot,
+        webhookUrl: app.webhookUrl,
+        botRoutes: app.botRoutes
+      }))
+    ])
     const topConnection = primarySnap
       ? primarySnap.connection
       : this.normalizeConnection(this.getConnectionSnapshot())
@@ -375,6 +383,7 @@ export class BridgeEngine {
         : fallbackRoutes.routes.some((r) => r.webhookUrl.trim().length > 0),
       webhookUrlPreview: primarySnap?.webhookUrlPreview ?? maskWebhookUrl(fallbackRoutes.defaultRoute.webhookUrl),
       routes: primarySnap?.routes ?? summarizeBotRoutes(fallbackRoutes.routes),
+      discoveredBotRoutes,
       allowedChatIds: primarySnap?.allowedChatIds ?? parseAllowedChatIds(settings.allowedChatIds),
       requestTimeoutSec: settings.requestTimeoutSec,
       allowGroupPrefixWithoutMention:
@@ -428,10 +437,26 @@ export class BridgeEngine {
     return accepted.completion
   }
 
+  /** Returns the primary (or first) configured app whose paired Owner already has a tenant union_id. */
+  findPairedOwnerSourceAppId(excludeAppId?: string): string | undefined {
+    const apps = this.getResolvedApps().filter((app) => app.appId !== excludeAppId)
+    const ordered = [
+      ...apps.filter((app) => app.legacyPrimary),
+      ...apps.filter((app) => !app.legacyPrimary)
+    ]
+    for (const app of ordered) {
+      const owner = this.store.getOwnerState(app.appId, app.legacyPrimary)
+      if (owner.ownerOpenId && owner.ownerUnionId) {
+        return app.appId
+      }
+    }
+    return undefined
+  }
+
   /**
    * After one-click app creation: forget any Owner/pairing of the previous app (its open_ids can
-   * never match senders of the new app) and remember the creator's open_id as the *expected* Owner.
-   * The expectation grants nothing by itself; see `evaluateIncomingMessage`.
+   * never match senders of the new app) and remember the creator's open_id (and/or inherited
+   * tenant union_id) as the *expected* Owner. The expectation grants nothing by itself; see `evaluateIncomingMessage`.
    * Serialized with the guard step so it never races a concurrent `/pair` owner-state write.
    */
   async prebindOwner(
@@ -443,33 +468,31 @@ export class BridgeEngine {
     await this.serializeGuard(async () => {
       const app = this.getAppById(appId)
       const isLegacyPrimary = options?.legacyPrimary ?? app?.legacyPrimary
-      if (openId) {
+      const sourceApp = options?.copyOwnerFromAppId
+        ? this.getAppById(options.copyOwnerFromAppId)
+        : undefined
+      const rawSourceOwner = sourceApp
+        ? this.store.getOwnerState(sourceApp.appId, sourceApp.legacyPrimary)
+        : undefined
+      const validSourceOwner =
+        rawSourceOwner?.ownerOpenId && rawSourceOwner.ownerUnionId ? rawSourceOwner : undefined
+
+      if (openId || validSourceOwner) {
         await this.store.saveOwnerState(
-          { expectedOwnerOpenId: openId, expectedOwnerAppId: appId, expectedOwnerSetAt: this.now() },
+          {
+            ...(openId ? { expectedOwnerOpenId: openId } : {}),
+            ...(validSourceOwner?.ownerUnionId
+              ? { expectedOwnerUnionId: validSourceOwner.ownerUnionId }
+              : {}),
+            ...(validSourceOwner?.ownerName ? { ownerName: validSourceOwner.ownerName } : {}),
+            ...(!openId && validSourceOwner && sourceApp ? { copiedFromAppId: sourceApp.appId } : {}),
+            expectedOwnerAppId: appId,
+            expectedOwnerSetAt: this.now()
+          },
           appId,
           isLegacyPrimary
         )
         return
-      }
-      if (options?.copyOwnerFromAppId) {
-        const sourceApp = this.getAppById(options.copyOwnerFromAppId)
-        const sourceOwner = sourceApp
-          ? this.store.getOwnerState(sourceApp.appId, sourceApp.legacyPrimary)
-          : undefined
-        if (sourceOwner?.ownerOpenId && sourceOwner.ownerUnionId) {
-          await this.store.saveOwnerState(
-            {
-              expectedOwnerUnionId: sourceOwner.ownerUnionId,
-              ...(sourceOwner.ownerName ? { ownerName: sourceOwner.ownerName } : {}),
-              expectedOwnerAppId: appId,
-              expectedOwnerSetAt: this.now(),
-              copiedFromAppId: sourceApp!.appId
-            },
-            appId,
-            isLegacyPrimary
-          )
-          return
-        }
       }
       await this.store.saveOwnerState({}, appId, isLegacyPrimary)
     })

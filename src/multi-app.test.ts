@@ -19,6 +19,7 @@ import {
 import type { LarkIncomingMessage } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
 import { STORAGE_KEYS } from './store'
+import { maskFeishuId } from './types'
 import * as main from './worker'
 import {
   appSecretKey,
@@ -1757,4 +1758,195 @@ test('NB1 & NB2 regressions: copyOwnerFromApp rejects missing union_id; renaming
   assert.equal(host.data().secrets[appSecretKey('cli_old_primary')], undefined)
   assert.equal(host.data().secrets[appSecretKey('cli_new_primary')], 'sec_old_p')
   assert.equal(snapAfterRename.ownerPairing.ownerOpenId, undefined)
+})
+
+test('UX inheritance: adding apps whitespace-insensitively inherits botRoutes webhook, allowedChatIds, and ownerUnionId (with explicit opt-outs and masked discovery)', async () => {
+  const transports = new Map<string, MockLarkTransport>()
+  const dispatched: Array<{ payload: BotDispatchPayload; webhookUrl?: string }> = []
+  let clock = 1_795_800_000_000
+
+  const fetchImpl = (async (url: string | URL | Request, init?: RequestInit) => {
+    const params = new URLSearchParams(String(init?.body ?? ''))
+    const action = params.get('action')
+    if (action === 'begin') {
+      return new Response(
+        JSON.stringify({
+          device_code: 'dev_multi_add_1',
+          user_code: 'ABCD-1234',
+          verification_uri_complete: 'https://open.feishu.cn/page/launcher?user_code=ABCD-1234',
+          expire_in: 600,
+          interval: 5
+        }),
+        { status: 200 }
+      )
+    }
+    return new Response(
+      JSON.stringify({
+        client_id: 'cli_issue_created',
+        client_secret: 'sec_issue_created',
+        user_info: { open_id: 'ou_issue_creator', tenant_brand: 'feishu' }
+      }),
+      { status: 200 }
+    )
+  }) as typeof fetch
+
+  setWorkerTestOverrides({
+    createTransport: async (settings) => {
+      const t = new MockLarkTransport({ botOpenId: `ou_${settings.appId}` })
+      transports.set(settings.appId, t)
+      return t
+    },
+    createDispatcher: () => ({
+      async dispatch(payload, options) {
+        dispatched.push({ payload, webhookUrl: options?.webhookUrl })
+        return { accepted: true, statusCode: 200, attempts: 1 }
+      }
+    }),
+    startCallbackServer: false,
+    registrationClient: {
+      fetchImpl,
+      now: () => clock,
+      sleep: async () => {
+        clock += 10
+      }
+    }
+  })
+
+  const host = mockHost({
+    settings: {
+      appId: 'cli_primary',
+      domain: 'https://open.feishu.cn',
+      targetBot: '主理人',
+      webhookUrl: 'https://hooks.orca.test/wh/secret_primary',
+      allowedChatIds: 'oc_orca_hq, oc_ops_room',
+      botRoutes: [
+        'Codex账号池管家=https://hooks.orca.test/wh/secret_codex',
+        'Issue管家=https://hooks.orca.test/wh/secret_issue'
+      ].join('\n'),
+      autoConnect: true
+    },
+    secrets: {
+      [SECRET_APP_SECRET]: 'sec_primary',
+      [appSecretKey('cli_primary')]: 'sec_primary'
+    },
+    storage: {
+      [STORAGE_KEYS.owner]: {
+        ownerOpenId: 'ou_primary_owner',
+        ownerDmChatId: 'oc_dm_primary',
+        ownerUnionId: 'on_shared_tenant_union',
+        ownerName: 'Yakun',
+        pairedAt: 1_795_700_000_000
+      }
+    }
+  })
+
+  const worker = await mountWorker(main, { host })
+  const ctrl = getActiveBridgeController()
+  assert.ok(ctrl)
+
+  const initialSnap = await worker.request('bridge.getSnapshot')
+  const discoveredNames = (initialSnap.discoveredBotRoutes ?? []).map((r) => r.name)
+  assert.deepEqual(discoveredNames, ['主理人', 'Codex账号池管家', 'Issue管家'])
+  assert.equal(initialSnap.discoveredBotRoutes?.every((r) => r.webhookConfigured), true)
+  const snapJson = JSON.stringify(initialSnap)
+  assert.equal(snapJson.includes('secret_codex'), false)
+  assert.equal(snapJson.includes('secret_issue'), false)
+
+  // 1. Manual add matches "Codex 账号池管家" <-> "Codex账号池管家", inherits allowedChatIds & union_id Owner.
+  const afterManual = await worker.request('bridge.upsertApp', {
+    mode: 'add',
+    appId: 'cli_codex',
+    appSecret: 'sec_codex',
+    targetBot: 'Codex 账号池管家'
+  })
+  const codexApp = afterManual.apps.find((a) => a.appId === 'cli_codex')
+  assert.ok(codexApp)
+  assert.equal(codexApp.webhookConfigured, true)
+  assert.equal(codexApp.webhookUrlPreview, 'https://hooks.orca.test/…')
+  assert.deepEqual(codexApp.allowedChatIds, ['oc_orca_hq', 'oc_ops_room'])
+  assert.equal(codexApp.ownerPairing.expectedOwnerUnionId, maskFeishuId('on_shared_tenant_union'))
+  assert.equal(codexApp.ownerPairing.copiedFromAppId, 'cli_primary')
+
+  // First DM carrying the same tenant union_id auto-pairs cli_codex seamlessly.
+  const codexTransport = transports.get('cli_codex')
+  assert.ok(codexTransport)
+  await codexTransport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_codex_pair_1',
+      chatId: 'oc_dm_codex',
+      senderOpenId: 'ou_codex_owner',
+      senderUnionId: 'on_shared_tenant_union',
+      text: '你好'
+    })
+  )
+  assert.equal(codexTransport.textReplies.length, 1)
+  assert.match(codexTransport.textReplies[0].text, /自动完成 Owner 认主/)
+
+  // 2. Explicit opt-outs prevent inheriting allowedChatIds and ownerUnionId.
+  const afterOptOut = await worker.request('bridge.upsertApp', {
+    mode: 'add',
+    appId: 'cli_optout',
+    appSecret: 'sec_optout',
+    targetBot: 'OptOutBot',
+    inheritAllowedChatIds: false,
+    inheritOwner: false
+  })
+  const optOutApp = afterOptOut.apps.find((a) => a.appId === 'cli_optout')
+  assert.ok(optOutApp)
+  assert.deepEqual(optOutApp.allowedChatIds, [])
+  assert.equal(optOutApp.ownerPairing.ownerOpenId, undefined)
+  assert.equal(optOutApp.ownerPairing.expectedOwnerUnionId, undefined)
+
+  // 3. One-click add ("Issue 管家" <-> "Issue管家") inherits webhook, allowedChatIds, AND union_id + creator open_id.
+  const waitingReg = await worker.request('bridge.startAppRegistration', {
+    addNew: true,
+    targetBot: 'Issue 管家'
+  })
+  assert.equal(waitingReg.mode, 'add')
+  await ctrl.waitForRegistration()
+  await ctrl.waitForReconnect()
+
+  const afterOneClick = await worker.request('bridge.getSnapshot')
+  assert.equal(afterOneClick.registration.state, 'succeeded')
+  assert.equal(afterOneClick.registration.mode, 'add')
+  assert.equal(afterOneClick.registration.ownerPrebound, true)
+  const issueApp = afterOneClick.apps.find((a) => a.appId === 'cli_issue_created')
+  assert.ok(issueApp)
+  assert.equal(issueApp.targetBot, 'Issue 管家')
+  assert.equal(issueApp.webhookConfigured, true)
+  assert.deepEqual(issueApp.allowedChatIds, ['oc_orca_hq', 'oc_ops_room'])
+  assert.equal(issueApp.ownerPairing.expectedOwnerOpenId, maskFeishuId('ou_issue_creator'))
+  assert.equal(issueApp.ownerPairing.expectedOwnerUnionId, maskFeishuId('on_shared_tenant_union'))
+
+  // Raw stored owner carries both creator open_id and inherited union_id.
+  const rawOwners = host.data().storage[STORAGE_KEYS.owners] as Record<
+    string,
+    { expectedOwnerOpenId?: string; expectedOwnerUnionId?: string }
+  >
+  assert.equal(rawOwners.cli_issue_created?.expectedOwnerOpenId, 'ou_issue_creator')
+  assert.equal(rawOwners.cli_issue_created?.expectedOwnerUnionId, 'on_shared_tenant_union')
+
+  // First DM via shared union_id auto-pairs cli_issue_created, then next DM dispatches to inherited Issue webhook!
+  const issueTransport = transports.get('cli_issue_created')
+  assert.ok(issueTransport)
+  await issueTransport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_issue_1',
+      chatId: 'oc_dm_issue',
+      senderOpenId: 'ou_other_app_open_id',
+      senderUnionId: 'on_shared_tenant_union',
+      text: 'hi'
+    })
+  )
+  await issueTransport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_issue_2',
+      chatId: 'oc_dm_issue',
+      senderOpenId: 'ou_other_app_open_id',
+      senderUnionId: 'on_shared_tenant_union',
+      text: '查下 PR #1'
+    })
+  )
+  assert.equal(dispatched.at(-1)?.webhookUrl, 'https://hooks.orca.test/wh/secret_issue')
+  assert.equal(dispatched.at(-1)?.payload.target_bot, 'Issue 管家')
 })

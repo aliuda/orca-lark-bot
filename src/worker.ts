@@ -23,7 +23,7 @@ import { createLarkTransport } from './lark/node-sdk-transport'
 import type { LarkTransport, LarkTransportStatus } from './lark/types'
 import { currentModuleUrl, resolvePluginDir, UNRESOLVED_PLUGIN_DIR, type PluginDirInfo } from './plugin-dir'
 import type { SettingsPatch, UpsertAppInput } from './protocol'
-import { findBotRouteByName, resolveBotRoutes } from './routes'
+import { findBotRouteByName, lookupWebhookByBotName, resolveBotRoutes, type RouteConfigSource } from './routes'
 import { BridgeStore, STORAGE_KEYS } from './store'
 import {
   DEFAULT_REQUEST_TIMEOUT_SEC,
@@ -90,6 +90,8 @@ interface RegistrationIntent {
   webhookUrl?: string
   allowedChatIds?: string
   copyOwnerFromAppId?: string
+  inheritAllowedChatIds?: boolean
+  inheritOwner?: boolean
 }
 
 function describeRegistrationError(err: unknown): { code: string; message: string } {
@@ -1304,6 +1306,27 @@ export class BridgeWorkerController {
     return `Bot-${Date.now()}`
   }
 
+  private findConfiguredWebhookForBot(targetBot: string): string {
+    const primaryApp = this.getPrimaryApp()
+    const sources: RouteConfigSource[] = []
+    if (primaryApp) sources.push(primaryApp)
+    sources.push(this.settings)
+    for (const app of this.apps) {
+      if (app !== primaryApp) sources.push(app)
+    }
+    return lookupWebhookByBotName(sources, targetBot)
+  }
+
+  private findDefaultAllowedChatIds(): string {
+    const primaryChats = this.getPrimaryApp()?.allowedChatIds.trim()
+    if (primaryChats) return primaryChats
+    for (const app of this.apps) {
+      const chats = app.allowedChatIds.trim()
+      if (chats) return chats
+    }
+    return this.settings.allowedChatIds.trim()
+  }
+
   private setRegistration(next: AppRegistrationSnapshot): void {
     this.registration = next
     this.engine.emitSnapshot()
@@ -1326,6 +1349,8 @@ export class BridgeWorkerController {
           webhookUrl?: string
           allowedChatIds?: string
           copyOwnerFromAppId?: string
+          inheritAllowedChatIds?: boolean
+          inheritOwner?: boolean
         }
       | undefined
   ): Promise<AppRegistrationSnapshot> {
@@ -1353,7 +1378,9 @@ export class BridgeWorkerController {
       targetBot: input?.targetBot?.trim() || undefined,
       webhookUrl: input?.webhookUrl?.trim() || undefined,
       allowedChatIds: input?.allowedChatIds,
-      copyOwnerFromAppId: input?.copyOwnerFromAppId?.trim() || undefined
+      copyOwnerFromAppId: input?.copyOwnerFromAppId?.trim() || undefined,
+      inheritAllowedChatIds: input?.inheritAllowedChatIds,
+      inheritOwner: input?.inheritOwner
     }
 
     this.registrationAbort?.abort()
@@ -1385,6 +1412,7 @@ export class BridgeWorkerController {
         this.orca.log(`one-click Feishu app creation could not start: ${code}`)
         this.setRegistration({
           state: code === 'cancelled' ? 'cancelled' : 'failed',
+          mode: this.registrationIntent.mode,
           targetAppId: this.registrationIntent.replaceAppId,
           targetBot: this.registrationIntent.targetBot,
           errorCode: code,
@@ -1406,6 +1434,7 @@ export class BridgeWorkerController {
     )
     this.setRegistration({
       state: 'waiting',
+      mode: this.registrationIntent.mode,
       verificationUrl: pending.verificationUrl,
       startedAt,
       expiresAt: pending.expiresAt,
@@ -1430,6 +1459,7 @@ export class BridgeWorkerController {
       this.orca.log(`one-click Feishu app creation ended: ${code}`)
       this.setRegistration({
         state: code === 'cancelled' ? 'cancelled' : 'failed',
+        mode: this.registrationIntent.mode,
         targetAppId: this.registrationIntent.replaceAppId,
         targetBot: this.registrationIntent.targetBot,
         errorCode: code,
@@ -1460,13 +1490,21 @@ export class BridgeWorkerController {
 
         if (intent.mode === 'add' && this.apps.length > 0) {
           const botName = intent.targetBot || this.nextAutoBotName()
+          const resolvedWebhookUrl =
+            intent.webhookUrl?.trim() || this.findConfiguredWebhookForBot(botName)
+          const resolvedAllowedChatIds =
+            intent.allowedChatIds !== undefined
+              ? intent.allowedChatIds.trim()
+              : intent.inheritAllowedChatIds !== false
+                ? this.findDefaultAllowedChatIds()
+                : ''
           const newApp: BridgeAppConfig = {
             appId: result.appId,
             domain,
             targetBot: botName,
-            webhookUrl: intent.webhookUrl ?? '',
+            webhookUrl: resolvedWebhookUrl,
             botRoutes: '',
-            allowedChatIds: intent.allowedChatIds ?? '',
+            allowedChatIds: resolvedAllowedChatIds,
             allowGroupPrefixWithoutMention: false,
             groupReplyMode: 'in-place',
             enabled: true,
@@ -1477,9 +1515,12 @@ export class BridgeWorkerController {
           await this.persistApps()
           await this.reloadConfigUnlocked()
           secretChanged = await this.writeAppSecret(result.appSecret, result.appId)
+          const effectiveCopyOwnerFromAppId =
+            intent.copyOwnerFromAppId ||
+            (intent.inheritOwner !== false ? this.engine.findPairedOwnerSourceAppId(result.appId) : undefined)
           await this.engine.prebindOwner(result.openId, result.appId, {
             legacyPrimary: false,
-            copyOwnerFromAppId: intent.copyOwnerFromAppId
+            copyOwnerFromAppId: effectiveCopyOwnerFromAppId
           })
         } else {
           const replaceId = intent.mode === 'replace' ? intent.replaceAppId : this.getPrimaryApp()?.appId
@@ -1521,24 +1562,27 @@ export class BridgeWorkerController {
           targetAppId,
           secretChanged,
           endpointChanged,
+          isLegacyPrimary,
           resolvedBotName: this.apps.find((a) => a.appId === targetAppId)?.targetBot ?? intent.targetBot
         }
       })
 
+      const savedOwner = this.store.getOwnerState(persisted.targetAppId, persisted.isLegacyPrimary)
       this.registration = {
         state: 'succeeded',
+        mode: intent.mode,
         appId: result.appId,
         targetAppId: persisted.targetAppId,
         targetBot: persisted.resolvedBotName,
         brand: result.brand,
-        ownerPrebound: Boolean(result.openId || intent.copyOwnerFromAppId),
+        ownerPrebound: Boolean(savedOwner.expectedOwnerOpenId || savedOwner.expectedOwnerUnionId),
         followUpUrl: buildPrefillUrl(domain, result.appId),
         consoleUrl: `${domain}/app/${encodeURIComponent(result.appId)}`,
         finishedAt: this.nowMs()
       }
       this.orca.log(
         `one-click Feishu app created: app_id=${result.appId} brand=${result.brand} mode=${intent.mode} owner_prebound=${Boolean(
-          result.openId
+          this.registration.ownerPrebound
         )}`
       )
       await this.applyConfigChange(persisted.targetAppId, persisted.secretChanged || persisted.endpointChanged)
@@ -1547,6 +1591,7 @@ export class BridgeWorkerController {
       this.orca.log(`one-click Feishu app created but saving credentials failed: ${reason}`)
       this.setRegistration({
         state: 'failed',
+        mode: intent.mode,
         appId: result.appId,
         targetAppId: intent.replaceAppId,
         targetBot: intent.targetBot,
@@ -1567,6 +1612,7 @@ export class BridgeWorkerController {
     this.orca.log('one-click Feishu app creation cancelled')
     this.setRegistration({
       state: 'cancelled',
+      mode: this.registrationIntent.mode,
       targetAppId: this.registrationIntent.replaceAppId,
       targetBot: this.registrationIntent.targetBot,
       errorCode: 'cancelled',
@@ -1602,13 +1648,24 @@ export class BridgeWorkerController {
         throw Object.assign(new Error(`App ID ${appId} 已配置，请勿重复添加。`), { code: 'conflict' })
       }
       const isPrimary = this.apps.length === 0
+      const targetBot = input.targetBot?.trim() || this.nextAutoBotName()
+      const resolvedWebhookUrl =
+        input.webhookUrl !== undefined
+          ? input.webhookUrl.trim()
+          : this.findConfiguredWebhookForBot(targetBot)
+      const resolvedAllowedChatIds =
+        input.allowedChatIds !== undefined
+          ? input.allowedChatIds.trim()
+          : input.inheritAllowedChatIds !== false
+            ? this.findDefaultAllowedChatIds()
+            : ''
       const newApp: BridgeAppConfig = {
         appId,
         domain: input.domain?.trim() || 'https://open.feishu.cn',
-        targetBot: input.targetBot?.trim() || this.nextAutoBotName(),
-        webhookUrl: input.webhookUrl?.trim() ?? '',
+        targetBot,
+        webhookUrl: resolvedWebhookUrl,
         botRoutes: input.botRoutes ?? '',
-        allowedChatIds: input.allowedChatIds ?? '',
+        allowedChatIds: resolvedAllowedChatIds,
         allowGroupPrefixWithoutMention: input.allowGroupPrefixWithoutMention ?? false,
         groupReplyMode: input.groupReplyMode ?? 'in-place',
         enabled: input.enabled ?? true,
@@ -1628,6 +1685,11 @@ export class BridgeWorkerController {
       }
       if (input.copyOwnerFromAppId) {
         await this.engine.copyOwnerFromApp(input.copyOwnerFromAppId, appId)
+      } else if (input.inheritOwner !== false) {
+        const autoOwnerSourceId = this.engine.findPairedOwnerSourceAppId(appId)
+        if (autoOwnerSourceId) {
+          await this.engine.copyOwnerFromApp(autoOwnerSourceId, appId)
+        }
       }
       return { snap: this.engine.getSnapshot(), appId, reconnectNeeded: true, shouldDisconnect: !newApp.enabled }
     }

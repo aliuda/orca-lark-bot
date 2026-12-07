@@ -199,6 +199,8 @@ export type AppRegistrationState = 'idle' | 'waiting' | 'succeeded' | 'failed' |
 /** One-click Feishu app creation progress, shown in the panel. Never carries secrets. */
 export interface AppRegistrationSnapshot {
   state: AppRegistrationState
+  /** Workflow mode for this registration run (used by panel to place waiting/result callouts cleanly). */
+  mode?: 'primary' | 'replace' | 'add'
   /** Link to open and confirm (only while waiting). */
   verificationUrl?: string
   startedAt?: number
@@ -327,6 +329,8 @@ export interface BridgeSnapshot {
   webhookConfigured: boolean
   webhookUrlPreview: string
   routes: BotRouteSummary[]
+  /** Masked list of all distinct bot routes configured across settings and configured apps. */
+  discoveredBotRoutes?: BotRouteSummary[]
   allowedChatIds: string[]
   requestTimeoutSec: number
   allowGroupPrefixWithoutMention: boolean

@@ -38,6 +38,10 @@ export interface UpsertAppInput {
   enabled?: boolean
   label?: string
   copyOwnerFromAppId?: string
+  /** Inherit `allowedChatIds` from existing apps when `allowedChatIds` is omitted (default true on add). */
+  inheritAllowedChatIds?: boolean
+  /** Auto-reuse existing paired `ownerUnionId` when `copyOwnerFromAppId` is omitted (default true on add). */
+  inheritOwner?: boolean
 }
 
 declare module 'orca' {
@@ -100,6 +104,8 @@ declare module 'orca' {
         webhookUrl?: string
         allowedChatIds?: string
         copyOwnerFromAppId?: string
+        inheritAllowedChatIds?: boolean
+        inheritOwner?: boolean
       }
       output: AppRegistrationSnapshot
     }

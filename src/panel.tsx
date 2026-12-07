@@ -33,6 +33,7 @@ import {
   type OrcaNode,
   type PanelContext
 } from 'orca'
+import { normalizeBotNameKey } from './routes'
 import { buildAutomationCommand, buildAppSetupChecklist, buildMcpToolCommand } from './setup-guide'
 import {
   isGroupReplyMode,
@@ -40,6 +41,7 @@ import {
   validateRequestTimeoutSec,
   type AppRegistrationSnapshot,
   type BotInfoStatus,
+  type BotRouteSummary,
   type BridgeAppSnapshot,
   type BridgeSnapshot,
   type ConnectionSnapshot,
@@ -59,6 +61,8 @@ const selectedAppIdAtom = atom<string | null>('selectedAppId', null)
 const draftSyncedAppIdAtom = atom<string | null>('draftSyncedAppId', null)
 const addingAppAtom = atom<boolean>('addingApp', false)
 const addTabAtom = atom<'oneclick' | 'manual'>('addTab', 'oneclick')
+const replaceDisclosureOpenAtom = atom<boolean>('replaceDisclosureOpen', false)
+const addInheritChatsAtom = atom<boolean>('addInheritChats', true)
 const confirmDeleteAppIdAtom = atom<string | null>('confirmDeleteAppId', null)
 const requestFilterAppIdAtom = atom<string>('requestFilterAppId', 'all')
 
@@ -78,11 +82,12 @@ const ownerNameDraftAtom = atom('ownerNameDraft', '')
 const inlineWebhooksAtom = atom<Record<string, string>>('inlineWebhooks', {})
 
 // Add-app form drafts
+const AUTO_INHERIT_OWNER_OPTION = '__auto__'
 const INDEPENDENT_OWNER_OPTION = '__independent__'
 const addOneClickTargetBotAtom = atom('addOneClickTargetBot', '')
 const addOneClickWebhookAtom = atom('addOneClickWebhook', '')
 const addOneClickChatsAtom = atom('addOneClickChats', '')
-const addOneClickCopyOwnerAtom = atom('addOneClickCopyOwner', INDEPENDENT_OWNER_OPTION)
+const addOneClickCopyOwnerAtom = atom('addOneClickCopyOwner', AUTO_INHERIT_OWNER_OPTION)
 
 const addManualAppIdAtom = atom('addManualAppId', '')
 const addManualSecretAtom = atom('addManualSecret', '')
@@ -90,7 +95,7 @@ const addManualDomainAtom = atom('addManualDomain', 'https://open.feishu.cn')
 const addManualTargetBotAtom = atom('addManualTargetBot', '')
 const addManualWebhookAtom = atom('addManualWebhook', '')
 const addManualChatsAtom = atom('addManualChats', '')
-const addManualCopyOwnerAtom = atom('addManualCopyOwner', INDEPENDENT_OWNER_OPTION)
+const addManualCopyOwnerAtom = atom('addManualCopyOwner', AUTO_INHERIT_OWNER_OPTION)
 
 /** `finishedAt` of the one-click result the user dismissed, so its callout stays hidden. */
 const registrationDismissedAtom = atom<number | null>(null)
@@ -177,6 +182,7 @@ function selectApp(app: BridgeAppSnapshot, snap: BridgeSnapshot): void {
   set(selectedAppIdAtom, app.appId)
   set(draftSyncedAppIdAtom, app.appId)
   set(confirmDeleteAppIdAtom, null)
+  set(replaceDisclosureOpenAtom, false)
   loadAppDrafts(app, snap)
 }
 
@@ -340,25 +346,60 @@ async function handleStartRegistration(options: {
   replaceExisting?: boolean
   replaceAppId?: string
   addNew?: boolean
+  targetBot?: string
+  quickAdd?: boolean
 }): Promise<void> {
   await runAction('startRegistration', async () => {
-    const oneClickTarget = read(addOneClickTargetBotAtom).trim()
-    const oneClickWebhook = read(addOneClickWebhookAtom).trim()
-    const oneClickChats = read(addOneClickChatsAtom).trim()
-    const rawOneClickCopyOwner = read(addOneClickCopyOwnerAtom).trim()
-    const oneClickCopyOwner =
-      rawOneClickCopyOwner && rawOneClickCopyOwner !== INDEPENDENT_OWNER_OPTION ? rawOneClickCopyOwner : ''
-    const payload = options.addNew
-      ? {
-          addNew: true,
-          ...(oneClickTarget ? { targetBot: oneClickTarget } : {}),
-          ...(oneClickWebhook ? { webhookUrl: oneClickWebhook } : {}),
-          ...(oneClickChats ? { allowedChatIds: oneClickChats } : {}),
-          ...(oneClickCopyOwner ? { copyOwnerFromAppId: oneClickCopyOwner } : {})
-        }
-      : options.replaceAppId
-        ? { replaceExisting: true, replaceAppId: options.replaceAppId }
-        : { replaceExisting: Boolean(options.replaceExisting) }
+    let payload: {
+      replaceExisting?: boolean
+      replaceAppId?: string
+      addNew?: boolean
+      targetBot?: string
+      webhookUrl?: string
+      allowedChatIds?: string
+      copyOwnerFromAppId?: string
+      inheritAllowedChatIds?: boolean
+      inheritOwner?: boolean
+    }
+    if (options.quickAdd) {
+      const targetBot = options.targetBot?.trim()
+      payload = {
+        addNew: true,
+        ...(targetBot ? { targetBot } : {})
+      }
+      set(addingAppAtom, false)
+    } else if (options.addNew) {
+      const oneClickTarget = (options.targetBot ?? read(addOneClickTargetBotAtom)).trim()
+      const oneClickWebhook = read(addOneClickWebhookAtom).trim()
+      const oneClickChats = read(addOneClickChatsAtom).trim()
+      const inheritChats = read(addInheritChatsAtom)
+      const rawOneClickCopyOwner = read(addOneClickCopyOwnerAtom).trim()
+      const copyOwnerFromAppId =
+        rawOneClickCopyOwner &&
+        rawOneClickCopyOwner !== AUTO_INHERIT_OWNER_OPTION &&
+        rawOneClickCopyOwner !== INDEPENDENT_OWNER_OPTION
+          ? rawOneClickCopyOwner
+          : ''
+      payload = {
+        addNew: true,
+        ...(oneClickTarget ? { targetBot: oneClickTarget } : {}),
+        ...(oneClickWebhook ? { webhookUrl: oneClickWebhook } : {}),
+        ...(oneClickChats
+          ? { allowedChatIds: oneClickChats }
+          : inheritChats
+            ? {}
+            : { inheritAllowedChatIds: false }),
+        ...(copyOwnerFromAppId
+          ? { copyOwnerFromAppId }
+          : rawOneClickCopyOwner === INDEPENDENT_OWNER_OPTION
+            ? { inheritOwner: false }
+            : {})
+      }
+    } else if (options.replaceAppId) {
+      payload = { replaceExisting: true, replaceAppId: options.replaceAppId }
+    } else {
+      payload = { replaceExisting: Boolean(options.replaceExisting) }
+    }
     const registration = await plugin.request('bridge.startAppRegistration', payload)
     mergeRegistration(registration)
   })
@@ -433,9 +474,14 @@ async function handleAddManualApp(): Promise<void> {
   const targetBot = read(addManualTargetBotAtom).trim()
   const webhookUrl = read(addManualWebhookAtom).trim()
   const allowedChatIds = read(addManualChatsAtom).trim()
+  const inheritChats = read(addInheritChatsAtom)
   const rawCopyOwner = read(addManualCopyOwnerAtom).trim()
   const copyOwnerFromAppId =
-    rawCopyOwner && rawCopyOwner !== INDEPENDENT_OWNER_OPTION ? rawCopyOwner : undefined
+    rawCopyOwner &&
+    rawCopyOwner !== AUTO_INHERIT_OWNER_OPTION &&
+    rawCopyOwner !== INDEPENDENT_OWNER_OPTION
+      ? rawCopyOwner
+      : undefined
 
   if (!appId) {
     set(noticeAtom, { tone: 'warning', text: '请输入 Feishu App ID（如 cli_xxxx）。' })
@@ -458,8 +504,16 @@ async function handleAddManualApp(): Promise<void> {
       domain,
       ...(targetBot ? { targetBot } : {}),
       ...(webhookUrl ? { webhookUrl } : {}),
-      ...(allowedChatIds ? { allowedChatIds } : {}),
-      ...(copyOwnerFromAppId ? { copyOwnerFromAppId } : {})
+      ...(allowedChatIds
+        ? { allowedChatIds }
+        : inheritChats
+          ? {}
+          : { inheritAllowedChatIds: false }),
+      ...(copyOwnerFromAppId
+        ? { copyOwnerFromAppId }
+        : rawCopyOwner === INDEPENDENT_OWNER_OPTION
+          ? { inheritOwner: false }
+          : {})
     })
     set(snapshotAtom, nextSnap)
     set(selectedAppIdAtom, appId)
@@ -471,7 +525,8 @@ async function handleAddManualApp(): Promise<void> {
     set(addManualTargetBotAtom, '')
     set(addManualWebhookAtom, '')
     set(addManualChatsAtom, '')
-    set(addManualCopyOwnerAtom, INDEPENDENT_OWNER_OPTION)
+    set(addInheritChatsAtom, true)
+    set(addManualCopyOwnerAtom, AUTO_INHERIT_OWNER_OPTION)
     set(noticeAtom, { tone: 'success', text: `已添加飞书应用 ${appId}，正在连接长连接。` })
   })
 }
@@ -692,7 +747,13 @@ function registrationResultVisible(reg: AppRegistrationSnapshot): boolean {
 
 function renderRegistrationResult(
   reg: AppRegistrationSnapshot,
-  retryOptions: { replaceExisting?: boolean; replaceAppId?: string; addNew?: boolean },
+  retryOptions: {
+    replaceExisting?: boolean
+    replaceAppId?: string
+    addNew?: boolean
+    targetBot?: string
+    quickAdd?: boolean
+  },
   busy: string | null
 ): OrcaNode {
   if (reg.state === 'succeeded') {
@@ -755,7 +816,13 @@ function renderRegistrationResult(
 
 function renderOneClickWaitingOrResult(
   reg: AppRegistrationSnapshot,
-  retryOptions: { replaceExisting?: boolean; replaceAppId?: string; addNew?: boolean },
+  retryOptions: {
+    replaceExisting?: boolean
+    replaceAppId?: string
+    addNew?: boolean
+    targetBot?: string
+    quickAdd?: boolean
+  },
   busy: string | null
 ): OrcaNode {
   const waiting = reg.state === 'waiting' && Boolean(reg.verificationUrl)
@@ -765,7 +832,9 @@ function renderOneClickWaitingOrResult(
         <Callout tone="accent" icon="bot" title="等待在飞书中确认">
           <Stack gap="xs">
             <Text size="sm">
-              在浏览器（已登录飞书）或飞书里打开确认页，核对应用名称和权限后点创建：
+              {reg.targetBot
+                ? `正在为「${reg.targetBot}」创建飞书机器人：在浏览器（已登录飞书）或飞书里打开确认页，核对应用名称和权限后点创建：`
+                : '在浏览器（已登录飞书）或飞书里打开确认页，核对应用名称和权限后点创建：'}
             </Text>
             <Row gap="xs" wrap>
               <Button size="sm" icon="open-external" onPress={() => void handleOpenExternal(reg.verificationUrl!)}>
@@ -798,23 +867,182 @@ function renderOneClickWaitingOrResult(
 function pairedOwnerOptions(
   apps: readonly BridgeAppSnapshot[]
 ): Array<{ value: string; label: string; disabled?: boolean }> {
+  const pairedApps = apps.filter((a) => Boolean(a.ownerPairing.ownerOpenId))
+  const hasAnyUnion = pairedApps.some((a) => Boolean(a.ownerPairing.ownerUnionId))
   return [
-    { value: INDEPENDENT_OWNER_OPTION, label: '独立配对（默认：新应用单独认主）' },
-    ...apps
-      .filter((a) => Boolean(a.ownerPairing.ownerOpenId))
-      .map((a) =>
-        a.ownerPairing.ownerUnionId
-          ? {
-              value: a.appId,
-              label: `复用 ${a.targetBot} 的 Owner (${a.ownerPairing.ownerName || a.ownerPairing.ownerOpenId})`
-            }
-          : {
-              value: a.appId,
-              disabled: true,
-              label: `复用 ${a.targetBot} 的 Owner（需先给 ${a.targetBot} 发一条消息同步 union_id）`
-            }
-      )
+    {
+      value: AUTO_INHERIT_OWNER_OPTION,
+      label: hasAnyUnion
+        ? '自动复用已有 Owner（推荐，通过 union_id 首聊自动认主）'
+        : '自动复用已有 Owner（当前无已同步 union_id，将独立认主）'
+    },
+    { value: INDEPENDENT_OWNER_OPTION, label: '独立配对（不复用已有 Owner）' },
+    ...pairedApps.map((a) =>
+      a.ownerPairing.ownerUnionId
+        ? {
+            value: a.appId,
+            label: `复用 ${a.targetBot} 的 Owner (${a.ownerPairing.ownerName || a.ownerPairing.ownerOpenId})`
+          }
+        : {
+            value: a.appId,
+            disabled: true,
+            label: `复用 ${a.targetBot} 的 Owner（需先给 ${a.targetBot} 发一条消息同步 union_id）`
+          }
+    )
   ]
+}
+
+function getUnboundDiscoveredBots(snap: BridgeSnapshot): BotRouteSummary[] {
+  const apps = resolvedApps(snap)
+  const boundKeys = new Set(apps.map((a) => normalizeBotNameKey(a.targetBot)).filter(Boolean))
+  const merged = new Map<string, BotRouteSummary>()
+
+  const addCandidates = (list: readonly BotRouteSummary[] | undefined) => {
+    if (!list) return
+    for (const r of list) {
+      const name = r.name.trim()
+      const key = normalizeBotNameKey(name)
+      if (!key || boundKeys.has(key)) continue
+      const prev = merged.get(key)
+      if (!prev) {
+        merged.set(key, {
+          name,
+          webhookConfigured: r.webhookConfigured,
+          webhookUrlPreview: r.webhookUrlPreview,
+          isDefault: r.isDefault
+        })
+      } else {
+        merged.set(key, {
+          name: prev.name,
+          webhookConfigured: prev.webhookConfigured || r.webhookConfigured,
+          webhookUrlPreview: prev.webhookUrlPreview || r.webhookUrlPreview,
+          isDefault: prev.isDefault || r.isDefault
+        })
+      }
+    }
+  }
+
+  addCandidates(snap.discoveredBotRoutes)
+  addCandidates(snap.routes)
+  for (const app of apps) {
+    addCandidates(app.routes)
+  }
+  return Array.from(merged.values())
+}
+
+function renderAddMoreBotsCard(
+  snap: BridgeSnapshot,
+  busy: string | null,
+  showRegistrationHere: boolean
+): OrcaNode {
+  const unboundBots = getUnboundDiscoveredBots(snap)
+  const reg = snap.registration
+  const waitingAny = reg.state === 'waiting' && Boolean(reg.verificationUrl)
+
+  return (
+    <Card
+      title={
+        unboundBots.length > 0
+          ? `添加更多 Bot 飞书应用（${unboundBots.length} 个待创建）`
+          : '添加更多 Bot 飞书应用'
+      }
+      description="每个 Orca Bot 绑定独立飞书机器人；新增时自动继承已有 Webhook、白名单群与 Owner"
+    >
+      <Stack gap="sm">
+        {showRegistrationHere
+          ? renderOneClickWaitingOrResult(
+              reg,
+              { addNew: true, targetBot: reg.targetBot, quickAdd: Boolean(reg.targetBot) },
+              busy
+            )
+          : null}
+        {unboundBots.length > 0 ? (
+          <Stack gap="xs">
+            {unboundBots.map((bot) => (
+              <Box key={bot.name} border radius="md" padding="sm">
+                <Row justify="between" align="center" wrap gap="xs">
+                  <Stack gap="xs">
+                    <Row gap="xs" align="center" wrap>
+                      <Text weight="semibold" size="sm">
+                        {bot.name}
+                      </Text>
+                      <Badge tone={bot.webhookConfigured ? 'success' : 'neutral'}>
+                        {bot.webhookConfigured ? '已自动匹配 Webhook' : '待配置 Webhook'}
+                      </Badge>
+                    </Row>
+                    <Text size="xs" muted>
+                      {bot.webhookConfigured
+                        ? `Webhook ${bot.webhookUrlPreview} · 将自动继承白名单群与 Owner`
+                        : '创建后可在应用卡片粘贴 Webhook URL · 将自动继承白名单群与 Owner'}
+                    </Text>
+                  </Stack>
+                  <Row gap="xs" wrap>
+                    <Button
+                      size="sm"
+                      variant="solid"
+                      icon="rocket"
+                      disabled={busy !== null || waitingAny}
+                      onPress={() =>
+                        void handleStartRegistration({
+                          addNew: true,
+                          targetBot: bot.name,
+                          quickAdd: true
+                        })
+                      }
+                    >
+                      一键创建
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={busy !== null}
+                      onPress={() => {
+                        set(addManualTargetBotAtom, bot.name)
+                        set(addTabAtom, 'manual')
+                        set(addingAppAtom, true)
+                      }}
+                    >
+                      手动填凭证
+                    </Button>
+                  </Row>
+                </Row>
+              </Box>
+            ))}
+          </Stack>
+        ) : (
+          <Text size="xs" muted>
+            需要为新的 Orca Bot 接入飞书吗？点击下方按钮一键新建或手动绑定独立飞书应用。
+          </Text>
+        )}
+        <Row gap="xs" wrap>
+          <Button
+            size="sm"
+            variant={unboundBots.length === 0 ? 'solid' : 'outline'}
+            icon="add"
+            disabled={busy !== null}
+            onPress={() => {
+              set(addTabAtom, 'oneclick')
+              set(addingAppAtom, true)
+            }}
+          >
+            添加自定义 Bot
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            icon="wrench"
+            disabled={busy !== null}
+            onPress={() => {
+              set(addTabAtom, 'manual')
+              set(addingAppAtom, true)
+            }}
+          >
+            手动填写 App ID / Secret
+          </Button>
+        </Row>
+      </Stack>
+    </Card>
+  )
 }
 
 function renderAddAppCard(snap: BridgeSnapshot, busy: string | null, isInitialEmpty: boolean): OrcaNode {
@@ -858,24 +1086,34 @@ function renderAddAppCard(snap: BridgeSnapshot, busy: string | null, isInitialEm
                     <Stack gap="xs">
                       <Input
                         label="Target Orca Bot"
-                        placeholder="例如：Coder / 研发专家（可创建后修改）"
+                        placeholder="例如：Coder / 开发专家（将自动匹配已有 Webhook 路由）"
                         value={read(addOneClickTargetBotAtom)}
                         onChange={(v) => set(addOneClickTargetBotAtom, v)}
                       />
                       <Input
                         label="Orca Bot Webhook URL（可选）"
                         type="password"
-                        placeholder="粘贴自动化卡片 Copy URL，也可创建后再粘"
+                        placeholder="留空时自动按 Bot 名称从已有路由匹配；也可手动粘贴"
                         value={read(addOneClickWebhookAtom)}
                         onChange={(v) => set(addOneClickWebhookAtom, v)}
                       />
                       <Input
                         label="白名单群 Chat IDs（可选）"
-                        placeholder="oc_xxxx, oc_yyyy"
+                        placeholder={
+                          read(addInheritChatsAtom)
+                            ? '留空将自动继承现有白名单群配置'
+                            : 'oc_xxxx, oc_yyyy'
+                        }
                         value={read(addOneClickChatsAtom)}
                         onChange={(v) => set(addOneClickChatsAtom, v)}
                       />
-                      {ownerOptions.length > 1 ? (
+                      <Switch
+                        label="未填写时自动继承现有白名单群"
+                        checked={read(addInheritChatsAtom)}
+                        disabled={busy !== null}
+                        onChange={(checked) => set(addInheritChatsAtom, checked)}
+                      />
+                      {ownerOptions.length > 2 ? (
                         <Select
                           label="Owner 认主方式"
                           value={read(addOneClickCopyOwnerAtom)}
@@ -927,24 +1165,36 @@ function renderAddAppCard(snap: BridgeSnapshot, busy: string | null, isInitialEm
               />
               <Input
                 label="新应用 Target Orca Bot"
-                placeholder="例如：Coder"
+                placeholder="例如：Coder / 开发专家"
                 value={read(addManualTargetBotAtom)}
                 onChange={(v) => set(addManualTargetBotAtom, v)}
               />
               <Input
                 label="新应用 Webhook URL（可选）"
                 type="password"
-                placeholder="粘贴自动化卡片 Copy URL"
+                placeholder="留空将按 Bot 名称从已有路由自动匹配"
                 value={read(addManualWebhookAtom)}
                 onChange={(v) => set(addManualWebhookAtom, v)}
               />
               <Input
                 label="新应用白名单群 Chat IDs（可选）"
-                placeholder="oc_xxxx, oc_yyyy"
+                placeholder={
+                  read(addInheritChatsAtom)
+                    ? '留空将自动继承现有白名单群配置'
+                    : 'oc_xxxx, oc_yyyy'
+                }
                 value={read(addManualChatsAtom)}
                 onChange={(v) => set(addManualChatsAtom, v)}
               />
-              {ownerOptions.length > 1 ? (
+              {useAddNew ? (
+                <Switch
+                  label="未填写时自动继承现有白名单群"
+                  checked={read(addInheritChatsAtom)}
+                  disabled={busy !== null}
+                  onChange={(checked) => set(addInheritChatsAtom, checked)}
+                />
+              ) : null}
+              {ownerOptions.length > 2 ? (
                 <Select
                   label="Owner 认主方式"
                   value={read(addManualCopyOwnerAtom)}
@@ -979,32 +1229,46 @@ function renderOneClickReplaceCard(
 ): OrcaNode {
   const reg = snap.registration
   const waiting = reg.state === 'waiting' && Boolean(reg.verificationUrl)
+  const replaceRegActive =
+    showResultHere && (waiting || registrationResultVisible(reg))
+  const isOpen = replaceRegActive || read(replaceDisclosureOpenAtom)
   const retryOpts = { replaceExisting: true, replaceAppId: selected.appId }
   return (
     <Card
-      title="一键新建并替换飞书应用"
+      title="替换当前应用凭证（高级）"
       description={`替换当前选中的 ${selected.targetBot} (${selected.appId}) 的飞书应用与凭证`}
     >
       <Stack gap="sm">
-        {showResultHere ? renderOneClickWaitingOrResult(reg, retryOpts, busy) : null}
-        {!waiting ? (
-          <Stack gap="xs">
-            <Text size="xs" muted>
-              只申请插件用到的权限：{MINIMAL_SCOPE_SUMMARY}；事件 im.message.receive_v1（长连接接收）。改用一键新建的应用会替换当前 App ID / Secret，并重置该应用的 Owner 认主。
-            </Text>
-            <Row gap="xs">
-              <Button
-                size="sm"
-                variant="outline"
-                tone="warning"
-                disabled={busy !== null}
-                onPress={() => void handleStartRegistration(retryOpts)}
-              >
-                一键新建并替换当前应用
-              </Button>
-            </Row>
+        <Text size="xs" muted>
+          上方「添加更多 Bot 飞书应用」可为其他 Orca Bot 单独新建机器人；此处仅用于覆盖当前应用的 App ID 与 Secret。
+        </Text>
+        <Collapsible
+          title="展开：一键新建并替换当前飞书应用"
+          open={isOpen}
+          onChange={(next) => set(replaceDisclosureOpenAtom, next)}
+        >
+          <Stack gap="sm">
+            {showResultHere ? renderOneClickWaitingOrResult(reg, retryOpts, busy) : null}
+            {!waiting ? (
+              <Stack gap="xs">
+                <Text size="xs" muted>
+                  只申请插件用到的权限：{MINIMAL_SCOPE_SUMMARY}；事件 im.message.receive_v1（长连接接收）。改用一键新建的应用会替换当前 App ID / Secret，并重置该应用的 Owner 认主。
+                </Text>
+                <Row gap="xs">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    tone="warning"
+                    disabled={busy !== null}
+                    onPress={() => void handleStartRegistration(retryOpts)}
+                  >
+                    一键新建并替换当前应用
+                  </Button>
+                </Row>
+              </Stack>
+            ) : null}
           </Stack>
-        ) : null}
+        </Collapsible>
       </Stack>
     </Card>
   )
@@ -1340,15 +1604,15 @@ export default function LarkBotPanel() {
   const expectedOwner = !owner.ownerOpenId ? owner.expectedOwnerOpenId ?? owner.expectedOwnerUnionId : undefined
   const configured = Boolean(appId && hasAppSecret)
   const headerBadge = aggregatedStatusBadge(snap)
-  const showAddCard =
-    apps.length === 0 ||
-    read(addingAppAtom) ||
-    (snap.registration.state === 'waiting' && !snap.registration.targetAppId)
-  const topRegistrationVisible =
+  const isAddRegistration =
+    snap.registration.mode === 'add' || (!snap.registration.mode && !snap.registration.targetAppId)
+  const showAddCard = apps.length === 0 || read(addingAppAtom)
+  const addMoreRegistrationVisible =
     apps.length > 0 &&
-    !read(addingAppAtom) &&
-    !snap.registration.targetAppId &&
-    registrationResultVisible(snap.registration)
+    !showAddCard &&
+    isAddRegistration &&
+    ((snap.registration.state === 'waiting' && Boolean(snap.registration.verificationUrl)) ||
+      registrationResultVisible(snap.registration))
   const copyCandidates = apps.filter((a) => a.appId !== appId && Boolean(a.ownerPairing.ownerOpenId))
   const rawFilterAppId = read(requestFilterAppIdAtom)
   const filterAppId =
@@ -1385,10 +1649,6 @@ export default function LarkBotPanel() {
         </Callout>
       ) : null}
 
-      {topRegistrationVisible
-        ? renderRegistrationResult(snap.registration, { addNew: true }, busy)
-        : null}
-
       {apps.length > 0 ? (
         <Card
           title={`飞书应用列表 (${apps.length})`}
@@ -1421,6 +1681,8 @@ export default function LarkBotPanel() {
           </Stack>
         </Card>
       ) : null}
+
+      {apps.length > 0 ? renderAddMoreBotsCard(snap, busy, addMoreRegistrationVisible) : null}
 
       {showAddCard ? renderAddAppCard(snap, busy, apps.length === 0) : null}
 
@@ -1802,7 +2064,7 @@ export default function LarkBotPanel() {
             snap,
             selected,
             busy,
-            !showAddCard && !topRegistrationVisible && (!snap.registration.targetAppId || snap.registration.targetAppId === selected.appId)
+            !isAddRegistration && (!snap.registration.targetAppId || snap.registration.targetAppId === selected.appId)
           )
         : null}
 
