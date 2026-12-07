@@ -121,7 +121,9 @@ test('allowGroupPrefixWithoutMention: Owner /<BotName> works without @bot; every
   assert.equal(dispatched[0].payload.text, '看下构建')
   assert.equal(dispatched[1].payload.target_bot, 'ayuta')
   assert.equal(dispatched[1].webhookUrl, 'https://orca.local/webhook/ayuta')
-  assert.equal(transport.cardReplies.length, 2, 'in-place mode still replies in the group thread')
+  assert.equal(transport.cardReplies.length, 2, 'in-place mode still replies directly in the group')
+  assert.equal(transport.cardReplies[0]?.replyInThread, false)
+  assert.equal(transport.cardReplies[1]?.replyInThread, false)
 
   // Owner, no @bot, but not a configured route / no prefix / unlisted group -> silently ignored.
   await transport.simulateIncoming(msg({ messageId: 'om_prefix_collision', text: '/Rottabot 不误匹配' }))
@@ -448,7 +450,7 @@ test('R3-P1-2: SDK publishes connected only at the real handshake (onReady), whi
   assert.equal(controller.store.getRequest('req_b')?.status, 'posted')
 })
 
-test('sync: owner-dm late results stay in the Owner DM and clear a pending timeout delivery; lark_bridge_notify still posts to the group thread', async () => {
+test('sync: owner-dm late results stay in the Owner DM and clear a pending timeout delivery; lark_bridge_notify still posts directly to the group', async () => {
   const { worker, transport, dispatched, controller, advance } = await setup({ settings: { groupReplyMode: 'owner-dm' } })
   await transport.simulateIncoming(msg({ messageId: 'om_late', text: '@_user_1 /Rotta 慢任务', mentions: BOT_MENTION }))
   const { request_id: reqId, conversation_key: convKey } = dispatched[0].payload
@@ -483,14 +485,14 @@ test('sync: owner-dm late results stay in the Owner DM and clear a pending timeo
   assert.equal((await controller.engine.handleBotComplete({ requestId: reqId, answer: 'AGAIN' })).code, 'already_settled')
   assert.deepEqual(await controller.engine.flushPendingDeliveries(), [])
 
-  // Proactive notify ignores owner-dm mode: it posts back into the original group thread.
+  // Proactive notify ignores owner-dm mode: it quotes the original group message without creating a thread.
   const dmCardsBefore = transport.sentCards.length
   const pushed = await controller.engine.handleBotNotify({ conversationKey: convKey, text: 'NOTIFY_GROUP' })
   assert.equal(pushed.ok, true)
   assert.equal(transport.sentCards.length, dmCardsBefore, 'nothing extra in the Owner DM')
   const groupReply = transport.cardReplies.at(-1)!
   assert.equal(groupReply.targetMessageId, 'om_late')
-  assert.equal(groupReply.replyInThread, true)
+  assert.equal(groupReply.replyInThread, false)
   assert.match(JSON.stringify(groupReply.card), /NOTIFY_GROUP/)
   assert.equal(/applink\.feishu\.cn/.test(JSON.stringify(groupReply.card)), false, 'no jump-back link in the group')
 
@@ -507,4 +509,193 @@ test('sync: owner-dm late results stay in the Owner DM and clear a pending timeo
   assert.equal(refused.ok, false)
   assert.equal(refused.code, 'forbidden')
   assert.deepEqual(worker.refusals, [])
+})
+
+test('evaluateIncomingMessage: only threadId enables replyInThreadPreferred (rootId alone stays flat)', () => {
+  const ctx = {
+    ownerState: { ownerOpenId: 'ou_owner' },
+    allowedChatIds: ['oc_grp'],
+    defaultRoute: { name: 'Rotta', webhookUrl: 'https://w/r', isDefault: true },
+    routes: [{ name: 'Rotta', webhookUrl: 'https://w/r', isDefault: true }],
+    botOpenId: 'ou_bot_demo',
+    now: 0
+  }
+
+  const cases: Array<{ name: string; input: LarkIncomingMessage; expectedThread: boolean }> = [
+    {
+      name: 'group plain message',
+      input: msg({ messageId: 'om_g_plain', text: '@_user_1 帮我看下', mentions: BOT_MENTION }),
+      expectedThread: false
+    },
+    {
+      name: 'group quoted message (rootId + parentId, no threadId)',
+      input: msg({
+        messageId: 'om_g_quote',
+        rootId: 'om_quote_root',
+        parentId: 'om_quote_root',
+        text: '@_user_1 解释这条',
+        mentions: BOT_MENTION
+      }),
+      expectedThread: false
+    },
+    {
+      name: 'group existing thread message (threadId present)',
+      input: msg({
+        messageId: 'om_g_thread',
+        rootId: 'om_thread_root',
+        threadId: 'omt_existing_1',
+        text: '@_user_1 话题内追问',
+        mentions: BOT_MENTION
+      }),
+      expectedThread: true
+    },
+    {
+      name: 'DM quoted message (rootId only, no threadId)',
+      input: msg({
+        messageId: 'om_dm_quote',
+        chatId: 'oc_owner_dm',
+        chatType: 'p2p',
+        rootId: 'om_dm_root',
+        parentId: 'om_dm_root',
+        text: '私聊引用'
+      }),
+      expectedThread: false
+    },
+    {
+      name: 'DM thread message (threadId present)',
+      input: msg({
+        messageId: 'om_dm_thread',
+        chatId: 'oc_owner_dm',
+        chatType: 'p2p',
+        threadId: 'omt_dm_1',
+        text: '私聊话题内追问'
+      }),
+      expectedThread: true
+    }
+  ]
+
+  for (const tc of cases) {
+    const decision = evaluateIncomingMessage(tc.input, ctx)
+    assert.equal(decision.action, 'dispatch', tc.name)
+    if (decision.action === 'dispatch') {
+      assert.equal(decision.replyInThreadPreferred, tc.expectedThread, tc.name)
+    }
+  }
+})
+
+async function verifyGroupFourPaths(options: {
+  label: string
+  msgOverrides: Partial<LarkIncomingMessage>
+  expectedReplyInThread: boolean
+  expectedBindingPrefix: string
+  preloadLookup?: Array<[string, LarkMessageItem[]]>
+}): Promise<void> {
+  const { worker, transport, dispatched, controller, advance } = await setup({})
+  for (const [id, items] of options.preloadLookup ?? []) {
+    transport.messageLookup.set(id, items)
+  }
+
+  // 1) Initial progress card + 2) Terminal PATCH-failure fallback
+  const firstId = `${options.label}_1`
+  await transport.simulateIncoming(
+    msg({
+      messageId: firstId,
+      text: '@_user_1 第一轮提问',
+      mentions: BOT_MENTION,
+      ...options.msgOverrides
+    })
+  )
+  const firstPayload = dispatched[0].payload
+  const initReply = transport.cardReplies.find((r) => r.targetMessageId === firstId)
+  assert.ok(initReply, `${options.label}: initial reply exists`)
+  assert.equal(initReply.replyInThread, options.expectedReplyInThread, `${options.label}: initial replyInThread`)
+
+  transport.failPatchForMessageIds.add(initReply.replyMessageId)
+  const done1 = await controller.engine.handleBotComplete({ requestId: firstPayload.request_id, answer: 'ANSWER_1' })
+  assert.equal(done1.ok, true)
+  const fallbackReply = transport.cardReplies.at(-1)!
+  assert.equal(fallbackReply.targetMessageId, firstId)
+  assert.notEqual(fallbackReply.replyMessageId, initReply.replyMessageId)
+  assert.equal(fallbackReply.replyInThread, options.expectedReplyInThread, `${options.label}: patch-fallback replyInThread`)
+  transport.failPatchForMessageIds.clear()
+
+  // 3) Timeout late delivery + 4) lark_bridge_notify
+  const secondId = `${options.label}_2`
+  await transport.simulateIncoming(
+    msg({
+      messageId: secondId,
+      text: '@_user_1 第二轮提问',
+      mentions: BOT_MENTION,
+      ...options.msgOverrides
+    })
+  )
+  const secondPayload = dispatched[1].payload
+  const secondInitReply = transport.cardReplies.find((r) => r.targetMessageId === secondId)
+  assert.ok(secondInitReply)
+  assert.equal(secondInitReply.replyInThread, options.expectedReplyInThread, `${options.label}: second initial replyInThread`)
+
+  const binding = controller.store.getBinding(secondPayload.conversation_key)
+  assert.ok(binding, `${options.label}: binding persisted`)
+  assert.ok(
+    binding.threadOrRootId.startsWith(options.expectedBindingPrefix),
+    `${options.label}: expected binding prefix ${options.expectedBindingPrefix}, got ${binding.threadOrRootId}`
+  )
+
+  advance(31_000)
+  assert.deepEqual((await worker.request('bridge.sweepTimeouts')).timedOutIds, [secondPayload.request_id])
+  const late = await controller.engine.handleBotComplete({ requestId: secondPayload.request_id, answer: 'LATE_ANSWER_2' })
+  assert.equal(late.ok, true)
+  assert.equal(late.delivery, 'new_message')
+  const lateReply = transport.cardReplies.at(-1)!
+  assert.equal(lateReply.targetMessageId, secondId)
+  assert.equal(lateReply.replyInThread, options.expectedReplyInThread, `${options.label}: late-delivery replyInThread`)
+
+  const notify = await controller.engine.handleBotNotify({
+    conversationKey: secondPayload.conversation_key,
+    text: 'NOTIFY_MSG'
+  })
+  assert.equal(notify.ok, true)
+  const notifyReply = transport.cardReplies.at(-1)!
+  assert.equal(notifyReply.targetMessageId, secondId)
+  assert.equal(notifyReply.replyInThread, options.expectedReplyInThread, `${options.label}: notify replyInThread`)
+
+  // Anchor recalled on notify -> falls back to plain group chat message without failing.
+  transport.failReplyForMessageIds.add(secondId)
+  const sendsBefore = transport.cardSends.length
+  const notifyFallback = await controller.engine.handleBotNotify({
+    conversationKey: secondPayload.conversation_key,
+    text: 'NOTIFY_RECALLED_FALLBACK'
+  })
+  assert.equal(notifyFallback.ok, true)
+  assert.equal(transport.cardSends.length, sendsBefore + 1)
+  assert.equal(transport.cardSends.at(-1)?.chatId, 'oc_grp')
+  assert.deepEqual(worker.refusals, [])
+}
+
+test('group plain message (no threadId/rootId) uses flat quoted reply across initial, fallback, late complete, and notify', async () => {
+  await verifyGroupFourPaths({
+    label: 'om_grp_plain',
+    msgOverrides: {},
+    expectedReplyInThread: false,
+    expectedBindingPrefix: 'msg:'
+  })
+})
+
+test('group quoted message (rootId + parentId, no threadId) never creates a thread across all 4 delivery paths', async () => {
+  await verifyGroupFourPaths({
+    label: 'om_grp_quote',
+    msgOverrides: { rootId: 'om_quote_root', parentId: 'om_quote_root' },
+    expectedReplyInThread: false,
+    expectedBindingPrefix: 'root:om_quote_root',
+    preloadLookup: [['om_quote_root', [textItem('om_quote_root', '被引用消息内容')]]]
+  })
+})
+
+test('group message already inside a thread (threadId present) stays in-thread across all 4 delivery paths', async () => {
+  await verifyGroupFourPaths({
+    label: 'om_grp_thread',
+    msgOverrides: { rootId: 'om_thread_root', threadId: 'omt_existing_1' },
+    expectedReplyInThread: true,
+    expectedBindingPrefix: 'thread:omt_existing_1'
+  })
 })

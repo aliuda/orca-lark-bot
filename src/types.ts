@@ -40,7 +40,7 @@ export type FeishuChatType = 'p2p' | 'group'
 
 export type TransportMode = 'auto' | 'direct' | 'node-sdk'
 
-/** Where group-originated request cards go: the group thread (default) or the Owner's private DM. */
+/** Where group-originated request cards go: direct quoted reply in the group (default; stays in thread only if already in one) or the Owner's private DM. */
 export type GroupReplyMode = 'in-place' | 'owner-dm'
 
 export function isGroupReplyMode(value: unknown): value is GroupReplyMode {

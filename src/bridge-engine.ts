@@ -840,10 +840,11 @@ export class BridgeEngine {
     const { msg, decision, record, app, transport, timeoutMs, conv, currentNow } = input
     const { requestId, targetBot, ownerDm } = record
 
-    // Feishu acknowledgement. In-place: OnIt reaction + progress card replied to the message
-    // (`reply_in_thread` w/ fallback). Owner-DM: progress card in the Owner's private chat only,
-    // with no reaction, so the group sees nothing. Runs in the request queue and only while the
-    // request is unsettled, so no "received" card can follow a terminal card.
+    // Feishu acknowledgement. In-place: OnIt reaction + progress card as a direct quoted reply to
+    // the message (staying in-thread only when the incoming message already carries `threadId`).
+    // Owner-DM: progress card in the Owner's private chat only, with no reaction, so the group sees
+    // nothing. Runs in the request queue and only while the request is unsettled, so no "received"
+    // card can follow a terminal card.
     let promptForBot = decision.promptText
     if (transport) {
       await this.withRequestLock(requestId, async () => {
@@ -1079,7 +1080,8 @@ export class BridgeEngine {
         message: 'This conversation belongs to a removed or unconfigured Feishu app and can no longer be messaged.'
       }
     }
-    // Group conversations are always notified in their original group thread, regardless of
+    // Group conversations are always notified in the original group as a direct quoted reply
+    // (staying in-thread only when the binding itself belongs to a thread), regardless of
     // groupReplyMode (owner-dm only governs request cards and late results).
     const decision = this.evaluateNotifyTarget(binding, app)
     if (!decision.allowed) {
@@ -1096,7 +1098,8 @@ export class BridgeEngine {
     }
 
     const notifyId = `ntf_${randomUUID()}`
-    const threaded = !binding.threadOrRootId.startsWith('dm:')
+    const useAnchor = !binding.threadOrRootId.startsWith('dm:')
+    const replyInThread = binding.threadOrRootId.startsWith('thread:')
     const card = buildNotifyCard({ botName: binding.targetBot, notifyId, text: input.text })
     let reply: LarkReplyResult | undefined
     let errorMessage: string | undefined
@@ -1105,8 +1108,8 @@ export class BridgeEngine {
         transport,
         {
           chatId: binding.chatId,
-          anchorMessageId: threaded ? binding.lastMessageId : undefined,
-          replyInThread: threaded
+          anchorMessageId: useAnchor ? binding.lastMessageId : undefined,
+          replyInThread
         },
         card,
         notifyId
@@ -1311,7 +1314,7 @@ export class BridgeEngine {
               {
                 chatId: existing.chatId,
                 anchorMessageId: existing.messageId,
-                replyInThread: Boolean(existing.threadId || existing.rootId || existing.chatType === 'group')
+                replyInThread: Boolean(existing.threadId)
               },
               card,
               `${requestId}-late`
@@ -1543,7 +1546,7 @@ export class BridgeEngine {
           const reply = await transport.replyCard({
             messageId: staged.messageId,
             card,
-            replyInThread: Boolean(staged.threadId || staged.rootId || staged.chatType === 'group'),
+            replyInThread: Boolean(staged.threadId),
             uuid: terminalUuid
           })
           replyMessageId = reply.messageId

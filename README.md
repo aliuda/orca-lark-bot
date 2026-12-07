@@ -129,7 +129,7 @@ orca automations create \
 `lark_bridge_notify` 说明：
 
 - `conversation_key` 取自 webhook 负载，是不透明的稳定摘要（同一私聊/话题对同一 Bot 保持不变），不包含 `chat_id`、`app_id` 或任何飞书密钥；插件把 `conversation_key → 飞书会话` 的映射持久化在 `storage:own`，因此请求关闭、超时或插件重启后都能继续推送。
-- 投递位置：私聊作为新消息发送；群聊及话题内的会话在原话题/原消息下回复（原消息被撤回时退化为发到该会话）。`lark_bridge_notify` 的群聊推送**始终回到原群话题**，不受 `groupReplyMode` 影响；`groupReplyMode = owner-dm` 只影响请求进度/结果卡片与超时后的迟到结果——owner-dm 请求的迟到结果仍私发到 Owner 私聊（附「回到来源群聊」跳转）。
+- 投递位置：私聊作为新消息发送；群聊默认在群主消息流直接引用原消息回复（不创建新话题；仅当原消息已在话题内时留在原话题，原消息被撤回时退化为发到该会话）。`lark_bridge_notify` 的群聊推送**始终回到原群**（按同样规则直接引用原消息回复，仅原会话为话题时留在原话题），不受 `groupReplyMode` 影响；`groupReplyMode = owner-dm` 只影响请求进度/结果卡片与超时后的迟到结果——owner-dm 请求的迟到结果仍私发到 Owner 私聊（附「回到来源群聊」跳转）。
 - 安全边界：每次发送前重新校验——只允许已认主 Owner 的私聊，以及**当前仍在** `allowedChatIds` 中的白名单群；未知或已失效的 `conversation_key`、群被移出白名单、Owner 被核销/换绑、或切换了飞书应用后都会明确报错拒绝（`not_found` / `forbidden`），错误信息与日志不回显 `chat_id`。
 - 每次推送都会记入右侧面板「最近飞书请求」流，带 `Notify` 标记；超时后迟到送达的结果带 `Late` 标记。
 
@@ -182,7 +182,7 @@ Reviewer=https://<webhook-url-for-reviewer>
 | 设置 | 默认 | 说明 |
 | :--- | :--- | :--- |
 | `allowGroupPrefixWithoutMention` | `false` | 开启后，白名单群内**仅已配对 Owner** 可直接发送 `/<BotName> <需求>`（如 `/Rotta 看下构建`、`/ayuta 修一下 flaky test`）触发，无需 `@机器人`。需 `im:message.group_msg` 权限；其他成员未 @ 的消息静默忽略。 |
-| `groupReplyMode` | `in-place` | `owner-dm`：群聊触发的请求不在群内加表情或发卡片，进度 / 结果 / 失败 / 超时卡片全部发到 Owner 与机器人的私聊（优先 `ownerDmChatId`，缺失或失败时改用 Owner `open_id`），卡片附「回到来源群聊」按钮（`https://applink.feishu.cn/client/chat/open?openChatId=<chat_id>`，Lark 为 `applink.larksuite.com`）。私聊请求不受影响。 |
+| `groupReplyMode` | `in-place` | 默认 `in-place` 在群主消息流直接引用原消息回复（不创建话题；仅原消息已在话题内时留在原话题）。设为 `owner-dm` 时，群聊触发的请求不在群内加表情或发卡片，进度 / 结果 / 失败 / 超时卡片全部发到 Owner 与机器人的私聊（优先 `ownerDmChatId`，缺失或失败时改用 Owner `open_id`），卡片附「回到来源群聊」按钮（`https://applink.feishu.cn/client/chat/open?openChatId=<chat_id>`，Lark 为 `applink.larksuite.com`）。私聊请求不受影响。 |
 
 ### 飞书原生斜杠指令（可选）
 

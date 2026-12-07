@@ -412,7 +412,7 @@ export function evaluateIncomingMessage(
       targetBot: selectedRoute.name,
       webhookUrl: selectedRoute.webhookUrl,
       promptText,
-      replyInThreadPreferred: Boolean(msg.threadId || msg.rootId)
+      replyInThreadPreferred: Boolean(msg.threadId)
     }
   }
 
@@ -467,6 +467,6 @@ export function evaluateIncomingMessage(
     targetBot: selectedRoute.name,
     webhookUrl: selectedRoute.webhookUrl,
     promptText,
-    replyInThreadPreferred: true
+    replyInThreadPreferred: Boolean(msg.threadId)
   }
 }

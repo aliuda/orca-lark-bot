@@ -118,7 +118,7 @@
       {
         "key": "groupReplyMode",
         "title": "Group Reply Mode",
-        "description": "Where group-triggered progress and result cards go: reply in the group (default) or privately to the Owner's DM with a jump-back link to the source group.",
+        "description": "Where group-triggered progress and result cards go: direct quoted reply in the group (default, no new thread unless already in a thread) or privately to the Owner's DM with a jump-back link to the source group.",
         "type": "string",
         "default": "in-place",
         "enum": [

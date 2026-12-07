@@ -460,7 +460,7 @@ test('updates Feishu card to timeout state when Bot never calls back and posts a
       messageId: 'om_fallback_msg',
       chatId: 'oc_dm_owner',
       chatType: 'p2p',
-      rootId: 'om_root_1',
+      threadId: 'omt_fallback_1',
       senderOpenId: 'ou_owner_1',
       text: '测试 thread 回退'
     })
@@ -468,6 +468,21 @@ test('updates Feishu card to timeout state when Bot never calls back and posts a
   const fbReply = transport.cardReplies.find((r) => r.targetMessageId === 'om_fallback_msg')
   assert.ok(fbReply)
   assert.equal(fbReply.replyInThread, false, 'falls back to quoted reply when thread creation rejected')
+
+  // Quoted DM message carrying only rootId (no threadId) sends a flat quoted reply directly without attempting thread creation.
+  await transport.simulateIncoming(
+    makeMessage({
+      messageId: 'om_dm_quoted_root_only',
+      chatId: 'oc_dm_owner',
+      chatType: 'p2p',
+      rootId: 'om_root_1',
+      senderOpenId: 'ou_owner_1',
+      text: '测试私聊引用不建话题'
+    })
+  )
+  const dmQuotedReply = transport.cardReplies.find((r) => r.targetMessageId === 'om_dm_quoted_root_only')
+  assert.ok(dmQuotedReply)
+  assert.equal(dmQuotedReply.replyInThread, false)
 
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
@@ -522,6 +537,9 @@ test('lark_bridge_notify pushes by opaque conversation_key to Owner DM and allow
     })
   )
   assert.equal(dispatched.length, 2)
+  const groupInitReply = transport.cardReplies.find((r) => r.targetMessageId === 'om_group_async')
+  assert.ok(groupInitReply)
+  assert.equal(groupInitReply.replyInThread, false, 'group message without threadId replies directly without creating thread')
   const dmKey = dispatched[0].payload.conversation_key
   const groupKey = dispatched[1].payload.conversation_key
   for (const key of [dmKey, groupKey]) {
@@ -551,14 +569,14 @@ test('lark_bridge_notify pushes by opaque conversation_key to Owner DM and allow
   assert.match(cardText(transport.cardSends[0].card), /NOTIFY/)
   assert.equal(JSON.stringify(dmNotify).includes('oc_dm_owner'), false)
 
-  // 2. Group notify replies in-thread under the original group message.
+  // 2. Group notify quotes the original group message without creating a new thread.
   const repliesBeforeGroup = transport.cardReplies.length
   const groupNotify = await ctrl1.engine.handleBotNotify({ conversationKey: groupKey, text: '群里的异步结果' })
   assert.equal(groupNotify.ok, true)
   assert.equal(transport.cardReplies.length, repliesBeforeGroup + 1)
   const groupReply = transport.cardReplies.at(-1)!
   assert.equal(groupReply.targetMessageId, 'om_group_async')
-  assert.equal(groupReply.replyInThread, true)
+  assert.equal(groupReply.replyInThread, false)
   assert.match(cardText(groupReply.card), /群里的异步结果/)
 
   // 3. Unknown conversation_key is rejected explicitly and sends nothing.
