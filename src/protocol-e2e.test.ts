@@ -110,6 +110,9 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
       async onAsk() {
         return { ok: true }
       },
+      async onChatHistory() {
+        return { ok: true }
+      },
       async onNotify(input) {
         if (input.conversationKey === 'conv_revoked') {
           return { ok: false, code: 'forbidden', message: 'This group conversation is no longer in the allowedChatIds allowlist.' }
@@ -375,6 +378,9 @@ test('LocalCallbackServer owner-checked stop preserves newer instance runtime.js
       async onAsk() {
         return { ok: true }
       },
+      async onChatHistory() {
+        return { ok: true }
+      },
       async onNotify() {
         return { ok: true }
       }
@@ -402,6 +408,9 @@ test('LocalCallbackServer owner-checked stop preserves newer instance runtime.js
         return { ok: true }
       },
       async onAsk() {
+        return { ok: true }
+      },
+      async onChatHistory() {
         return { ok: true }
       },
       async onNotify() {

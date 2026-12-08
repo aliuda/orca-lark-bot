@@ -483,7 +483,8 @@ export class BridgeWorkerController {
       onNotify: (input) => this.engine.handleBotNotify(input),
       onOpenThread: (input) => this.engine.handleBotOpenThread(input),
       onItemCard: (input) => this.engine.handleBotItemCard(input),
-      onAsk: (input) => this.engine.handleBotAsk(input)
+      onAsk: (input) => this.engine.handleBotAsk(input),
+      onChatHistory: (input) => this.engine.handleBotChatHistory(input)
     }
     const server = new LocalCallbackServer({
       port: this.settings.callbackPort,

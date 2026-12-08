@@ -406,6 +406,7 @@ export function composePromptWithContext(promptText: string, ctx: MessageContext
 
 export const RECENT_HEADER = '[Recent group chat]'
 export const HISTORY_HEADER = '[Group chat history]'
+export const THREAD_HISTORY_HEADER = '[Thread history]'
 
 export const RECENT_LIMITS = {
   /** Default of the `groupRecentContextMessages` setting. */
