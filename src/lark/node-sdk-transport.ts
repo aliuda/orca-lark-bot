@@ -1,11 +1,14 @@
 import type { TransportMode } from '../types'
 import { CARD_ACTION_ERROR_RESPONSE, parseCardActionEvent } from './card-action'
 import { FeishuDirectTransport, type FeishuDirectTransportOptions } from './feishu-transport'
-import { describeMessageContent, parseRawMessageItems } from './message-content'
+import { buildHistoryQuery, describeMessageContent, parseChatMembers, parseRawMessageItems } from './message-content'
 import type {
   LarkCardActionHandler,
   LarkCardActionResponse,
+  LarkChatMemberPage,
+  LarkHistoryContainer,
   LarkIncomingMessage,
+  LarkMessagePage,
   LarkMessageHandler,
   LarkMessageItem,
   LarkReceiveTarget,
@@ -36,7 +39,11 @@ function assertSdkOk<T>(res: unknown, label: string): SdkResponse<T> & Record<st
     throw new Error(`Feishu node-sdk ${label} returned no response code`)
   }
   if (envelope.code !== 0) {
-    throw new Error(`Feishu node-sdk ${label} failed (code=${envelope.code}): ${envelope.msg ?? 'unknown'}`)
+    const err = new Error(
+      `Feishu node-sdk ${label} failed (code=${envelope.code}): ${envelope.msg ?? 'unknown'}`
+    ) as Error & { feishuCode?: number }
+    err.feishuCode = envelope.code
+    throw err
   }
   return envelope
 }
@@ -443,6 +450,45 @@ export class FeishuNodeSdkTransport implements LarkTransport {
       signal
     })
     return parseRawMessageItems(res.data?.items)
+  }
+
+  async listMessages(
+    params: { container: LarkHistoryContainer; pageSize: number; pageToken?: string; endTimeSec?: number },
+    signal?: AbortSignal
+  ): Promise<LarkMessagePage> {
+    signal?.throwIfAborted()
+    const res = await this.call<{ items?: unknown; has_more?: boolean; page_token?: string }>('im.message.list', {
+      method: 'GET',
+      url: `/open-apis/im/v1/messages?${buildHistoryQuery(params)}`,
+      signal
+    })
+    const token = res.data?.page_token
+    return {
+      items: parseRawMessageItems(res.data?.items),
+      hasMore: res.data?.has_more === true,
+      pageToken: typeof token === 'string' && token ? token : undefined
+    }
+  }
+
+  async listChatMembers(
+    params: { chatId: string; pageSize: number; pageToken?: string },
+    signal?: AbortSignal
+  ): Promise<LarkChatMemberPage> {
+    signal?.throwIfAborted()
+    const query: Record<string, string> = { member_id_type: 'open_id', page_size: String(params.pageSize) }
+    if (params.pageToken) query.page_token = params.pageToken
+    const res = await this.call<{ items?: unknown; has_more?: boolean; page_token?: string }>('im.chat.members.get', {
+      method: 'GET',
+      url: `/open-apis/im/v1/chats/${encodeURIComponent(params.chatId)}/members`,
+      params: query,
+      signal
+    })
+    const token = res.data?.page_token
+    return {
+      members: parseChatMembers(res.data?.items),
+      hasMore: res.data?.has_more === true,
+      pageToken: typeof token === 'string' && token ? token : undefined
+    }
   }
 
   async sendCard(params: {

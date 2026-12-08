@@ -8,14 +8,17 @@ import {
   type Pbbp2Frame
 } from './pbbp2-frame'
 import { CARD_ACTION_ERROR_RESPONSE, encodeCardActionAck, parseCardActionEvent } from './card-action'
-import { describeMessageContent, parseRawMessageItems } from './message-content'
+import { buildHistoryQuery, describeMessageContent, parseChatMembers, parseRawMessageItems } from './message-content'
 import type {
   LarkBotInfo,
   LarkCardActionHandler,
+  LarkChatMemberPage,
+  LarkHistoryContainer,
   LarkIncomingMessage,
   LarkMention,
   LarkMessageHandler,
   LarkMessageItem,
+  LarkMessagePage,
   LarkReceiveTarget,
   LarkReplyResult,
   LarkStatusHandler,
@@ -654,6 +657,42 @@ export class FeishuDirectTransport implements LarkTransport {
       signal
     )
     return parseRawMessageItems(data.items)
+  }
+
+  async listMessages(
+    params: { container: LarkHistoryContainer; pageSize: number; pageToken?: string; endTimeSec?: number },
+    signal?: AbortSignal
+  ): Promise<LarkMessagePage> {
+    const data = await this.apiRequest<{ items?: unknown; has_more?: boolean; page_token?: string }>(
+      'GET',
+      `/open-apis/im/v1/messages?${buildHistoryQuery(params)}`,
+      undefined,
+      signal
+    )
+    return {
+      items: parseRawMessageItems(data.items),
+      hasMore: data.has_more === true,
+      pageToken: typeof data.page_token === 'string' && data.page_token ? data.page_token : undefined
+    }
+  }
+
+  async listChatMembers(
+    params: { chatId: string; pageSize: number; pageToken?: string },
+    signal?: AbortSignal
+  ): Promise<LarkChatMemberPage> {
+    const query = new URLSearchParams({ member_id_type: 'open_id', page_size: String(params.pageSize) })
+    if (params.pageToken) query.set('page_token', params.pageToken)
+    const data = await this.apiRequest<{ items?: unknown; has_more?: boolean; page_token?: string }>(
+      'GET',
+      `/open-apis/im/v1/chats/${encodeURIComponent(params.chatId)}/members?${query.toString()}`,
+      undefined,
+      signal
+    )
+    return {
+      members: parseChatMembers(data.items),
+      hasMore: data.has_more === true,
+      pageToken: typeof data.page_token === 'string' && data.page_token ? data.page_token : undefined
+    }
   }
 
   async sendCard(params: {

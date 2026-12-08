@@ -1,7 +1,7 @@
 // Pure helpers turning Feishu IM message payloads into readable plain text.
 // Binary resources (image / file / audio / media) are described by metadata only: downloading
 // them would need the extra `im:resource` scope plus temp-file lifecycle handling for the Bot.
-import type { LarkMention, LarkMessageItem } from './types'
+import type { LarkChatMember, LarkHistoryContainer, LarkMention, LarkMessageItem } from './types'
 
 const MAX_CARD_TEXT_PARTS = 40
 
@@ -167,12 +167,18 @@ interface RawMessageItem {
   create_time?: string
   deleted?: boolean
   upper_message_id?: string
+  chat_id?: string
+  thread_id?: string
+  root_id?: string
   sender?: { id?: string; sender_type?: string }
   body?: { content?: string }
   mentions?: Array<{ key?: string; id?: string | { open_id?: string }; name?: string }>
 }
 
-/** Normalizes the `data.items` array of `GET /open-apis/im/v1/messages/:message_id`. */
+/**
+ * Normalizes the `data.items` array of `GET /open-apis/im/v1/messages/:message_id` and of
+ * `GET /open-apis/im/v1/messages` (chat history).
+ */
 export function parseRawMessageItems(rawItems: unknown): LarkMessageItem[] {
   if (!Array.isArray(rawItems)) return []
   const items: LarkMessageItem[] = []
@@ -190,6 +196,9 @@ export function parseRawMessageItems(rawItems: unknown): LarkMessageItem[] {
       senderType: raw.sender?.sender_type || undefined,
       upperMessageId: raw.upper_message_id || undefined,
       deleted: raw.deleted === true || undefined,
+      chatId: raw.chat_id || undefined,
+      threadId: raw.thread_id || undefined,
+      rootId: raw.root_id || undefined,
       mentions: (raw.mentions ?? []).map((m) => ({
         key: m.key ?? '',
         openId: typeof m.id === 'string' ? m.id : m.id?.open_id,
@@ -198,4 +207,42 @@ export function parseRawMessageItems(rawItems: unknown): LarkMessageItem[] {
     })
   }
   return items
+}
+
+/**
+ * Query string of `GET /open-apis/im/v1/messages` (newest first). `end_time` is sent for the chat
+ * container only: Feishu does not support time ranges for `thread`.
+ */
+export function buildHistoryQuery(params: {
+  container: LarkHistoryContainer
+  pageSize: number
+  pageToken?: string
+  endTimeSec?: number
+}): string {
+  const query = new URLSearchParams({
+    container_id_type: params.container.type,
+    container_id: params.container.type === 'chat' ? params.container.chatId : params.container.threadId,
+    sort_type: 'ByCreateTimeDesc',
+    page_size: String(Math.max(1, Math.min(50, Math.floor(params.pageSize))))
+  })
+  if (params.container.type === 'chat' && params.endTimeSec !== undefined && Number.isFinite(params.endTimeSec)) {
+    query.set('end_time', String(Math.floor(params.endTimeSec)))
+  }
+  if (params.pageToken) query.set('page_token', params.pageToken)
+  return query.toString()
+}
+
+/** Normalizes `data.items` of `GET /open-apis/im/v1/chats/:chat_id/members` (open_id members only). */
+export function parseChatMembers(rawItems: unknown): LarkChatMember[] {
+  if (!Array.isArray(rawItems)) return []
+  const members: LarkChatMember[] = []
+  for (const entry of rawItems as unknown[]) {
+    if (!isRecord(entry)) continue
+    const id = str(entry.member_id)
+    const name = str(entry.name).trim()
+    const idType = str(entry.member_id_type)
+    if (!id || !name || (idType && idType !== 'open_id')) continue
+    members.push({ openId: id, name })
+  }
+  return members
 }
