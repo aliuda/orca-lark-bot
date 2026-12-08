@@ -734,6 +734,8 @@ function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode 
             <Text size="xs" muted>
               可选：每个群一个 Orca 聊天。给这个群单独建一条自动化，用 --runs-in chat:&lt;CHAT_ID&gt;（来自 orca bot chats）固定到该聊天，合并依据推荐
               subject-from=body.conversation_key（同一会话连发的消息并进正在跑的那一轮）；复制它的 URL，在群白名单里写成 oc_xxx = &lt;这条 URL&gt;。
+              它的提示词在上面那段之后多了按群的约定（只接这个群；主人发“状态”时列出这个聊天里挂着话题的未关闭事项），执行前把命令里两处
+              &lt;群名&gt; 换成群名。
             </Text>
             <CodeView
               code={buildGroupAutomationCommand(snap.targetBot)}

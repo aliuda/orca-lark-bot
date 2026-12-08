@@ -466,6 +466,16 @@ test('setup wizard: checklist, ready-to-paste commands with the real plugin path
   assert.match(groupAutomation, /--bot MyBot/)
   assert.match(groupAutomation, /--on "webhook\.call subject-from=body\.conversation_key pick=/)
   assert.ok(view.find({ text: /合并依据推荐/ }))
+  // Both carry the Orca-side item rules; only the per-group one adds this group and 状态.
+  for (const command of [automation, groupAutomation]) {
+    assert.match(command, /orca bot item list --all --json/)
+    assert.match(command, /飞书话题：<conversation_key>/)
+  }
+  assert.equal(automation.includes('orca bot item list --here'), false)
+  assert.match(groupAutomation, /--name "Feishu Bot Bridge \(<群名>\)"/)
+  assert.match(groupAutomation, /只接飞书群「<群名>」/)
+  assert.match(groupAutomation, /orca bot item list --here/)
+  assert.ok(view.find({ text: /两处\s*<群名>/ }))
 
   // Not a URL: refused in the panel.
   await view.type({ label: '粘贴 Webhook URL' }, 'not-a-url')

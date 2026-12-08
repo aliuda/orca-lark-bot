@@ -19,7 +19,8 @@ import {
   AUTOMATION_PROMPT,
   AUTOMATION_TRIGGER,
   buildAutomationCommand,
-  buildGroupAutomationCommand
+  buildGroupAutomationCommand,
+  buildGroupAutomationPrompt
 } from './setup-guide'
 import type { OwnerPairingState } from './types'
 import * as main from './worker'
@@ -935,10 +936,67 @@ test('setup guide: the recommended automations stay within Orca limits (at most 
   assert.ok(command.includes('--runs-in new'))
   const group = buildGroupAutomationCommand('My Bot')
   assert.ok(group.includes("--bot 'My Bot'"))
+  assert.ok(group.includes('--name "Feishu Bot Bridge (<群名>)"'))
   assert.ok(group.includes("--runs-in 'chat:<CHAT_ID>'"))
   assert.ok(group.includes(`--on "${AUTOMATION_GROUP_TRIGGER}"`))
-  assert.ok(group.includes(`--prompt "${AUTOMATION_PROMPT}"`))
+  assert.ok(group.includes(`--prompt "${buildGroupAutomationPrompt()}"`))
   assert.ok(buildGroupAutomationCommand('MyBot', 'chat_123').includes('--runs-in chat:chat_123'))
+  const named = buildGroupAutomationCommand('MyBot', 'chat_123', '研发群')
+  assert.ok(named.includes('--name "Feishu Bot Bridge (研发群)"'))
+  assert.ok(named.includes(`--prompt "${buildGroupAutomationPrompt('研发群')}"`))
+  assert.ok(named.includes('只接飞书群「研发群」'))
+  assert.equal(named.includes('<群名>'), false)
+  // A group name is user text: it is shell-escaped in both the name and the prompt.
+  const odd = buildGroupAutomationCommand('MyBot', 'chat_123', 'a"$b')
+  assert.ok(odd.includes('--name "Feishu Bot Bridge (a\\"\\$b)"'), odd)
+  assert.ok(odd.includes('只接飞书群「a\\"\\$b」'), odd)
+})
+
+test('setup guide: the shipped prompt carries the Orca-side item rules, and the per-group prompt adds this group and 状态', () => {
+  // Rules every automation needs, including the default --runs-in new one where each run is a
+  // fresh conversation: the item is found again through its description's first line.
+  for (const rule of [
+    'orca bot item add',
+    '事项描述第一行（飞书话题：<conversation_key>）',
+    'orca bot item link 挂上 thread_link',
+    '每一轮都可能是新会话',
+    'orca bot item list --all --json 按描述第一行的 conversation_key 找到事项',
+    '找不到就当新请求重新判断',
+    'orca bot item comment 记成事项评论',
+    'needs-you 时记完改回 in-progress',
+    '两边同时问',
+    'orca bot item set --status needs-you 带同样的问题和选项',
+    'orca bot item done',
+    'orca bot item cancel',
+    'snooze',
+    'orca bot item set --status planned',
+    'orca bot item set --status in-progress',
+    '从事项描述第一行取 conversation_key，用 lark_bridge_notify 推送并更新事项卡'
+  ]) {
+    assert.ok(AUTOMATION_PROMPT.includes(rule), rule)
+  }
+  // done / cancel / snooze / reopen map to the item commands in that order.
+  assert.match(
+    AUTOMATION_PROMPT,
+    /done \/ cancel \/ snooze \/ reopen[^。]*orca bot item done[^。]*orca bot item cancel[^。]*--status planned[^。]*--status in-progress/
+  )
+  // Per-group only: the default automation has no fixed group or chat.
+  assert.equal(AUTOMATION_PROMPT.includes('--here'), false)
+  assert.equal(AUTOMATION_PROMPT.includes('只接飞书群'), false)
+
+  const groupPrompt = buildGroupAutomationPrompt()
+  assert.ok(groupPrompt.startsWith(AUTOMATION_PROMPT))
+  for (const rule of ['只接飞书群「<群名>」', '固定在这个群对应的 Orca 聊天里运行', '“状态”', 'orca bot item list --here', "lark_bridge_complete(request_id, 列表, 'inline')"]) {
+    assert.ok(groupPrompt.includes(rule), rule)
+  }
+  assert.ok(buildGroupAutomationPrompt('研发群').includes('只接飞书群「研发群」'))
+
+  // Orca documents no --prompt cap; stay below 2,800 characters, a size Orca is known to accept,
+  // and keep both prompts free of characters a double-quoted shell argument would change.
+  for (const prompt of [AUTOMATION_PROMPT, groupPrompt]) {
+    assert.ok([...prompt].length < 2800, `prompt is ${[...prompt].length} characters`)
+    assert.equal(/["`$\\]/.test(prompt), false)
+  }
 })
 
 test('step 6: presses are tied to their card message and chat; a failed dispatch reopens the question / clears the pending note', async () => {
