@@ -2,6 +2,8 @@
 
 将飞书 / Lark 企业自建应用机器人通过**官方 WebSocket 长连接（免公网域名）**桥接到你本机的 **Orca Bot**。
 
+> 群里怎么用（快答还是开话题建事项、话题里能做什么、怎么新加一个群）：见使用指南 [docs/group-workbench.md](docs/group-workbench.md)。
+
 | 连接状态与 Owner 认主配对 | 基础配置与最近飞书请求流 |
 | :---: | :---: |
 | ![Lark Bot Bridge status and owner pairing](docs/screenshot-status.png) | ![Lark Bot Bridge settings and recent requests](docs/screenshot-settings-requests.png) |
@@ -230,6 +232,8 @@ Bot 未通过 MCP 回调完成/失败时，桥接会在 **`requestTimeoutSec`** 
 ---
 
 ## 4. 群聊事项：快答还是开话题（设计第 2 版）
+
+> 本节是技术说明。面向使用者的操作步骤（话题里每个动作对应事项的什么变化、新加一个群、推荐的群自动化提示词）见 [docs/group-workbench.md](docs/group-workbench.md)。
 
 在白名单群里 `@机器人`，和在 Orca 里发起聊天是同一件事：由 Bot 判断快答还是建事项跟进，话题就是事项在群里的侧边栏，事项仍以 Orca 为准。
 
