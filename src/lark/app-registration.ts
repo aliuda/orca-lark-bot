@@ -38,7 +38,9 @@ export const REQUIRED_TENANT_EVENTS: readonly string[] = ['im.message.receive_v1
 
 /**
  * Extra scopes for group items: `im:message.group_msg` (thread stickiness: the Owner's replies in a
- * bot-opened thread without @bot) and `im:chat:readonly` (group names for `chat_name` / discovery).
+ * bot-opened thread without @bot; reading group messages for quoted context, `[Recent group chat]`
+ * and `lark_bridge_chat_history`) and `im:chat:readonly` (group names for `chat_name` / discovery,
+ * member display names for transcript labels).
  */
 export const GROUP_ITEM_TENANT_SCOPES: readonly string[] = ['im:message.group_msg', 'im:chat:readonly']
 /** Card button callbacks (decision cards, item card buttons), received over the long connection. */

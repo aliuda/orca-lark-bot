@@ -979,7 +979,7 @@ export class BridgeWorkerController {
       scopes: [...GROUP_ITEM_TENANT_SCOPES],
       callbacks: [...GROUP_ITEM_CALLBACKS],
       manualSteps: [
-        '开发者后台 → 你的应用 → 权限管理：开通 im:message.group_msg（获取群组中所有消息，敏感权限；用于话题粘性）和 im:chat:readonly（获取群组信息；用于群名）。',
+        '开发者后台 → 你的应用 → 权限管理：开通 im:message.group_msg（获取群组中所有消息，敏感权限；用于话题粘性、群里的引用消息和最近群聊上下文）和 im:chat:readonly（获取群组信息；用于群名和发言人名字）。',
         '事件与回调 → 回调配置：订阅方式选「使用长连接接收回调」，添加回调「卡片回传交互」card.action.trigger（决策卡和事项卡按钮要用）。',
         '版本管理与发布：创建新版本并发布；企业开启了审核时需要管理员通过。',
         '回到 Lark Bot 面板点 Reconnect，让长连接按新配置重连。'

@@ -27,6 +27,7 @@ import {
   Stack,
   Switch,
   Text,
+  Textarea,
   type OrcaNode,
   type PanelContext
 } from 'orca'
@@ -39,9 +40,13 @@ import {
 } from './setup-guide'
 import {
   isGroupReplyMode,
+  MAX_GROUP_RECENT_CONTEXT_MESSAGES,
+  parseRecentContextOverrides,
+  validateGroupRecentContextMessages,
   validateRequestTimeoutSec,
   type AppRegistrationSnapshot,
   type BridgeSnapshot,
+  type FeishuSignals,
   type ConnectionState,
   type RequestSummary
 } from './types'
@@ -58,6 +63,9 @@ const appIdDraftAtom = atom('appIdDraft', '')
 const webhookDraftAtom = atom('webhookDraft', '')
 const targetBotDraftAtom = atom('targetBotDraft', '')
 const timeoutDraftAtom = atom('timeoutDraft', '')
+const recentDraftAtom = atom('recentContextDraft', '')
+/** Per-group overrides being edited; null until the first snapshot fills it. */
+const recentOverridesDraftAtom = atom<string | null>(null)
 const wizardWebhookDraftAtom = atom('wizardWebhookDraft', '')
 /** `finishedAt` of the one-click result the user dismissed, so its callout stays hidden. */
 const registrationDismissedAtom = atom<number | null>(null)
@@ -73,6 +81,12 @@ function syncDraftsFromSnapshot(snap: BridgeSnapshot): void {
   }
   if (!read(timeoutDraftAtom) && snap.requestTimeoutSec) {
     set(timeoutDraftAtom, String(snap.requestTimeoutSec))
+  }
+  if (!read(recentDraftAtom) && typeof snap.groupRecentContextMessages === 'number') {
+    set(recentDraftAtom, String(snap.groupRecentContextMessages))
+  }
+  if (read(recentOverridesDraftAtom) === null && typeof snap.groupRecentContextOverrides === 'string') {
+    set(recentOverridesDraftAtom, snap.groupRecentContextOverrides)
   }
 }
 
@@ -160,6 +174,43 @@ async function handleSaveQuickConfig(): Promise<void> {
     set(noticeAtom, {
       tone: 'success',
       text: '基础配置已保存到插件设置，凭证就绪后将自动连接。'
+    })
+  })
+}
+
+/** Saves the recent-group-chat count and the per-group overrides (validated here and in the worker). */
+async function handleSaveRecentContext(): Promise<void> {
+  const checked = validateGroupRecentContextMessages(read(recentDraftAtom).trim())
+  if (!checked.ok) {
+    set(noticeAtom, {
+      tone: 'warning',
+      text: `最近群聊条数需为 0–${MAX_GROUP_RECENT_CONTEXT_MESSAGES} 之间的整数（0 表示关闭，默认 40）。`
+    })
+    return
+  }
+  const overrides = read(recentOverridesDraftAtom) ?? ''
+  const { invalid } = parseRecentContextOverrides(overrides)
+  if (invalid.length > 0) {
+    set(noticeAtom, {
+      tone: 'warning',
+      text: `按群设置每行写成 oc_xxx = 条数（0–${MAX_GROUP_RECENT_CONTEXT_MESSAGES}），这一行不对：${invalid[0]}`
+    })
+    return
+  }
+  await runAction('recentContext', async () => {
+    const snap = await plugin.request('bridge.updateSettings', {
+      groupRecentContextMessages: checked.value,
+      groupRecentContextOverrides: overrides
+    })
+    set(snapshotAtom, snap)
+    set(recentDraftAtom, String(snap.groupRecentContextMessages))
+    set(recentOverridesDraftAtom, snap.groupRecentContextOverrides)
+    set(noticeAtom, {
+      tone: 'success',
+      text:
+        checked.value === 0
+          ? '已关闭最近群聊上下文（按群设置里写了条数的群仍会附上）。'
+          : `群聊请求会附上触发消息之前最近 ${checked.value} 条群聊。`
     })
   })
 }
@@ -491,6 +542,21 @@ function signalBadge(at: number | undefined, yes: string, no: string): OrcaNode 
   return <Badge tone={at ? 'success' : 'neutral'}>{at ? yes : no}</Badge>
 }
 
+const RECENT_CHAT_ERROR_LABELS: Record<NonNullable<FeishuSignals['recentChatError']>, string> = {
+  permission: '缺少权限',
+  not_in_chat: '机器人不在群里',
+  timeout: '读取超时',
+  unsupported: '连接不支持',
+  error: '读取失败'
+}
+
+/** Latest outcome wins: a success after an earlier failure reads as working again. */
+function latestOutcomeBadge(okAt: number | undefined, errorAt: number | undefined, okText: string, errorText: string): OrcaNode {
+  if (okAt && (!errorAt || okAt >= errorAt)) return signalBadge(okAt, okText, '')
+  if (errorAt) return <Badge tone="warning">{errorText}</Badge>
+  return signalBadge(undefined, '', '未读取')
+}
+
 function renderScopeHelper(helper: ScopeHelper): OrcaNode {
   return (
     <Callout tone="accent" icon="link" title="补开权限与卡片回调">
@@ -617,6 +683,30 @@ function renderGroupsCard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
             : signals.chatNameErrorAt
               ? <Badge tone="warning">读取失败</Badge>
               : signalBadge(undefined, '', '未读取')}
+        </Row>
+        <Row justify="between" align="center">
+          <Text size="sm" muted>
+            最近群聊上下文（im:message.group_msg）
+          </Text>
+          {latestOutcomeBadge(
+            signals.recentChatReadAt,
+            signals.recentChatErrorAt,
+            '可读取',
+            RECENT_CHAT_ERROR_LABELS[signals.recentChatError ?? 'error']
+          )}
+        </Row>
+        {signals.recentChatError === 'permission' &&
+        signals.recentChatErrorAt &&
+        (!signals.recentChatReadAt || signals.recentChatErrorAt > signals.recentChatReadAt) ? (
+          <Text size="xs" muted>
+            最近一次读取群聊被飞书拒绝：请求里只附了一行说明。给应用开通 im:message.group_msg 并发布新版本（「生成补配置链接」可一次补齐）。
+          </Text>
+        ) : null}
+        <Row justify="between" align="center">
+          <Text size="sm" muted>
+            发言人名字（im:chat:readonly）
+          </Text>
+          {latestOutcomeBadge(signals.memberNamesReadAt, signals.memberNamesErrorAt, '可读取', '读取失败，显示 User N')}
         </Row>
         <Row gap="xs">
           <Button size="sm" variant="outline" icon="link" disabled={busy !== null} onPress={() => void handleScopeHelper()}>
@@ -935,6 +1025,28 @@ export default function LarkBotPanel() {
           </Text>
           <Text size="xs" muted>
             群聊「引用消息」上下文同样依赖 <Code>im:message.group_msg</Code>：仅开通 @ 消息权限时，引用内容降级为一行提示；私聊引用与合并转发不受影响。
+          </Text>
+          <Input
+            label="最近群聊上下文（条，0 表示关闭）"
+            placeholder="40"
+            value={read(recentDraftAtom)}
+            onChange={(val) => set(recentDraftAtom, val)}
+          />
+          <Textarea
+            label="按群设置（可选，每行 oc_xxx = 条数）"
+            placeholder={'oc_xxxx = 20\noc_yyyy = 0'}
+            rows={3}
+            value={read(recentOverridesDraftAtom) ?? ''}
+            disabled={busy !== null}
+            onChange={(val) => set(recentOverridesDraftAtom, val)}
+          />
+          <Row gap="xs">
+            <Button size="sm" variant="outline" disabled={busy !== null} onPress={() => void handleSaveRecentContext()}>
+              保存最近群聊设置
+            </Button>
+          </Row>
+          <Text size="xs" muted>
+            Owner 在白名单群（或话题）里触发 Bot 时，插件现拉触发消息之前最近 N 条群聊（不含触发消息本身，不限时间；在话题里只拉这个话题），作为 <Code>[Recent group chat]</Code> 参考区块附在请求里，Bot 不够时可用 <Code>lark_bridge_chat_history</Code> 往前翻。每条最多 500 字、整块最多 8000 字（超出先丢最老的）；读不到时只附一行说明，不耽误派发。群聊内容不缓存、不落盘。需要 <Code>im:message.group_msg</Code>；发言人显示飞书名字需要 <Code>im:chat:readonly</Code>，读不到时显示 User N。
           </Text>
         </Stack>
       </Card>

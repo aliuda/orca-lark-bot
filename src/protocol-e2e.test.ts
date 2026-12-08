@@ -226,7 +226,8 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
         'lark_bridge_notify',
         'lark_bridge_open_thread',
         'lark_bridge_item_card',
-        'lark_bridge_ask'
+        'lark_bridge_ask',
+        'lark_bridge_chat_history'
       ]
     )
     const notifyResult = responses.find((r) => r.id === 5)?.result as {
