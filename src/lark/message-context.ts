@@ -491,7 +491,9 @@ export async function fetchChatHistory(transport: LarkTransport, query: HistoryQ
   const limit = Math.max(1, Math.min(RECENT_LIMITS.maxMessages, Math.floor(query.limit)))
   const collected: LarkMessageItem[] = []
   const seen = new Set<string>()
-  const endTimeSec = query.beforeMs !== undefined ? Math.floor(query.beforeMs / 1000) : undefined
+  // Server-side narrowing for the chat container only: Feishu ignores time ranges for threads.
+  const endTimeSec =
+    query.beforeMs !== undefined && query.container.type === 'chat' ? Math.floor(query.beforeMs / 1000) : undefined
   let pageToken: string | undefined
   let more = false
   for (let page = 0; page < RECENT_LIMITS.maxPages; page++) {

@@ -214,23 +214,28 @@ export function parseRawMessageItems(rawItems: unknown): LarkMessageItem[] {
  * Query string of `GET /open-apis/im/v1/messages` (newest first). `end_time` is sent for the chat
  * container only: Feishu does not support time ranges for `thread`.
  */
-export function buildHistoryQuery(params: {
+export function historyQueryParams(params: {
   container: LarkHistoryContainer
   pageSize: number
   pageToken?: string
   endTimeSec?: number
-}): string {
-  const query = new URLSearchParams({
+}): Record<string, string> {
+  const query: Record<string, string> = {
     container_id_type: params.container.type,
     container_id: params.container.type === 'chat' ? params.container.chatId : params.container.threadId,
     sort_type: 'ByCreateTimeDesc',
     page_size: String(Math.max(1, Math.min(50, Math.floor(params.pageSize))))
-  })
-  if (params.container.type === 'chat' && params.endTimeSec !== undefined && Number.isFinite(params.endTimeSec)) {
-    query.set('end_time', String(Math.floor(params.endTimeSec)))
   }
-  if (params.pageToken) query.set('page_token', params.pageToken)
-  return query.toString()
+  if (params.container.type === 'chat' && params.endTimeSec !== undefined && Number.isFinite(params.endTimeSec)) {
+    query.end_time = String(Math.floor(params.endTimeSec))
+  }
+  if (params.pageToken) query.page_token = params.pageToken
+  return query
+}
+
+/** `historyQueryParams` as a query string. */
+export function buildHistoryQuery(params: Parameters<typeof historyQueryParams>[0]): string {
+  return new URLSearchParams(historyQueryParams(params)).toString()
 }
 
 /** Normalizes `data.items` of `GET /open-apis/im/v1/chats/:chat_id/members` (open_id members only). */

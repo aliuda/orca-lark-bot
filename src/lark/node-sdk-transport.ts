@@ -1,7 +1,7 @@
 import type { TransportMode } from '../types'
 import { CARD_ACTION_ERROR_RESPONSE, parseCardActionEvent } from './card-action'
 import { FeishuDirectTransport, type FeishuDirectTransportOptions } from './feishu-transport'
-import { buildHistoryQuery, describeMessageContent, parseChatMembers, parseRawMessageItems } from './message-content'
+import { describeMessageContent, historyQueryParams, parseChatMembers, parseRawMessageItems } from './message-content'
 import type {
   LarkCardActionHandler,
   LarkCardActionResponse,
@@ -459,7 +459,8 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     signal?.throwIfAborted()
     const res = await this.call<{ items?: unknown; has_more?: boolean; page_token?: string }>('im.message.list', {
       method: 'GET',
-      url: `/open-apis/im/v1/messages?${buildHistoryQuery(params)}`,
+      url: '/open-apis/im/v1/messages',
+      params: historyQueryParams(params),
       signal
     })
     const token = res.data?.page_token
