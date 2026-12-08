@@ -647,14 +647,20 @@ export const MEMBER_NAMES_UNAVAILABLE_NOTE = '(没读到群成员名字，部分
 
 /**
  * The `[Recent group chat]` block for the prompt. Rendered after the quoted / forwarded blocks with
- * the same labeler, so a person carries the same label everywhere. A failed lookup is one line.
+ * the same labeler, so a person carries the same label everywhere. A failed lookup is one line; no
+ * earlier messages means no block.
  */
 export function renderRecentChat(
   fetched: RecentChatFetch,
   labeler: SenderLabeler,
   opts: { namesUnavailable?: boolean } = {}
-): string {
-  if (!fetched.ok) return `${RECENT_HEADER}\n${recentChatFailureNote(fetched.reason)}`
+): string | undefined {
+  if (!fetched.ok) {
+    // A transport without history support (test doubles only) adds nothing.
+    return fetched.reason === 'unsupported' ? undefined : `${RECENT_HEADER}\n${recentChatFailureNote(fetched.reason)}`
+  }
+  // Nothing before the trigger: no block at all.
+  if (fetched.page.items.length === 0 && !fetched.page.hasMore) return undefined
   const rendered = renderChatHistory(fetched.page.items, labeler, {
     header: RECENT_HEADER,
     hasMore: fetched.page.hasMore,

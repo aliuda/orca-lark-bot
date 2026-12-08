@@ -196,9 +196,10 @@ export function parseRawMessageItems(rawItems: unknown): LarkMessageItem[] {
       senderType: raw.sender?.sender_type || undefined,
       upperMessageId: raw.upper_message_id || undefined,
       deleted: raw.deleted === true || undefined,
-      chatId: raw.chat_id || undefined,
-      threadId: raw.thread_id || undefined,
-      rootId: raw.root_id || undefined,
+      // Only present when Feishu sent them (merge_forward children carry none of these).
+      ...(raw.chat_id ? { chatId: raw.chat_id } : {}),
+      ...(raw.thread_id ? { threadId: raw.thread_id } : {}),
+      ...(raw.root_id ? { rootId: raw.root_id } : {}),
       mentions: (raw.mentions ?? []).map((m) => ({
         key: m.key ?? '',
         openId: typeof m.id === 'string' ? m.id : m.id?.open_id,

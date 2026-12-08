@@ -25,7 +25,15 @@ import {
   normalizeItemCardSpec,
   selectedIndexesFromForm
 } from './lark/item-cards'
-import { buildMessageContext, composePromptWithContext, CONTEXT_LIMITS } from './lark/message-context'
+import {
+  buildMessageContext,
+  composePromptWithContext,
+  CONTEXT_LIMITS,
+  fetchRecentChat,
+  renderRecentChat,
+  SenderLabeler,
+  type RecentChatFetch
+} from './lark/message-context'
 import type {
   LarkCardAction,
   LarkCardActionResponse,
@@ -45,6 +53,7 @@ import {
 import type { BridgeStore } from './store'
 import {
   maskFeishuId,
+  recentContextLimitFor,
   type AppRegistrationSnapshot,
   type BotRouteEntry,
   type BridgeRequestRecord,
@@ -75,6 +84,16 @@ const CHAT_NAME_RETRY_MS = 10 * 60 * 1000
 const CHAT_NAME_TIMEOUT_MS = 3_000
 /** A discovered (non-allowlisted) group is re-recorded at most this often. */
 const DISCOVERY_MIN_INTERVAL_MS = 60_000
+/** Group member display names (memory only) are re-read at most this often. */
+const MEMBER_NAMES_TTL_MS = 30 * 60 * 1000
+/** After a failed member-name lookup (usually a missing scope) the next try waits this long. */
+const MEMBER_NAMES_RETRY_MS = 10 * 60 * 1000
+/** Budget for one member-name lookup (all pages) before the context is rendered. */
+const MEMBER_NAMES_TIMEOUT_MS = 3_000
+/** Pages of 100 members read per group (larger groups: the rest fall back to mentions / `User N`). */
+const MEMBER_NAMES_MAX_PAGES = 10
+/** Groups whose member names are kept in memory. */
+const MEMBER_NAMES_MAX_GROUPS = 50
 
 const IDLE_REGISTRATION: AppRegistrationSnapshot = { state: 'idle' }
 const UNRESOLVED_SETUP: SetupSnapshot = { pluginDir: null, mcpBridgePath: null, pluginDirSource: 'unresolved' }
@@ -200,6 +219,10 @@ export class BridgeEngine {
   private readonly signals: FeishuSignals = {}
   /** chat_id -> last failed group-name lookup (backoff, memory only). */
   private readonly chatNameFailures = new Map<string, number>()
+  /** chat_id -> member display names by open_id (memory only, TTL; never message content). */
+  private readonly memberNames = new Map<string, { names: Map<string, string>; fetchedAt: number }>()
+  /** chat_id -> last failed member-name lookup (backoff, memory only). */
+  private readonly memberNameFailures = new Map<string, number>()
 
   constructor(options: BridgeEngineOptions) {
     this.store = options.store
@@ -337,6 +360,8 @@ export class BridgeEngine {
       requestTimeoutSec: settings.requestTimeoutSec,
       allowGroupPrefixWithoutMention: settings.allowGroupPrefixWithoutMention,
       groupReplyMode: settings.groupReplyMode,
+      groupRecentContextMessages: settings.groupRecentContextMessages,
+      groupRecentContextOverrides: settings.groupRecentContextOverrides,
       ownerPairing: {
         ...owner,
         ownerOpenId: maskFeishuId(owner.ownerOpenId),
@@ -694,6 +719,62 @@ export class BridgeEngine {
     }
   }
 
+  /**
+   * Display names of a group's members by open_id (`GET /open-apis/im/v1/chats/:chat_id/members`,
+   * needs `im:chat:readonly`), kept in memory for `MEMBER_NAMES_TTL_MS`. Failures back off; the
+   * caller then labels unknown senders `User N` (`failed` tells it to say so).
+   */
+  private async lookupMemberNames(chatId: string): Promise<{ names?: Map<string, string>; failed: boolean }> {
+    const now = this.now()
+    const cached = this.memberNames.get(chatId)
+    if (cached && now - cached.fetchedAt < MEMBER_NAMES_TTL_MS) return { names: cached.names, failed: false }
+    const failedAt = this.memberNameFailures.get(chatId)
+    if (failedAt !== undefined && now - failedAt < MEMBER_NAMES_RETRY_MS) return { names: cached?.names, failed: !cached }
+    const transport = this.getTransport()
+    if (!transport?.listChatMembers) return { names: cached?.names, failed: false }
+    const signal = AbortSignal.timeout(MEMBER_NAMES_TIMEOUT_MS)
+    try {
+      const names = new Map<string, string>()
+      let pageToken: string | undefined
+      for (let page = 0; page < MEMBER_NAMES_MAX_PAGES; page++) {
+        const res = await transport.listChatMembers({ chatId, pageSize: 100, pageToken }, signal)
+        for (const member of res.members) names.set(member.openId, member.name)
+        if (!res.hasMore || !res.pageToken) break
+        pageToken = res.pageToken
+      }
+      this.memberNames.delete(chatId)
+      this.memberNames.set(chatId, { names, fetchedAt: now })
+      while (this.memberNames.size > MEMBER_NAMES_MAX_GROUPS) {
+        this.memberNames.delete(this.memberNames.keys().next().value!)
+      }
+      this.memberNameFailures.delete(chatId)
+      this.signals.memberNamesReadAt = now
+      return { names, failed: false }
+    } catch (err) {
+      this.memberNameFailures.set(chatId, now)
+      this.signals.memberNamesErrorAt = now
+      this.log(
+        `group member names lookup failed, senders fall back to User N (needs im:chat:readonly): ${redactId(errText(err), chatId)}`
+      )
+      return { names: cached?.names, failed: !cached }
+    }
+  }
+
+  /** Panel signal + log line for one recent-chat lookup (no chat / thread ids in the log). */
+  private noteRecentChat(fetched: RecentChatFetch, msg: LarkIncomingMessage): void {
+    const now = this.now()
+    if (fetched.ok) {
+      this.signals.recentChatReadAt = now
+      return
+    }
+    if (fetched.reason === 'unsupported') return
+    this.signals.recentChatErrorAt = now
+    this.signals.recentChatError = fetched.reason
+    this.log(
+      `recent group chat lookup failed (${fetched.reason}) for ${msg.messageId}: ${redactId(redactId(fetched.message, msg.chatId), msg.threadId)}`
+    )
+  }
+
   /** Reads missing / stale names of allowlisted groups for the panel (sequential, best-effort). */
   async refreshAllowedGroupNames(): Promise<void> {
     await this.store.load()
@@ -752,6 +833,7 @@ export class BridgeEngine {
       rawText: msg.text,
       promptText: decision.promptText,
       targetBot,
+      messageCreatedAt: msg.createTimeMs,
       status: 'received',
       // Group requests in `owner-dm` mode are answered privately in the Owner DM.
       ownerDm,
@@ -831,13 +913,25 @@ export class BridgeEngine {
         }
       })
 
-      // Best-effort quoted-parent / merge_forward context (bounded; never blocks dispatch).
-      const context = await buildMessageContext({
-        transport,
-        msg,
+      // Best-effort context (bounded; never blocks dispatch): the group's recent chat (fetched live,
+      // in parallel), then quoted-parent / merge_forward. One labeler for every block: group members
+      // by display name, the Owner as `Owner`, this app as `Bot`, the rest `User N`.
+      const settings = this.getSettings()
+      const isGroup = msg.chatType === 'group'
+      const recentLimit = isGroup ? recentContextLimitFor(settings, msg.chatId) : 0
+      const recentFetch = recentLimit > 0 ? fetchRecentChat({ transport, msg, limit: recentLimit }) : undefined
+      const members = isGroup ? await this.lookupMemberNames(msg.chatId) : undefined
+      const labeler = new SenderLabeler({
         ownerOpenId: this.store.getOwnerState().ownerOpenId,
-        log: this.log
+        botAppId: settings.appId,
+        names: members?.names
       })
+      const context = await buildMessageContext({ transport, msg, labeler, log: this.log })
+      if (recentFetch) {
+        const fetched = await recentFetch
+        this.noteRecentChat(fetched, msg)
+        context.recent = renderRecentChat(fetched, labeler, { namesUnavailable: members?.failed })
+      }
       promptForBot = composePromptWithContext(plan.promptText, context, msg.messageType === 'merge_forward')
     }
 

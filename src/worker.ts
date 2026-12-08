@@ -29,8 +29,12 @@ import type { ScopeHelper, SettingsPatch } from './protocol'
 import { appendAllowedChatId, findBotRouteByName, parseAllowedGroups, resolveBotRoutes } from './routes'
 import { BridgeStore, STORAGE_KEYS } from './store'
 import {
+  DEFAULT_GROUP_RECENT_CONTEXT_MESSAGES,
   DEFAULT_REQUEST_TIMEOUT_SEC,
   isGroupReplyMode,
+  MAX_GROUP_RECENT_CONTEXT_MESSAGES,
+  parseRecentContextOverrides,
+  validateGroupRecentContextMessages,
   MAX_REQUEST_TIMEOUT_SEC,
   MIN_REQUEST_TIMEOUT_SEC,
   validateRequestTimeoutSec,
@@ -135,7 +139,12 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
     ),
     autoConnect: readBoolean(raw, 'autoConnect', true),
     allowGroupPrefixWithoutMention: readBoolean(raw, 'allowGroupPrefixWithoutMention', false),
-    groupReplyMode: isGroupReplyMode(raw.groupReplyMode) ? raw.groupReplyMode : 'in-place'
+    groupReplyMode: isGroupReplyMode(raw.groupReplyMode) ? raw.groupReplyMode : 'in-place',
+    groupRecentContextMessages: Math.min(
+      MAX_GROUP_RECENT_CONTEXT_MESSAGES,
+      Math.max(0, Math.round(readNumber(raw, 'groupRecentContextMessages', DEFAULT_GROUP_RECENT_CONTEXT_MESSAGES)))
+    ),
+    groupRecentContextOverrides: readString(raw, 'groupRecentContextOverrides', '')
   }
 }
 
@@ -640,6 +649,23 @@ export class BridgeWorkerController {
     ) {
       throw new Error('allowGroupPrefixWithoutMention must be a boolean')
     }
+    let groupRecentContextMessages: number | undefined
+    if (patch.groupRecentContextMessages !== undefined) {
+      const checked = validateGroupRecentContextMessages(patch.groupRecentContextMessages)
+      if (!checked.ok) throw new Error(checked.error)
+      groupRecentContextMessages = checked.value
+    }
+    if (patch.groupRecentContextOverrides !== undefined) {
+      if (typeof patch.groupRecentContextOverrides !== 'string') {
+        throw new Error('groupRecentContextOverrides must be a string')
+      }
+      const { invalid } = parseRecentContextOverrides(patch.groupRecentContextOverrides)
+      if (invalid.length > 0) {
+        throw new Error(
+          `groupRecentContextOverrides: each line must be "oc_xxx = <0-${MAX_GROUP_RECENT_CONTEXT_MESSAGES}>" (bad line: ${invalid[0].slice(0, 60)})`
+        )
+      }
+    }
     this.updatingSettingsFromPanel = true
     try {
       for (const key of keys) {
@@ -656,6 +682,12 @@ export class BridgeWorkerController {
       }
       if (patch.allowGroupPrefixWithoutMention !== undefined) {
         await this.orca.settings.set('allowGroupPrefixWithoutMention', patch.allowGroupPrefixWithoutMention)
+      }
+      if (groupRecentContextMessages !== undefined) {
+        await this.orca.settings.set('groupRecentContextMessages', groupRecentContextMessages)
+      }
+      if (patch.groupRecentContextOverrides !== undefined) {
+        await this.orca.settings.set('groupRecentContextOverrides', patch.groupRecentContextOverrides)
       }
     } finally {
       this.updatingSettingsFromPanel = false

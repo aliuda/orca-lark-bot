@@ -20,6 +20,56 @@ export function validateRequestTimeoutSec(
   return { ok: true, value: num }
 }
 
+/** Default number of earlier group messages attached to a group request (`[Recent group chat]`). */
+export const DEFAULT_GROUP_RECENT_CONTEXT_MESSAGES = 40
+/** Upper bound of the setting (and of one `lark_bridge_chat_history` call). 0 turns the block off. */
+export const MAX_GROUP_RECENT_CONTEXT_MESSAGES = 100
+
+/** Validates `groupRecentContextMessages` (an integer in 0..100) from the panel / bridge.updateSettings. */
+export function validateGroupRecentContextMessages(
+  value: unknown
+): { ok: true; value: number } | { ok: false; error: string } {
+  const num = typeof value === 'string' && value.trim() !== '' ? Number(value.trim()) : value
+  if (typeof num !== 'number' || !Number.isInteger(num) || num < 0 || num > MAX_GROUP_RECENT_CONTEXT_MESSAGES) {
+    return {
+      ok: false,
+      error: `groupRecentContextMessages must be an integer between 0 and ${MAX_GROUP_RECENT_CONTEXT_MESSAGES} (0 turns it off)`
+    }
+  }
+  return { ok: true, value: num }
+}
+
+/**
+ * Per-group overrides of `groupRecentContextMessages`: one `oc_xxx = 20` per line (`0` turns the
+ * block off for that group); empty lines and `#` comments are ignored. `invalid` lists the lines
+ * that are neither, so the panel can refuse them.
+ */
+export function parseRecentContextOverrides(raw: string): { overrides: Map<string, number>; invalid: string[] } {
+  const overrides = new Map<string, number>()
+  const invalid: string[] = []
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#')) continue
+    const match = /^([^\s=,;#]+)\s*=\s*(\d+)$/.exec(line)
+    const count = match ? Number(match[2]) : NaN
+    if (!match || count > MAX_GROUP_RECENT_CONTEXT_MESSAGES) {
+      invalid.push(line)
+      continue
+    }
+    overrides.set(match[1], count)
+  }
+  return { overrides, invalid }
+}
+
+/** How many earlier messages to attach for a group: its override, else the global setting. */
+export function recentContextLimitFor(
+  settings: Pick<BridgeSettings, 'groupRecentContextMessages' | 'groupRecentContextOverrides'>,
+  chatId: string
+): number {
+  const override = parseRecentContextOverrides(settings.groupRecentContextOverrides ?? '').overrides.get(chatId)
+  return override ?? settings.groupRecentContextMessages
+}
+
 export type BridgeRequestStatus =
   | 'received'
   | 'dispatched'
@@ -83,6 +133,10 @@ export interface BridgeSettings {
   /** Owner may trigger `/<BotName>` in allowed groups without @bot (needs scope `im:message.group_msg`). */
   allowGroupPrefixWithoutMention: boolean
   groupReplyMode: GroupReplyMode
+  /** Earlier group messages attached to each group request (0 = off, max 100). */
+  groupRecentContextMessages: number
+  /** Per-group overrides, one `oc_xxx = 20` per line. */
+  groupRecentContextOverrides: string
 }
 
 export interface BotRouteEntry {
@@ -150,6 +204,8 @@ export interface BridgeRequestRecord {
   cardAction?: { action: CardActionKind; questionId?: string; optionLabels?: string[] }
   /** Group display name (or the fixed DM label) sent to the Bot as `chat_name`. */
   chatName?: string
+  /** Feishu create time of the triggering message (anchor of `lark_bridge_chat_history`). */
+  messageCreatedAt?: number
   createdAt: number
   updatedAt: number
   dispatchedAt?: number
@@ -401,6 +457,15 @@ export interface FeishuSignals {
   chatNameReadAt?: number
   /** Reading a group name failed (likely missing `im:chat:readonly`). */
   chatNameErrorAt?: number
+  /** Recent group chat was read (`im:message.group_msg` works for history). */
+  recentChatReadAt?: number
+  /** Reading recent group chat failed; `recentChatError` says why. */
+  recentChatErrorAt?: number
+  recentChatError?: 'permission' | 'not_in_chat' | 'timeout' | 'unsupported' | 'error'
+  /** Group member names were read (`im:chat:readonly` or `im:chat.members:read`). */
+  memberNamesReadAt?: number
+  /** Reading group member names failed (senders fall back to `User N`). */
+  memberNamesErrorAt?: number
 }
 
 export interface BridgeSnapshot {
@@ -416,6 +481,8 @@ export interface BridgeSnapshot {
   requestTimeoutSec: number
   allowGroupPrefixWithoutMention: boolean
   groupReplyMode: GroupReplyMode
+  groupRecentContextMessages: number
+  groupRecentContextOverrides: string
   ownerPairing: OwnerPairingState
   recentRequests: RequestSummary[]
   stats: BridgeStats

@@ -22,7 +22,9 @@ const SETTINGS: BridgeSettings = {
   requestTimeoutSec: 60,
   autoConnect: false,
   allowGroupPrefixWithoutMention: true,
-  groupReplyMode: 'in-place'
+  groupReplyMode: 'in-place',
+  groupRecentContextMessages: 40,
+  groupRecentContextOverrides: ''
 }
 
 const GROUP: ConversationBinding = {

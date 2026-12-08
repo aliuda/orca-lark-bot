@@ -41,6 +41,8 @@ function settings(overrides: Partial<BridgeSettings> = {}): BridgeSettings {
     autoConnect: true,
     allowGroupPrefixWithoutMention: true,
     groupReplyMode: 'owner-dm',
+    groupRecentContextMessages: 40,
+    groupRecentContextOverrides: '',
     ...overrides
   }
 }
