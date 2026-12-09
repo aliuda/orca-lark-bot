@@ -24,6 +24,8 @@ export type SettingsPatch = Partial<
     | 'requestTimeoutSec'
     | 'allowGroupPrefixWithoutMention'
     | 'groupReplyMode'
+    | 'groupRecentContextMessages'
+    | 'groupRecentContextOverrides'
   >
 >
 
@@ -53,7 +55,8 @@ declare module 'orca' {
     /**
      * Updates basic bridge settings from the sidebar panel.
      * `requestTimeoutSec` must be an integer in 5..3600, `groupReplyMode` one of `in-place` | `owner-dm`,
-     * `allowGroupPrefixWithoutMention` a boolean; anything else is rejected without persisting.
+     * `allowGroupPrefixWithoutMention` a boolean, `groupRecentContextMessages` an integer in 0..100,
+     * `groupRecentContextOverrides` lines of `oc_xxx = <0-100>`; anything else is rejected without persisting.
      */
     'bridge.updateSettings': {
       input: SettingsPatch

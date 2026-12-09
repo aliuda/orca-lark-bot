@@ -44,6 +44,35 @@ export interface LarkMessageItem {
   upperMessageId?: string
   deleted?: boolean
   mentions?: LarkMention[]
+  /** Chat the message belongs to (never shown to the Bot; used to verify history cursors). */
+  chatId?: string
+  /** Thread the message belongs to (a thread root and its replies all carry it). */
+  threadId?: string
+  /** Root of the reply tree (for a thread reply: the thread's root message). */
+  rootId?: string
+}
+
+/** Container of `GET /open-apis/im/v1/messages`: a chat's main timeline, or one thread. */
+export type LarkHistoryContainer = { type: 'chat'; chatId: string } | { type: 'thread'; threadId: string }
+
+/** One page of chat history, newest first (`sort_type=ByCreateTimeDesc`). */
+export interface LarkMessagePage {
+  items: LarkMessageItem[]
+  hasMore: boolean
+  /** Opaque Feishu page token (may encode the chat; never handed to the Bot). */
+  pageToken?: string
+}
+
+/** A human group member (`GET /open-apis/im/v1/chats/:chat_id/members`; bots are not returned). */
+export interface LarkChatMember {
+  openId: string
+  name: string
+}
+
+export interface LarkChatMemberPage {
+  members: LarkChatMember[]
+  hasMore: boolean
+  pageToken?: string
 }
 
 /** Destination for a fresh (non-reply) message: a chat_id or a user's open_id. */
@@ -162,6 +191,25 @@ export interface LarkTransport {
    * broader). Resolves `undefined` when the group has no name; throws on API / permission errors.
    */
   getChatName?(chatId: string, signal?: AbortSignal): Promise<string | undefined>
+  /**
+   * One page of `GET /open-apis/im/v1/messages`, newest first. `chat` returns a normal group's main
+   * timeline (a thread shows up only as its root message); `thread` returns one thread. Needs
+   * `im:message` plus `im:message.group_msg` for groups; throws on API / permission errors.
+   * `endTimeSec` (inclusive, seconds) is honoured by `chat` only: Feishu ignores time ranges for
+   * `thread`, so callers filter by time themselves.
+   */
+  listMessages?(
+    params: { container: LarkHistoryContainer; pageSize: number; pageToken?: string; endTimeSec?: number },
+    signal?: AbortSignal
+  ): Promise<LarkMessagePage>
+  /**
+   * One page of `GET /open-apis/im/v1/chats/:chat_id/members` (open_id + display name; needs
+   * `im:chat:readonly`, `im:chat` or `im:chat.members:read`). Throws on API / permission errors.
+   */
+  listChatMembers?(
+    params: { chatId: string; pageSize: number; pageToken?: string },
+    signal?: AbortSignal
+  ): Promise<LarkChatMemberPage>
   /** `POST /open-apis/im/v1/messages?receive_id_type=...` with an interactive card. */
   sendCard(params: {
     target: LarkReceiveTarget

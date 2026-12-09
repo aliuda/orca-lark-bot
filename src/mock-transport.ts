@@ -2,9 +2,13 @@ import type {
   LarkCardAction,
   LarkCardActionHandler,
   LarkCardActionResponse,
+  LarkChatMember,
+  LarkChatMemberPage,
+  LarkHistoryContainer,
   LarkIncomingMessage,
   LarkMessageHandler,
   LarkMessageItem,
+  LarkMessagePage,
   LarkReceiveTarget,
   LarkReplyResult,
   LarkStatusHandler,
@@ -79,6 +83,19 @@ export class MockLarkTransport implements LarkTransport {
   readonly getChatNameCalls: string[] = []
   /** When false, `replyCard` with `replyInThread` returns no `threadId` (thread id not reported). */
   reportThreadIds = true
+  /**
+   * Scripted chat history for `listMessages`, keyed by `chat:<chat_id>` or `thread:<thread_id>`
+   * (any order; served newest first). An `Error` value is thrown; a missing key serves no messages.
+   */
+  readonly chatHistory = new Map<string, LarkMessageItem[] | Error>()
+  readonly listMessagesCalls: Array<{ container: LarkHistoryContainer; pageSize: number; pageToken?: string; endTimeSec?: number }> = []
+  /** Delay before `listMessages` answers (honours the abort signal), to exercise deadlines. */
+  listMessagesDelayMs = 0
+  /** Scripted members for `listChatMembers` keyed by chat_id; an `Error` value is thrown, missing serves none. */
+  readonly chatMembers = new Map<string, LarkChatMember[] | Error>()
+  readonly listChatMembersCalls: string[] = []
+  /** Page size the mock really uses for members (Feishu may return fewer than asked). */
+  memberPageSize = 100
 
   private onMessage?: LarkMessageHandler
   private onStatus?: LarkStatusHandler
@@ -232,6 +249,52 @@ export class MockLarkTransport implements LarkTransport {
     if (scripted instanceof Error) throw scripted
     if (!scripted) throw new Error(`Simulated getMessage 404 for ${messageId}`)
     return structuredClone(scripted)
+  }
+
+  async listMessages(
+    params: { container: LarkHistoryContainer; pageSize: number; pageToken?: string; endTimeSec?: number },
+    signal?: AbortSignal
+  ): Promise<LarkMessagePage> {
+    this.listMessagesCalls.push(structuredClone(params))
+    if (this.listMessagesDelayMs > 0) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, this.listMessagesDelayMs)
+        signal?.addEventListener('abort', () => {
+          clearTimeout(timer)
+          reject(new Error('aborted'))
+        })
+      })
+    }
+    signal?.throwIfAborted()
+    const key = params.container.type === 'chat' ? `chat:${params.container.chatId}` : `thread:${params.container.threadId}`
+    const scripted = this.chatHistory.get(key)
+    if (scripted instanceof Error) throw scripted
+    let items = [...(scripted ?? [])].sort((a, b) => b.createTimeMs - a.createTimeMs)
+    // Like Feishu: the inclusive second-granular end_time applies to the chat container only.
+    if (params.container.type === 'chat' && params.endTimeSec !== undefined) {
+      const endMs = params.endTimeSec * 1000 + 999
+      items = items.filter((i) => i.createTimeMs <= endMs)
+    }
+    const offset = params.pageToken ? Number(params.pageToken.replace(/^page:/, '')) : 0
+    const size = Math.max(1, Math.min(50, params.pageSize))
+    const page = items.slice(offset, offset + size)
+    const hasMore = offset + size < items.length
+    return { items: structuredClone(page), hasMore, pageToken: hasMore ? `page:${offset + size}` : undefined }
+  }
+
+  async listChatMembers(params: { chatId: string; pageSize: number; pageToken?: string }): Promise<LarkChatMemberPage> {
+    this.listChatMembersCalls.push(params.chatId)
+    const scripted = this.chatMembers.get(params.chatId)
+    if (scripted instanceof Error) throw scripted
+    const all = scripted ?? []
+    const offset = params.pageToken ? Number(params.pageToken.replace(/^page:/, '')) : 0
+    const size = Math.max(1, Math.min(this.memberPageSize, params.pageSize))
+    const hasMore = offset + size < all.length
+    return {
+      members: structuredClone(all.slice(offset, offset + size)),
+      hasMore,
+      pageToken: hasMore ? `page:${offset + size}` : undefined
+    }
   }
 
   async sendCard(params: {

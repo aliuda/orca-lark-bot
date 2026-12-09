@@ -29,8 +29,12 @@ import type { ScopeHelper, SettingsPatch } from './protocol'
 import { appendAllowedChatId, findBotRouteByName, parseAllowedGroups, resolveBotRoutes } from './routes'
 import { BridgeStore, STORAGE_KEYS } from './store'
 import {
+  DEFAULT_GROUP_RECENT_CONTEXT_MESSAGES,
   DEFAULT_REQUEST_TIMEOUT_SEC,
   isGroupReplyMode,
+  MAX_GROUP_RECENT_CONTEXT_MESSAGES,
+  parseRecentContextOverrides,
+  validateGroupRecentContextMessages,
   MAX_REQUEST_TIMEOUT_SEC,
   MIN_REQUEST_TIMEOUT_SEC,
   validateRequestTimeoutSec,
@@ -135,7 +139,12 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
     ),
     autoConnect: readBoolean(raw, 'autoConnect', true),
     allowGroupPrefixWithoutMention: readBoolean(raw, 'allowGroupPrefixWithoutMention', false),
-    groupReplyMode: isGroupReplyMode(raw.groupReplyMode) ? raw.groupReplyMode : 'in-place'
+    groupReplyMode: isGroupReplyMode(raw.groupReplyMode) ? raw.groupReplyMode : 'in-place',
+    groupRecentContextMessages: Math.min(
+      MAX_GROUP_RECENT_CONTEXT_MESSAGES,
+      Math.max(0, Math.round(readNumber(raw, 'groupRecentContextMessages', DEFAULT_GROUP_RECENT_CONTEXT_MESSAGES)))
+    ),
+    groupRecentContextOverrides: readString(raw, 'groupRecentContextOverrides', '')
   }
 }
 
@@ -474,7 +483,8 @@ export class BridgeWorkerController {
       onNotify: (input) => this.engine.handleBotNotify(input),
       onOpenThread: (input) => this.engine.handleBotOpenThread(input),
       onItemCard: (input) => this.engine.handleBotItemCard(input),
-      onAsk: (input) => this.engine.handleBotAsk(input)
+      onAsk: (input) => this.engine.handleBotAsk(input),
+      onChatHistory: (input) => this.engine.handleBotChatHistory(input)
     }
     const server = new LocalCallbackServer({
       port: this.settings.callbackPort,
@@ -640,6 +650,23 @@ export class BridgeWorkerController {
     ) {
       throw new Error('allowGroupPrefixWithoutMention must be a boolean')
     }
+    let groupRecentContextMessages: number | undefined
+    if (patch.groupRecentContextMessages !== undefined) {
+      const checked = validateGroupRecentContextMessages(patch.groupRecentContextMessages)
+      if (!checked.ok) throw new Error(checked.error)
+      groupRecentContextMessages = checked.value
+    }
+    if (patch.groupRecentContextOverrides !== undefined) {
+      if (typeof patch.groupRecentContextOverrides !== 'string') {
+        throw new Error('groupRecentContextOverrides must be a string')
+      }
+      const { invalid } = parseRecentContextOverrides(patch.groupRecentContextOverrides)
+      if (invalid.length > 0) {
+        throw new Error(
+          `groupRecentContextOverrides: each line must be "oc_xxx = <0-${MAX_GROUP_RECENT_CONTEXT_MESSAGES}>" (bad line: ${invalid[0].slice(0, 60)})`
+        )
+      }
+    }
     this.updatingSettingsFromPanel = true
     try {
       for (const key of keys) {
@@ -656,6 +683,12 @@ export class BridgeWorkerController {
       }
       if (patch.allowGroupPrefixWithoutMention !== undefined) {
         await this.orca.settings.set('allowGroupPrefixWithoutMention', patch.allowGroupPrefixWithoutMention)
+      }
+      if (groupRecentContextMessages !== undefined) {
+        await this.orca.settings.set('groupRecentContextMessages', groupRecentContextMessages)
+      }
+      if (patch.groupRecentContextOverrides !== undefined) {
+        await this.orca.settings.set('groupRecentContextOverrides', patch.groupRecentContextOverrides)
       }
     } finally {
       this.updatingSettingsFromPanel = false
@@ -946,7 +979,7 @@ export class BridgeWorkerController {
       scopes: [...GROUP_ITEM_TENANT_SCOPES],
       callbacks: [...GROUP_ITEM_CALLBACKS],
       manualSteps: [
-        '开发者后台 → 你的应用 → 权限管理：开通 im:message.group_msg（获取群组中所有消息，敏感权限；用于话题粘性）和 im:chat:readonly（获取群组信息；用于群名）。',
+        '开发者后台 → 你的应用 → 权限管理：开通 im:message.group_msg（获取群组中所有消息，敏感权限；用于话题粘性、群里的引用消息和最近群聊上下文）和 im:chat:readonly（获取群组信息；用于群名和发言人名字）。',
         '事件与回调 → 回调配置：订阅方式选「使用长连接接收回调」，添加回调「卡片回传交互」card.action.trigger（决策卡和事项卡按钮要用）。',
         '版本管理与发布：创建新版本并发布；企业开启了审核时需要管理员通过。',
         '回到 Lark Bot 面板点 Reconnect，让长连接按新配置重连。'

@@ -130,6 +130,24 @@
         ]
       },
       {
+        "key": "groupRecentContextMessages",
+        "title": "Recent Group Chat Context (messages)",
+        "description": "How many earlier messages of the group (or thread) are attached to each Owner request in an allowed group as [Recent group chat] reference context (fetched live, never stored; senders shown by display name). 0 turns it off. Needs the Feishu scope im:message.group_msg; member names need im:chat:readonly.",
+        "type": "integer",
+        "default": 40,
+        "minimum": 0,
+        "maximum": 100
+      },
+      {
+        "key": "groupRecentContextOverrides",
+        "title": "Recent Group Chat Context per Group",
+        "description": "Optional per-group overrides, one 'oc_xxx = <count>' per line (0 turns it off for that group). Groups not listed use the count above.",
+        "type": "string",
+        "default": "",
+        "multiline": true,
+        "placeholder": "oc_xxxx = 20\noc_yyyy = 0"
+      },
+      {
         "key": "transportMode",
         "title": "Feishu Transport Mode",
         "description": "Use @larksuiteoapi/node-sdk when installed or the built-in zero-dependency WebSocket client.",

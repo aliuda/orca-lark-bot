@@ -43,6 +43,8 @@ function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
     requestTimeoutSec: 600,
     allowGroupPrefixWithoutMention: false,
     groupReplyMode: 'in-place',
+    groupRecentContextMessages: 40,
+    groupRecentContextOverrides: '',
     ownerPairing: {},
     recentRequests: [],
     stats: {
