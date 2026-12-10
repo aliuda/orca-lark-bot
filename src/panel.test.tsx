@@ -1,5 +1,6 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
+import { resolveBotRoutes } from './routes'
 import { buildMcpToolCommand } from './setup-guide'
 import type { SettingsPatch } from './protocol'
 import type { BridgeSnapshot } from './types'
@@ -1176,5 +1177,50 @@ test('PR-UX2: the base-config Target Orca Bot draft follows a default swapped in
   await view.type({ label: 'Target Orca Bot' }, 'Mine', { replace: true })
   await view.post('bridge.snapshot', { ...state, targetBot: 'Other' })
   assert.equal(view.valueOf({ label: 'Target Orca Bot' }), 'Mine')
+  assert.deepEqual(view.errors, [])
+})
+
+test('one compact JSON botRoutes line with several issues of the same kind mounts without duplicate keys', async () => {
+  const { issues } = resolveBotRoutes({ targetBot: 'MyBot', webhookUrl: 'https://hooks.orca.test/x', botRoutes: '{"ayuta":"","Rotta":""}' })
+  assert.equal(issues.length, 2)
+  assert.equal(`${issues[0].line}-${issues[0].kind}`, `${issues[1].line}-${issues[1].kind}`, 'same line and kind')
+  view = await mount(panel, { host: mockHost({ requests: { 'bridge.getSnapshot': () => makeSnapshot({ routeIssues: issues }) } }) })
+  const callout = view.find({ type: 'Callout', text: /botRoutes 有 2 行需要处理/ })
+  assert.ok(callout)
+  assert.match(callout.text, /ayuta/)
+  assert.match(callout.text, /Rotta/)
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+})
+
+test('group override rows: an invalid URL reads ⚠ 地址无效 even with an older verification', async () => {
+  const state = makeSnapshot({
+    allowedGroups: [
+      { chatId: 'oc_bad', ownWebhook: true, webhookUrlPreview: 'configured', webhookInvalid: true, verifiedAt: '2026-12-10T08:00:00.000Z' },
+      { chatId: 'oc_ok', ownWebhook: true, webhookUrlPreview: 'https://hooks.orca.test/…', verifiedAt: '2026-12-10T08:00:00.000Z' },
+      { chatId: 'oc_new', ownWebhook: true, webhookUrlPreview: 'https://hooks.orca.test/…' }
+    ]
+  })
+  view = await mount(panel, { host: mockHost({ requests: { 'bridge.getSnapshot': () => state } }) })
+  const rows = view.find({ type: 'Table', label: 'Bot 路由' })!.props.rows as Array<{ key: string; cells: Record<string, unknown> }>
+  assert.deepEqual(
+    rows.filter((r) => r.key.startsWith('group:')).map((r) => [r.key, r.cells.status]),
+    [['group:oc_bad', '⚠ 地址无效'], ['group:oc_ok', '✓ 已验证'], ['group:oc_new', '○ 待验证']]
+  )
+  assert.deepEqual(view.errors, [])
+})
+
+test('one-click success without a creator account points to 配置 → Owner 认主 and jumps there', async () => {
+  const state = makeSnapshot({
+    appId: 'cli_created_app',
+    hasAppSecret: true,
+    registration: { state: 'succeeded', appId: 'cli_created_app', brand: 'feishu', ownerPrebound: false, finishedAt: 1_795_666_950_000 }
+  })
+  view = await mount(panel, { host: mockHost({ requests: { 'bridge.getSnapshot': () => state } }) })
+  assert.ok(view.find({ text: /请到「配置 → Owner 认主」点「生成配对码」/ }))
+  assert.equal(view.find({ text: /下方「生成配对码」/ }), null)
+  await view.press({ type: 'Button', text: '前往配置认主' })
+  assert.equal(view.valueOf({ type: 'Tabs', label: 'Lark Bot' }), 'settings')
+  assert.ok(view.find({ type: 'Button', text: '生成配对码' }))
   assert.deepEqual(view.errors, [])
 })

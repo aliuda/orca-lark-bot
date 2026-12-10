@@ -1,5 +1,6 @@
 import { assert, test } from 'orca/testing'
 import {
+  parseAllowedGroups,
   isValidBotName,
   maskRouteLine,
   planRemoveRoute,
@@ -235,4 +236,16 @@ test('a short credential pasted without = is never echoed, not even as a plain-l
     [4, 'missing_eq', '（未解析行）']
   ])
   for (const secret of ['ab12', 'cd34', 'admin', 'hunter2', '4321']) assert.equal(JSON.stringify(issues).includes(secret), false, secret)
+})
+
+test('allowedChatIds: a webhook URL missing its = is never taken as a chat_id', () => {
+  const groups = parseAllowedGroups(
+    ['oc_alpha https://hooks.orca.dev/secret-token', 'https://hooks.orca.dev/hook?token=secret-token', 'oc_beta, ftp://x.test/secret-token', 'oc_gamma = https://hooks.orca.dev/gamma'].join('\n')
+  )
+  assert.deepEqual(groups, [
+    { chatId: 'oc_alpha' },
+    { chatId: 'oc_beta' },
+    { chatId: 'oc_gamma', webhookUrl: 'https://hooks.orca.dev/gamma' }
+  ])
+  assert.equal(JSON.stringify(groups).includes('secret-token'), false)
 })

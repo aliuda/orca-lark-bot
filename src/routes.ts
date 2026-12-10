@@ -469,6 +469,11 @@ export interface AllowedGroupEntry {
  * a pair, so query strings in the URL are kept. Later lines win for a repeated chat_id; a plain id
  * never drops a URL given for the same group on another line.
  */
+/** `https://…` and other `scheme://` tokens: a webhook pasted without `=` is never a chat_id. */
+function looksLikeUrl(token: string): boolean {
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(token)
+}
+
 export function parseAllowedGroups(raw: string): AllowedGroupEntry[] {
   const byId = new Map<string, AllowedGroupEntry>()
   for (const rawLine of raw.split(/\r?\n/)) {
@@ -479,13 +484,14 @@ export function parseAllowedGroups(raw: string): AllowedGroupEntry[] {
       const chatId = line.slice(0, eq).trim()
       const webhookUrl = line.slice(eq + 1).trim()
       // A pair needs exactly one chat_id on the left; anything else is not a valid entry.
-      if (!chatId || /[\s,;]/.test(chatId)) continue
+      if (!chatId || /[\s,;]/.test(chatId) || looksLikeUrl(chatId)) continue
       byId.set(chatId, webhookUrl ? { chatId, webhookUrl } : { chatId, webhookUrl: byId.get(chatId)?.webhookUrl })
       continue
     }
     for (const token of line.split(/[\s,;]+/)) {
       const chatId = token.trim()
-      if (!chatId) continue
+      // A URL here is a webhook missing its `=`: skip it so it is never shown or used as a chat_id.
+      if (!chatId || looksLikeUrl(chatId)) continue
       if (!byId.has(chatId)) byId.set(chatId, { chatId })
     }
   }

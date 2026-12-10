@@ -1,9 +1,10 @@
 // PR-UX2: in-panel route editor RPCs and the Owner-DM self-check card, through the real worker.
-import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
+import { afterEach, assert, hostError, mockHost, mount, mountWorker, test } from 'orca/testing'
 import type { BotDispatchOptions, BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
 import { dmRouteRevision, ownerPairingRevision, routeFingerprint } from './bridge-engine'
 import type { LarkIncomingMessage } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
+import * as panel from './panel'
 import { BridgeStore, MAX_ROUTE_VERIFICATIONS, STORAGE_KEYS, type KeyValueStorage } from './store'
 import * as main from './worker'
 import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
@@ -498,4 +499,149 @@ test('fingerprinted records without an app scope count only through a binding of
   const rotta = (snap: { routes: Array<{ name: string; verifiedAt?: string }> }) => snap.routes.find((r) => r.name === 'Rotta')?.verifiedAt
   assert.equal(rotta(await worker.request('bridge.getSnapshot')), new Date(T0 - 7_200_000).toISOString())
   assert.equal(rotta(await worker.request('bridge.updateSettings', { appId: 'cli_other_app' })), undefined)
+})
+
+test('a webhook URL pasted into allowedChatIds without = never reaches the snapshot or the 配置 tab', async () => {
+  const { worker } = await setup({ settings: { allowedChatIds: 'oc_alpha https://hooks.orca.dev/secret-token' } })
+  const snap = await worker.request('bridge.getSnapshot')
+  assert.deepEqual(snap.allowedChatIds, ['oc_alpha'])
+  assert.deepEqual(snap.allowedGroups?.map((g) => [g.chatId, g.ownWebhook]), [['oc_alpha', false]])
+  assert.equal(JSON.stringify(snap).includes('secret-token'), false)
+
+  const view = await mount(panel, { host: mockHost({ requests: { 'bridge.getSnapshot': () => snap } }) })
+  try {
+    await view.select({ type: 'Tabs', label: 'Lark Bot' }, 'settings')
+    assert.ok(view.find({ type: 'ListItem', text: /oc_alpha/ }))
+    assert.equal(JSON.stringify(view.tree()).includes('secret-token'), false)
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await view.unmount()
+  }
+})
+
+test('a failed first read of the route index never lets a later write erase persisted entries', async () => {
+  const persisted = [{ key: 'kept', verifiedAt: '2026-12-10T08:00:00.000Z', botName: 'anna' }]
+  const data = new Map<string, unknown>([[STORAGE_KEYS.routeVerified, persisted]])
+  let failReads = 1
+  const storage: KeyValueStorage = {
+    get: async (key) => {
+      if (key === STORAGE_KEYS.routeVerified && failReads > 0) {
+        failReads--
+        throw new Error('storage busy')
+      }
+      return data.has(key) ? (structuredClone(data.get(key)) as never) : null
+    },
+    set: async (key, value) => void data.set(key, structuredClone(value)),
+    delete: async (key) => void data.delete(key)
+  }
+  const store = new BridgeStore(storage)
+  await store.load()
+  assert.deepEqual(store.listRouteVerifications(), [], 'unread: nothing shown yet, startup not failed')
+
+  // The read fails again: the write is refused instead of overwriting the unread key.
+  failReads = 1
+  await assert.rejects(store.recordRouteVerification({ key: 'new', verifiedAt: '2026-12-10T09:00:00.000Z' }), /storage busy/)
+  assert.deepEqual(data.get(STORAGE_KEYS.routeVerified), persisted)
+
+  // Once the key reads, the write merges into what was persisted.
+  await store.recordRouteVerification({ key: 'new', verifiedAt: '2026-12-10T09:00:00.000Z' })
+  assert.deepEqual(data.get(STORAGE_KEYS.routeVerified), [{ key: 'new', verifiedAt: '2026-12-10T09:00:00.000Z' }, ...persisted])
+  assert.deepEqual(store.listRouteVerifications().map((e) => e.key), ['new', 'kept'])
+})
+
+const ROTTA_BINDING = {
+  conversationKey: 'conv_bound',
+  tenantAppScope: 'https://open.feishu.cn|cli_routes|rotta',
+  chatId: OWNER_DM,
+  chatType: 'p2p',
+  threadOrRootId: 'dm',
+  targetBot: 'Rotta',
+  lastRequestId: 'req_bound',
+  lastMessageId: 'om_req_bound',
+  createdAt: T0 - 7_200_000,
+  updatedAt: T0 - 7_200_000
+}
+
+function legacyRotta(requestId: string, extra: Record<string, unknown> = {}) {
+  return {
+    ...LEGACY_DELIVERED,
+    requestId,
+    messageId: `om_${requestId}`,
+    conversationKey: 'conv_bound',
+    targetBot: 'Rotta',
+    routeRevision: routeFingerprint('Rotta', url('rotta')),
+    updatedAt: T0 - 7_200_000,
+    postedAt: T0 - 7_200_000,
+    ...extra
+  }
+}
+
+test('startup backfills attributable pre-index deliveries, so history eviction keeps the route verified', async () => {
+  const { worker, controller, host } = await setup({
+    storage: {
+      [STORAGE_KEYS.bindings]: [ROTTA_BINDING],
+      [STORAGE_KEYS.requests]: [legacyRotta('req_bound')]
+    }
+  })
+  const verifiedAt = new Date(T0 - 7_200_000).toISOString()
+  const index = host.data().storage[STORAGE_KEYS.routeVerified] as Array<{ verifiedAt: string; botName?: string }>
+  assert.deepEqual(index.map((e) => [e.verifiedAt, e.botName]), [[verifiedAt, 'Rotta']])
+
+  for (let i = 0; i < 201; i++) {
+    const at = T0 + i
+    await controller.store.saveRequest({
+      requestId: `ntf_${i}`,
+      kind: 'notify',
+      messageId: `om_ntf_${i}`,
+      chatId: OWNER_DM,
+      chatType: 'p2p',
+      conversationKey: 'conv_bound',
+      senderOpenId: '',
+      rawText: '',
+      promptText: `推送 ${i}`,
+      targetBot: 'Rotta',
+      status: 'posted',
+      outcome: 'completed',
+      progressHistory: [],
+      createdAt: at,
+      updatedAt: at,
+      postedAt: at,
+      deadlineAt: at
+    })
+  }
+  assert.equal(controller.store.getRequest('req_bound'), undefined, 'the legacy delivery was evicted')
+  const snap = await worker.request('bridge.getSnapshot')
+  assert.equal(snap.routes.find((r) => r.name === 'Rotta')?.verifiedAt, verifiedAt)
+})
+
+test('a legacy private owner-dm group reply keeps its route verified only under the current Owner pairing', async () => {
+  const ownerDm = { openId: OWNER, pairingRevision: ownerPairingRevision(APP, PAIRED_OWNER) }
+  const { worker } = await setup({
+    botRoutes: `Rotta=${url('rotta')}\nayuta=${url('ayuta')}`,
+    storage: {
+      [STORAGE_KEYS.requests]: [
+        // Private replies to group requests have no public conversation binding.
+        legacyRotta('req_owner_dm', { chatId: 'oc_group', chatType: 'group', conversationKey: 'conv_reply_handle', ownerDm }),
+        legacyRotta('req_old_pairing', {
+          chatId: 'oc_group',
+          chatType: 'group',
+          conversationKey: 'conv_reply_handle_2',
+          targetBot: 'ayuta',
+          routeRevision: routeFingerprint('ayuta', url('ayuta')),
+          ownerDm: { openId: OWNER, pairingRevision: 'revision-of-an-earlier-pairing' }
+        })
+      ]
+    }
+  })
+  const snap = await worker.request('bridge.getSnapshot')
+  assert.equal(snap.routes.find((r) => r.name === 'Rotta')?.verifiedAt, new Date(T0 - 7_200_000).toISOString())
+  assert.equal(snap.routes.find((r) => r.name === 'ayuta')?.verifiedAt, undefined, 'unprovable scope never counts')
+})
+
+test('a group override with a non-HTTP(S) URL is flagged invalid', async () => {
+  const { worker } = await setup({ settings: { allowedChatIds: 'oc_bad = ftp://x.test/hook\noc_good = https://hooks.orca.test/good' } })
+  const snap = await worker.request('bridge.getSnapshot')
+  const byId = Object.fromEntries((snap.allowedGroups ?? []).map((g) => [g.chatId, g]))
+  assert.equal(byId.oc_bad.webhookInvalid, true)
+  assert.equal(byId.oc_good.webhookInvalid, undefined)
 })

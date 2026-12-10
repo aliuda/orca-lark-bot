@@ -569,6 +569,8 @@ export interface AllowedGroupSummary {
   webhookUrlPreview?: string
   /** Latest delivered completed reply through this group's own webhook (ISO time). */
   verifiedAt?: string
+  /** The group's own URL is set but is not an HTTP(S) address (dispatch will fail). */
+  webhookInvalid?: boolean
 }
 
 export interface ThreadSummary {

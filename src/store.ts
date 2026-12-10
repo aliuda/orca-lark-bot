@@ -46,6 +46,8 @@ export const MAX_THREAD_ENTRIES = 300
 export const MAX_QUESTION_ENTRIES = 200
 export const MAX_DISCOVERED_GROUPS = 20
 export const MAX_ROUTE_VERIFICATIONS = 64
+/** Marks a `bridge:route-verified:v1` read that failed at load (distinct from a missing key). */
+const ROUTE_VERIFIED_UNREAD = Symbol('route-verified-unread')
 const MAX_CHAT_NAMES = 200
 
 export interface ChatNameEntry {
@@ -128,6 +130,8 @@ export class BridgeStore {
   private dmProbeReceipt?: DmProbeReceipt
   /** Newest first, at most `MAX_ROUTE_VERIFICATIONS`. */
   private routeVerifications: RouteVerification[] = []
+  /** The index could not be read at load: re-read before any write so it is never overwritten unread. */
+  private routeVerificationsUnread = false
   private writeChain: Promise<unknown> = Promise.resolve()
 
   constructor(private readonly storage: KeyValueStorage) {
@@ -171,7 +175,7 @@ export class BridgeStore {
         this.storage.get(STORAGE_KEYS.discoveredGroups),
         this.storage.get(STORAGE_KEYS.chatNames),
         this.storage.get(STORAGE_KEYS.dmProbe).catch(() => null),
-        this.storage.get(STORAGE_KEYS.routeVerified).catch(() => null)
+        this.storage.get(STORAGE_KEYS.routeVerified).catch(() => ROUTE_VERIFIED_UNREAD)
       ])
 
     this.threadsMap.clear()
@@ -254,7 +258,9 @@ export class BridgeStore {
         verifiedAt: rawDmProbe.verifiedAt
       }
     }
-    this.routeVerifications = parseRouteVerifications(rawRouteVerified)
+    // A failed read only hides verification badges until it succeeds; it never fails startup.
+    this.routeVerificationsUnread = rawRouteVerified === ROUTE_VERIFIED_UNREAD
+    this.routeVerifications = this.routeVerificationsUnread ? [] : parseRouteVerifications(rawRouteVerified)
   }
 
   /**
@@ -326,21 +332,35 @@ export class BridgeStore {
     return this.routeVerifications.map((entry) => ({ ...entry }))
   }
 
-  /**
-   * Records a delivered reply for `entry.key`. An older time never replaces a newer one; the
-   * oldest entries are evicted past `MAX_ROUTE_VERIFICATIONS`. Durable first: a failed write
-   * leaves memory on the previous (still persisted) index.
-   */
+  /** Records one delivered reply (see `recordRouteVerifications`). */
   async recordRouteVerification(entry: RouteVerification): Promise<void> {
+    await this.recordRouteVerifications([entry])
+  }
+
+  /**
+   * Records delivered replies by `key`. An older time never replaces a newer one; the oldest
+   * entries are evicted past `MAX_ROUTE_VERIFICATIONS`; nothing is written when nothing changes.
+   * Durable first: a failed write leaves memory on the previous (still persisted) index. An index
+   * that could not be read at load is read again first, and a failed read refuses the write.
+   */
+  async recordRouteVerifications(entries: readonly RouteVerification[]): Promise<void> {
     await this.enqueue(async () => {
       await this.load()
-      const at = Date.parse(entry.verifiedAt)
-      if (!Number.isFinite(at)) return
-      const existing = this.routeVerifications.find((e) => e.key === entry.key)
-      if (existing && Date.parse(existing.verifiedAt) >= at) return
-      const next = [{ ...entry }, ...this.routeVerifications.filter((e) => e.key !== entry.key)]
+      if (this.routeVerificationsUnread) {
+        this.routeVerifications = parseRouteVerifications(await this.storage.get(STORAGE_KEYS.routeVerified))
+        this.routeVerificationsUnread = false
+      }
+      const byKey = new Map(this.routeVerifications.map((e) => [e.key, e]))
+      for (const entry of entries) {
+        const at = Date.parse(entry.verifiedAt)
+        const existing = byKey.get(entry.key)
+        if (!entry.key || !Number.isFinite(at) || (existing && Date.parse(existing.verifiedAt) >= at)) continue
+        byKey.set(entry.key, { ...entry })
+      }
+      const next = Array.from(byKey.values())
         .sort((a, b) => Date.parse(b.verifiedAt) - Date.parse(a.verifiedAt))
         .slice(0, MAX_ROUTE_VERIFICATIONS)
+      if (JSON.stringify(next) === JSON.stringify(this.routeVerifications)) return
       await writeBoundedValue(this.storage, STORAGE_KEYS.routeVerified, next)
       this.routeVerifications = next
     })

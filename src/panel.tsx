@@ -586,7 +586,7 @@ function renderRegistrationResult(reg: AppRegistrationSnapshot, configured: bool
           <Text size="sm">
             {reg.ownerPrebound
               ? '已记下创建者的飞书账号：你第一次私聊机器人时，只有账号核对一致才会自动认主，其他账号不会被认主。'
-              : '没有拿到创建者账号，请用下方「生成配对码」，在私聊中发送 /pair <配对码> 认主。'}
+              : '没有拿到创建者账号，请到「配置 → Owner 认主」点「生成配对码」，在私聊中发送 /pair <配对码> 认主。'}
           </Text>
           <Text size="xs" muted>
             如果机器人收不到消息：在开发者后台确认「事件与回调」的订阅方式是「长连接」且已添加 im.message.receive_v1，或打开
@@ -594,7 +594,12 @@ function renderRegistrationResult(reg: AppRegistrationSnapshot, configured: bool
             一次补齐权限和事件；部分企业还需要管理员审核发布。
             {reg.consoleUrl ? <Link href={reg.consoleUrl}>打开开发者后台</Link> : null}
           </Text>
-          <Row gap="xs">
+          <Row gap="xs" wrap>
+            {reg.ownerPrebound ? null : (
+              <Button size="sm" icon="settings" onPress={() => set(activeTabAtom, 'settings')}>
+                前往配置认主
+              </Button>
+            )}
             <Button size="sm" variant="outline" onPress={() => handleDismissRegistration(reg.finishedAt)}>
               知道了
             </Button>
@@ -1383,7 +1388,7 @@ function routeRows(snap: BridgeSnapshot): TableRow[] {
         bot: `${group.name || group.chatId} → ${snap.targetBot}`,
         webhook: group.webhookUrlPreview ?? '已配置',
         source: `群 ${group.chatId} 独立`,
-        status: group.verifiedAt ? '✓ 已验证' : '○ 待验证'
+        status: group.webhookInvalid ? '⚠ 地址无效' : group.verifiedAt ? '✓ 已验证' : '○ 待验证'
       }
     })
   }
@@ -1532,8 +1537,9 @@ function renderRoutesCard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
       {issues.length > 0 ? (
         <Callout tone="warning" icon="warning" title={`botRoutes 有 ${issues.length} 行需要处理`}>
           <Stack gap="xs">
-            {issues.map((issue) => (
-              <Text key={`${issue.line}-${issue.kind}`} size="xs">
+            {issues.map((issue, index) => (
+              // One compact JSON line can carry several issues of the same kind: keys need the index.
+              <Text key={`${issue.line}-${issue.kind}-${index}`} size="xs">
                 第 {issue.line} 行 <Code>{issue.preview}</Code>：{issue.reason}
               </Text>
             ))}

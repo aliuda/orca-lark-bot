@@ -62,6 +62,7 @@ import type {
 import {
   botTagColor,
   findBotRouteByName,
+  isHttpWebhookUrl,
   maskWebhookUrl,
   parseAllowedGroups,
   resolveBotRoutes,
@@ -93,6 +94,7 @@ import {
   type ReplyHandleBinding,
   type ReplyMode,
   type RequestSummary,
+  type RouteVerification,
   type SelfCheckSnapshot,
   type SetupSnapshot,
   type ThreadBinding
@@ -439,6 +441,7 @@ export class BridgeEngine {
       }
     }
     await this.recoverOrphanedReceipts()
+    await this.backfillRouteVerifications()
     this.emitSnapshot()
   }
 
@@ -707,6 +710,7 @@ export class BridgeEngine {
         name: this.store.getChatName(g.chatId)?.name,
         ownWebhook: Boolean(g.webhookUrl),
         webhookUrlPreview: g.webhookUrl ? maskWebhookUrl(g.webhookUrl) : undefined,
+        webhookInvalid: g.webhookUrl && !isHttpWebhookUrl(g.webhookUrl) ? true : undefined,
         verifiedAt: verifiedFor(defaultRoute.name, g.webhookUrl)
       })),
       discoveredGroups: this.store.listDiscoveredGroups(),
@@ -735,8 +739,9 @@ export class BridgeEngine {
    */
   private verifiedRouteTimes(appScope: string): (routeRevision: string) => string | undefined {
     const retained = new Map<string, number>()
+    const current = this.currentRouteScope()
     for (const r of this.store.listAllRequests()) {
-      if (!r.routeRevision || !isDeliveredReply(r) || this.requestAppScope(r) !== appScope) continue
+      if (!r.routeRevision || !isDeliveredReply(r) || this.requestAppScope(r, current) !== appScope) continue
       const at = r.postedAt ?? r.updatedAt
       if (at > (retained.get(r.routeRevision) ?? -Infinity)) retained.set(r.routeRevision, at)
     }
@@ -747,26 +752,64 @@ export class BridgeEngine {
     }
   }
 
+  /** The current Feishu app and Owner pairing, against which legacy records are attributed. */
+  private currentRouteScope(): { appScope: string; pairingRevision?: string } {
+    const settings = this.getSettings()
+    return {
+      appScope: buildAppScope(settings.domain, settings.appId),
+      pairingRevision: ownerPairingRevision(settings, this.store.getOwnerState())
+    }
+  }
+
   /**
    * The Feishu app (`buildAppScope`) a request was accepted under. Records from before
-   * `routeAppScope` fall back to their conversation binding; unknown means "never counts".
+   * `routeAppScope` fall back to their conversation binding, or (private `owner-dm` group replies,
+   * which have no public binding) to an Owner pairing that provably is the current one, whose
+   * revision covers the app. Unknown means "never counts".
    */
-  private requestAppScope(record: BridgeRequestRecord): string | undefined {
+  private requestAppScope(
+    record: BridgeRequestRecord,
+    current: { appScope: string; pairingRevision?: string } = this.currentRouteScope()
+  ): string | undefined {
     if (record.routeAppScope) return record.routeAppScope
     // Binding scopes are `<domain>|<appId>` plus an optional `|<bot>`; neither part contains `|`.
     const scope = this.store.getBinding(record.conversationKey)?.tenantAppScope
-    return scope ? scope.split('|').slice(0, 2).join('|') : undefined
+    if (scope) return scope.split('|').slice(0, 2).join('|')
+    const pairing = record.ownerDm?.pairingRevision
+    return pairing && pairing === current.pairingRevision ? current.appScope : undefined
+  }
+
+  private routeVerificationOf(record: BridgeRequestRecord, appScope: string, routeRevision: string): RouteVerification {
+    return {
+      key: scopedRouteKey(appScope, routeRevision),
+      verifiedAt: new Date(record.postedAt ?? record.updatedAt).toISOString(),
+      botName: record.targetBot
+    }
   }
 
   /** Adds a delivered reply to the durable route index (scoped to the app it was accepted under). */
   private async recordRouteDelivery(record: BridgeRequestRecord): Promise<void> {
     const appScope = this.requestAppScope(record)
     if (!record.routeRevision || !appScope || !isDeliveredReply(record)) return
-    await this.store.recordRouteVerification({
-      key: scopedRouteKey(appScope, record.routeRevision),
-      verifiedAt: new Date(record.postedAt ?? record.updatedAt).toISOString(),
-      botName: record.targetBot
-    }).catch((err) => this.log(`route verification write failed for ${record.requestId}: ${errText(err)}`))
+    await this.store.recordRouteVerification(this.routeVerificationOf(record, appScope, record.routeRevision))
+      .catch((err) => this.log(`route verification write failed for ${record.requestId}: ${errText(err)}`))
+  }
+
+  /**
+   * Startup: copies delivered replies still in the request history that are attributable to the
+   * current app into the durable index (one write, only when something is new), so records from
+   * before the index existed keep verifying their route after history eviction.
+   */
+  private async backfillRouteVerifications(): Promise<void> {
+    const current = this.currentRouteScope()
+    const entries: RouteVerification[] = []
+    for (const r of this.store.listAllRequests()) {
+      if (!r.routeRevision || !isDeliveredReply(r) || this.requestAppScope(r, current) !== current.appScope) continue
+      entries.push(this.routeVerificationOf(r, current.appScope, r.routeRevision))
+    }
+    if (entries.length === 0) return
+    await this.store.recordRouteVerifications(entries)
+      .catch((err) => this.log(`route verification backfill failed: ${errText(err)}`))
   }
 
   /** The self-check of the current Owner pairing; one from a revoked or replaced pairing is dropped. */
