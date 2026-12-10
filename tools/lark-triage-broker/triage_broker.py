@@ -4,12 +4,12 @@
 Commands:
   init-shadow    create the 0700 tree, shadow-pilot.db, default rubric and broker.json
   configure-dsh  save the non-secret DSH settings and print the one-line Keychain command
-  health-check   synthetic positive/negative probe through Seatbelt + proxy + real DSH
+  health-check   synthetic positive/negative probe through Seatbelt + forwarder + real DSH
   drain          ingest inbox/{plugin,supervisor}, classify, retention (daemon or --once)
   status | shadow-report | doctor | selftest
 
 Never reads or prints a credential except the API key, which is fetched from the Keychain at
-classification time and handed to the sandboxed child only through its environment.
+classification time and handed only to the Broker's own trusted forwarder (never to the child).
 """
 
 import argparse
@@ -18,6 +18,7 @@ import fcntl
 import json
 import os
 import random
+import shlex
 import shutil
 import sqlite3
 import stat
@@ -37,11 +38,15 @@ import schema  # noqa: E402
 from dsh_classifier import read_json, read_text  # noqa: E402
 
 DEFAULT_ROOT = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "orca-lark-events")
+LAUNCH_LABEL = "com.orca.lark-triage-broker"
 LEAVES = ("plugin", "supervisor")
 BACKOFF_MIN_S = 1.0
 BACKOFF_MAX_S = 300.0
+# Beyond this, the daemon exits and lets launchd (QueueDirectories / StartInterval) wake it.
+IDLE_EXIT_S = 60.0
 LOG_MAX_BYTES = 5 * 1024 * 1024
 LOG_KEEP = 3
+BINDING_MAX_BYTES = 4096
 DEFAULT_CONFIG: Dict[str, Any] = {
     "role": "shadow",
     "notify": "off",
@@ -51,13 +56,62 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
+def launch_context() -> str:
+    """Where this process runs: the LaunchAgent (launchd sets XPC_SERVICE_NAME to the label) or an
+    interactive shell. Approval is valid only in the context that established it."""
+    return "launchagent" if os.environ.get("XPC_SERVICE_NAME") == LAUNCH_LABEL else "interactive"
+
+
 # ---------------------------------------------------------------------------------------------
-# Paths, config, logging
+# Paths: physical root, identity exclusions, parents-first no-follow tree
 # ---------------------------------------------------------------------------------------------
 
+def protected_dirs(home: str) -> List[str]:
+    return [os.path.join(home, p) for p in (".orca", ".orca-lark-bot-bridge", ".dsh", ".dsh-tui", ".lark-cli", ".ssh",
+                                            ".claude", ".codex", os.path.join("Library", "Keychains"))]
+
+
+def _identity(path: str) -> Optional[Tuple[int, int]]:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
+
+
+def resolve_root(root: str, home: Optional[str] = None) -> str:
+    """Physical root, validated BEFORE any mutation: the deepest existing ancestor is resolved with
+    realpath, and it and every parent must not be a protected tree by (st_dev, st_ino): case or
+    alias spellings on APFS cannot slip past. Components below it do not exist yet."""
+    h = home if home is not None else os.path.expanduser("~")
+    absolute = broker_db.guard_path(root, home=h)
+    parts = [p for p in absolute.split("/") if p]
+    existing = "/"
+    i = 0
+    for i, part in enumerate(parts):
+        nxt = os.path.join(existing, part)
+        if not os.path.lexists(nxt):
+            break
+        existing = nxt
+    else:
+        i = len(parts)
+    base = os.path.realpath(existing)
+    protected = [x for x in (_identity(p) for p in protected_dirs(h)) if x is not None]
+    cur = base
+    while True:
+        ident = _identity(cur)
+        if ident is not None and ident in protected:
+            raise broker_db.ShadowGuardError("refusing a root inside a protected tree")
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return os.path.join(base, *parts[i:]) if i < len(parts) else base
+
+
 class Paths:
-    def __init__(self, root: str) -> None:
-        self.root = broker_db.guard_path(root)
+    def __init__(self, root: str, home: Optional[str] = None) -> None:
+        self.root = resolve_root(root, home)
         self.staging = {leaf: os.path.join(self.root, "staging", leaf) for leaf in LEAVES}
         self.inbox = {leaf: os.path.join(self.root, "inbox", leaf) for leaf in LEAVES}
         self.rejected = os.path.join(self.root, "rejected")
@@ -68,10 +122,53 @@ class Paths:
         self.config = os.path.join(self.root, "broker.json")
         self.lock = os.path.join(self.root, "broker.lock")
         self.health = os.path.join(self.root, "health.json")
+        self.binding = os.path.join(self.root, "watch-binding.json")
 
     def dirs(self) -> List[str]:
-        return [self.root, *self.staging.values(), *self.inbox.values(), self.rejected, self.logs, self.run,
-                os.path.join(self.root, "staging"), os.path.join(self.root, "inbox")]
+        """Parents before children."""
+        return [self.root, os.path.join(self.root, "staging"), *self.staging.values(), os.path.join(self.root, "inbox"),
+                *self.inbox.values(), self.rejected, *(os.path.join(self.rejected, leaf) for leaf in LEAVES), self.logs,
+                self.run]
+
+
+def _real_dir(path: str) -> os.stat_result:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise SystemExit("unsafe directory (link, not a directory, or foreign owner)")
+    return st
+
+
+def ensure_tree(paths: Paths) -> Dict[str, Tuple[int, int]]:
+    """Creates the tree one level at a time, parents first. Every component is lstat-checked BEFORE
+    it is used as a parent or changed; nothing is ever followed through a link."""
+    parts = [p for p in paths.root.split("/") if p]
+    cur = "/"
+    for part in parts[:-1]:
+        cur = os.path.join(cur, part)
+        if not os.path.lexists(cur):
+            os.mkdir(cur, 0o700)
+        st = os.lstat(cur)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise SystemExit("unsafe ancestor directory")
+    ids: Dict[str, Tuple[int, int]] = {}
+    for d in paths.dirs():
+        try:
+            os.mkdir(d, 0o700)
+        except FileExistsError:
+            pass
+        st = _real_dir(d)
+        if stat.S_IMODE(st.st_mode) != 0o700:
+            os.chmod(d, 0o700, follow_symlinks=False)
+        ids[d] = (st.st_dev, st.st_ino)
+    return ids
+
+
+def tree_ids(paths: Paths) -> Dict[str, Tuple[int, int]]:
+    ids = {}
+    for d in paths.dirs():
+        st = _real_dir(d)
+        ids[d] = (st.st_dev, st.st_ino)
+    return ids
 
 
 def atomic_write(path: str, text: str, mode: int = 0o600) -> None:
@@ -125,7 +222,7 @@ class Log:
                     if os.path.exists(src):
                         os.replace(src, "%s.%d" % (self.path, i + 1))
                 os.replace(self.path, self.path + ".1")
-            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
         except OSError:
@@ -142,22 +239,17 @@ def init_shadow(root: str) -> Paths:
     paths = Paths(root)
     old = os.umask(0o077)
     try:
-        for d in paths.dirs():
-            os.makedirs(d, mode=0o700, exist_ok=True)
-            st = os.lstat(d)
-            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-                raise SystemExit("unsafe directory: %s" % d)
-            os.chmod(d, 0o700)
-        if not os.path.exists(paths.rubric):
+        ensure_tree(paths)
+        if not os.path.lexists(paths.rubric):
             shutil.copyfile(os.path.join(HERE, "triage-rubric.v1.md"), paths.rubric)
-        os.chmod(paths.rubric, 0o600)
-        if not os.path.exists(paths.config):
+        os.chmod(paths.rubric, 0o600, follow_symlinks=False)
+        if not os.path.lexists(paths.config):
             atomic_write(paths.config, json.dumps(DEFAULT_CONFIG, indent=2) + "\n")
         conn = broker_db.connect(paths.db)
         conn.close()
         for suffix in ("", "-wal", "-shm"):
             if os.path.exists(paths.db + suffix):
-                os.chmod(paths.db + suffix, 0o600)
+                os.chmod(paths.db + suffix, 0o600, follow_symlinks=False)
     finally:
         os.umask(old)
     return paths
@@ -170,6 +262,10 @@ def configure_dsh(root: str, base_url: str, model: str, effort: str, service: st
         raise SystemExit("run init-shadow first")
     proxy_mod.host_port_from_base_url(base_url)
     dc.render_patch(base_url, model, effort, "placeholder rubric")  # validates model/effort/url
+    try:
+        dc.validate_keychain_ids(service, account)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     cfg = load_config(paths)
     cfg["backend"] = "dsh"
     cfg["dsh"] = {"base_url": base_url, "model": model, "effort": effort, "keychain_service": service,
@@ -177,7 +273,46 @@ def configure_dsh(root: str, base_url: str, model: str, effort: str, service: st
     cfg["limits"] = {"hourly_launch_cap": int(hourly_cap), "daily_launch_cap": int(daily_cap)}
     atomic_write(paths.config, json.dumps(cfg, indent=2) + "\n")
     # `-w` as the last option makes `security` prompt for the value: it never touches argv or history.
-    return "security add-generic-password -U -s %s -a %s -w" % (service, account)
+    return "security add-generic-password -U -s %s -a %s -w" % (shlex.quote(service), shlex.quote(account))
+
+
+# ---------------------------------------------------------------------------------------------
+# Binding record written by the plugin (current app, epoch, privacy mode)
+# ---------------------------------------------------------------------------------------------
+
+def read_binding(path: str) -> Optional[Dict[str, Any]]:
+    """The plugin's ``watch-binding.json``, strictly validated; None when absent or unusable."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > BINDING_MAX_BYTES:
+            return None
+        raw = os.read(fd, BINDING_MAX_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        d = schema.strict_json_loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    keys = {"schema_version", "kind", "active", "app_id", "paired", "pairing_epoch", "watch_text_mode", "updated_at_ms"}
+    if not isinstance(d, dict) or set(d) != keys or d["schema_version"] != 1 or d["kind"] != "watch_binding":
+        return None
+    if not isinstance(d["active"], bool) or not isinstance(d["paired"], bool):
+        return None
+    if not isinstance(d["app_id"], str) or not schema.APP_ID_RE.match(d["app_id"]):
+        return None
+    if d["pairing_epoch"] is not None and not (isinstance(d["pairing_epoch"], str) and schema.EPOCH_RE.match(d["pairing_epoch"])):
+        return None
+    if d["paired"] and d["pairing_epoch"] is None:
+        return None
+    if d["watch_text_mode"] not in ("full", "metadata_only") or not isinstance(d["updated_at_ms"], int):
+        return None
+    return d
 
 
 # ---------------------------------------------------------------------------------------------
@@ -192,9 +327,14 @@ class Stuck:
 
     def bump(self, now: float) -> float:
         self.attempts += 1
-        delay = min(BACKOFF_MAX_S, BACKOFF_MIN_S * (2 ** (self.attempts - 1)))
+        # Exponent bounded BEFORE the power, so a file stuck for weeks never overflows.
+        delay = min(BACKOFF_MAX_S, BACKOFF_MIN_S * (2 ** min(self.attempts - 1, 16)))
         self.next_retry = now + delay
         return delay
+
+
+class DataError(Exception):
+    """A per-entry data failure: the entry is quarantined and the scan continues."""
 
 
 class Broker:
@@ -204,6 +344,7 @@ class Broker:
                  unlink: Callable[[str], None] = os.unlink, rename: Callable[[str, str], None] = os.rename,
                  echo: bool = False, auto_probe: bool = True) -> None:
         self.paths = Paths(root)
+        self.tree = tree_ids(self.paths)
         self.auto_probe = auto_probe
         self.now = now
         self.sleep = sleep
@@ -212,12 +353,17 @@ class Broker:
         self.log = Log(self.paths, echo)
         self.config = load_config(self.paths)
         self.conn = broker_db.connect(self.paths.db)
+        self.context = launch_context()
         self.stuck: Dict[str, Stuck] = {}
         self.classifier_factory = classifier_factory or self._default_classifier
         self.key_loader = key_loader or self._default_key
         self.stats: Dict[str, int] = {}
         self.sleeps: List[float] = []
-        self._fingerprint: Optional[str] = None
+        self.blocked_until_ms: Optional[int] = None
+        # Callers hold the instance lock (main): reap anything a dead Broker left behind.
+        recovered = dc.recover_orphans(self.paths.run)
+        if any(recovered.values()):
+            self.log("run_root_recovery", **recovered)
 
     def now_ms(self) -> int:
         return int(self.now() * 1000)
@@ -225,16 +371,26 @@ class Broker:
     def bump(self, key: str, n: int = 1) -> None:
         self.stats[key] = self.stats.get(key, 0) + n
 
+    def reopen_db(self) -> None:
+        try:
+            self.conn.close()
+        except sqlite3.Error:
+            pass
+        self.conn = broker_db.connect(self.paths.db)
+
     # -- classifier wiring ---------------------------------------------------------------------
     def rubric(self) -> str:
         with open(self.paths.rubric, encoding="utf-8") as fh:
             return fh.read()
 
+    def deny_paths(self) -> List[str]:
+        return dc.default_deny_paths(os.path.expanduser("~"), self.paths.root, self.paths.db)
+
     def _default_classifier(self, cfg: Dict[str, Any], rubric: str) -> dc.DshClassifier:
         return dc.DshClassifier(
             cfg["base_url"], model=cfg["model"], effort=cfg["effort"], rubric=rubric, run_parent=self.paths.run,
-            deny_paths=dc.default_deny_paths(os.path.expanduser("~"), self.paths.root, self.paths.db),
-            node_path=cfg.get("node", dc.DEFAULT_NODE), dsh_root=cfg.get("dsh_root", dc.DEFAULT_DSH_ROOT))
+            deny_paths=self.deny_paths(), node_path=cfg.get("node", dc.DEFAULT_NODE),
+            dsh_root=cfg.get("dsh_root", dc.DEFAULT_DSH_ROOT))
 
     @staticmethod
     def _default_key(cfg: Dict[str, Any]) -> str:
@@ -243,54 +399,81 @@ class Broker:
     def model_enabled(self) -> bool:
         return self.config.get("backend") == "dsh"
 
-    def current_fingerprint(self) -> Optional[str]:
-        cfg = self.config.get("dsh")
-        if not cfg:
-            return None
-        if self._fingerprint is None:
-            fp = dc.fingerprint(cfg.get("node", dc.DEFAULT_NODE), cfg.get("dsh_root", dc.DEFAULT_DSH_ROOT),
-                                cfg["base_url"], cfg["model"], cfg["effort"], self.rubric())
-            self._fingerprint = fp["fingerprint"]
-        return self._fingerprint
+    def approval_identity(self, rubric: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
+        """FRESH fingerprint (never cached): install snapshot, route, credential reference, the
+        generated policy, the rubric and the Broker's own code. Same paths as the classifier."""
+        cfg = self.config["dsh"]
+        node, dsh_root = cfg.get("node", dc.DEFAULT_NODE), cfg.get("dsh_root", dc.DEFAULT_DSH_ROOT)
+        snap = dc.install_snapshot(node, dsh_root)
+        policy = dc.build_sbpl(dc.POLICY_TEMPLATE_ROOT, 1, node, dsh_root, self.deny_paths(), check_root=False)
+        fp = dc.fingerprint(snap, cfg["base_url"], cfg["model"], cfg["effort"], self.rubric() if rubric is None else rubric,
+                            (cfg["keychain_service"], cfg["keychain_account"]), policy)
+        return fp, snap
 
-    def safe_fingerprint(self) -> Optional[str]:
+    def current_fingerprint(self) -> Optional[str]:
+        if not self.config.get("dsh"):
+            return None
         try:
-            return self.current_fingerprint()
+            return self.approval_identity()[0]
         except (OSError, ValueError, KeyError, dc.ClassifierError):
             return None
 
-    def check_fingerprint(self) -> bool:
-        """Green only while the recorded fingerprint matches; a mismatch flips health to failed."""
+    def approved_now(self) -> bool:
+        """Green, approved in THIS launch context, and the fresh fingerprint equals the approval."""
         if not self.model_enabled():
             broker_db.set_health(self.conn, {"mode": "no_model", "status": "green_local"})
             return True
         h = broker_db.health(self.conn)
-        fp = self.safe_fingerprint()
-        if h.get("status") == "green" and h.get("fingerprint") != fp:
+        if h.get("status") != "green":
+            return False
+        if h.get("context") != self.context:
+            return False
+        fp = self.current_fingerprint()
+        if fp is None or h.get("fingerprint") != fp:
             self.set_red("fingerprint_mismatch")
             self.log("health_red", reason="fingerprint_mismatch")
             return False
-        return h.get("status") == "green" and fp is not None
+        return True
 
     def set_red(self, reason: str) -> None:
         """Health failed: probe again after 15 min -> 30 min -> 1 h (cap)."""
         h = broker_db.health(self.conn)
         failures = int(h.get("probe_failures", 0)) + 1
-        delay_min = min(60, 15 * (2 ** (failures - 1)))
+        delay_min = min(60, 15 * (2 ** min(failures - 1, 2)))
         h.update({"status": "failed", "reason": reason, "checked_ms": self.now_ms(), "probe_failures": failures,
                   "next_probe_ms": self.now_ms() + delay_min * 60_000})
         broker_db.set_health(self.conn, h)
 
+    def current_binding(self) -> Optional[Dict[str, Any]]:
+        b = read_binding(self.paths.binding)
+        if b is None:
+            self.bump("binding_unavailable")
+        return b
+
+    def reconcile(self) -> Optional[str]:
+        """Applies the plugin's binding record; returns the current scope (None = hold work)."""
+        binding = self.current_binding()
+        counts = broker_db.reconcile_binding(self.conn, self.now_ms(), binding)
+        if any(counts.values()):
+            self.log("binding_reconciled", **counts)
+        return broker_db.current_scope_of(binding)
+
     # -- inbox ---------------------------------------------------------------------------------
+    def tree_intact(self) -> bool:
+        try:
+            return tree_ids(self.paths) == self.tree
+        except (OSError, SystemExit):
+            return False
+
     def reject(self, leaf: str, path: str, reason: str) -> bool:
         name = os.path.basename(path)
         safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in name)[:80]
         dest_dir = os.path.join(self.paths.rejected, leaf)
-        os.makedirs(dest_dir, mode=0o700, exist_ok=True)
         dest = os.path.join(dest_dir, "%d-%08x-%s" % (self.now_ms(), random.getrandbits(32), safe))
         try:
+            _real_dir(dest_dir)
             self.rename(path, dest)
-        except OSError:
+        except (OSError, SystemExit):
             self.mark_stuck(path)
             return False
         self.stuck.pop(path, None)
@@ -298,10 +481,10 @@ class Broker:
         self.log("rejected", leaf=leaf, reason=reason)
         return True
 
-    def mark_stuck(self, path: str) -> None:
-        st = self.stuck.get(path)
+    def mark_stuck(self, key: str) -> None:
+        st = self.stuck.get(key)
         if st is None:
-            st = self.stuck[path] = Stuck(self.now())
+            st = self.stuck[key] = Stuck(self.now())
             self.log("inbox_stuck", count=len(self.stuck))
         st.bump(self.now())
         self.write_health_file()
@@ -315,6 +498,36 @@ class Broker:
         except OSError:
             pass
 
+    def _read_entry(self, leaf: str, name: str) -> Optional[bytes]:
+        """Directory-relative, no-follow read. None = vanished; OSError = transient (retain)."""
+        dfd = os.open(self.paths.inbox[leaf], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+            except FileNotFoundError:
+                return None
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise DataError("not_regular")
+                if st.st_size > schema.MAX_INBOX_BYTES:
+                    raise DataError("too_large")
+                chunks = []
+                size = 0
+                while size <= schema.MAX_INBOX_BYTES:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    size += len(chunk)
+                if size > schema.MAX_INBOX_BYTES:
+                    raise DataError("too_large")
+                return b"".join(chunks)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(dfd)
+
     def process_entry(self, leaf: str, path: str) -> None:
         st = self.stuck.get(path)
         if st is not None and self.now() < st.next_retry:
@@ -324,6 +537,9 @@ class Broker:
             info = os.lstat(path)
         except FileNotFoundError:
             self.stuck.pop(path, None)
+            return
+        except OSError:
+            self.mark_stuck(path)
             return
         if not stat.S_ISREG(info.st_mode):
             self.reject(leaf, path, "not_regular")
@@ -338,21 +554,33 @@ class Broker:
             self.reject(leaf, path, "producer_not_enabled_in_p01")
             return
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-            with os.fdopen(fd, "rb") as fh:
-                raw = fh.read(schema.MAX_INBOX_BYTES + 1)
-            env = json.loads(raw.decode("utf-8"))
-            schema.validate_watch_envelope(env)
-        except (OSError, ValueError, UnicodeDecodeError, schema.EnvelopeError):
+            raw = self._read_entry(leaf, name)
+        except DataError as exc:
+            self.reject(leaf, path, str(exc))
+            return
+        except OSError:
+            # A transient read failure is NOT invalid content: keep the file and back off.
+            self.log("read_error_keep_file", leaf=leaf)
+            self.mark_stuck(path)
+            return
+        if raw is None:
+            self.stuck.pop(path, None)
+            return
+        try:
+            env = schema.parse_inbox_bytes(raw)
+        except schema.EnvelopeError:
             self.reject(leaf, path, "invalid_envelope")
             return
-        fp = self.safe_fingerprint() if self.model_enabled() else None
         try:
-            result = broker_db.admit_watch(self.conn, env, self.now_ms(), model_enabled=self.model_enabled(),
-                                           fingerprint=fp or "unavailable")
+            result = broker_db.admit_watch(self.conn, env, self.now_ms(), model_enabled=self.model_enabled())
+        except (sqlite3.IntegrityError, ValueError, UnicodeError, schema.EnvelopeError):
+            self.reject(leaf, path, "unadmittable")
+            return
         except (sqlite3.Error, OSError):
             # Disk full / DB error: keep the inbox file, back off in-process, never exit.
             self.log("db_error_keep_file", leaf=leaf)
+            if self.conn.in_transaction:
+                self.reopen_db()
             self.mark_stuck(path)
             return
         self.bump(result)
@@ -370,79 +598,153 @@ class Broker:
 
     def scan(self) -> int:
         seen = 0
+        if not self.tree_intact():
+            # A leaf was swapped (link / different directory): touch nothing, back off.
+            self.log("tree_changed")
+            self.mark_stuck("tree")
+            return 0
+        self.stuck.pop("tree", None)
         for leaf in LEAVES:
+            key = "leaf:" + leaf
+            st = self.stuck.get(key)
+            if st is not None and self.now() < st.next_retry:
+                continue
             try:
                 names = sorted(os.listdir(self.paths.inbox[leaf]))
             except FileNotFoundError:
                 continue
+            except OSError:
+                self.log("leaf_unreadable", leaf=leaf)
+                self.mark_stuck(key)
+                continue
+            self.stuck.pop(key, None)
             for name in names:
                 seen += 1
-                self.process_entry(leaf, os.path.join(self.paths.inbox[leaf], name))
+                try:
+                    self.process_entry(leaf, os.path.join(self.paths.inbox[leaf], name))
+                except (OSError, sqlite3.Error) as exc:
+                    self.log("entry_error_keep_file", leaf=leaf, kind=type(exc).__name__)
+                    self.mark_stuck(os.path.join(self.paths.inbox[leaf], name))
+        # Reconcile: an operator may have removed a stuck file between scans.
+        for key in list(self.stuck):
+            if key != "tree" and not key.startswith("leaf:") and not os.path.lexists(key):
+                self.stuck.pop(key, None)
         return seen
 
-    def leaves_empty(self) -> bool:
+    def unstuck_entries(self) -> bool:
         for leaf in LEAVES:
             try:
-                if os.listdir(self.paths.inbox[leaf]):
-                    return False
-            except FileNotFoundError:
+                for name in os.listdir(self.paths.inbox[leaf]):
+                    if os.path.join(self.paths.inbox[leaf], name) not in self.stuck:
+                        return True
+            except OSError:
                 pass
-        return True
+        return False
 
     # -- classification ------------------------------------------------------------------------
+    def pack(self, items: List[Dict[str, Any]]) -> int:
+        """Largest prefix whose observation fits the input limits without clipping trigger text
+        (deterministic, lease order). At least one: a lone observation is clipped instead."""
+        k = 0
+        for n in range(1, len(items) + 1):
+            subset = items[:n]
+            try:
+                dc.render_observation([i["payload"] for i in subset], sorted({m for i in subset for m in i["expected"]}), clip=False)
+            except dc.ClassifierError:
+                break
+            k = n
+        return max(k, 1)
+
     def classify_ready(self, max_groups: int = 50) -> None:
         if not self.model_enabled():
             return
+        scope = self.reconcile()
         cfg = self.config.get("dsh")
-        if not cfg or not self.check_fingerprint():
+        if scope is None or not cfg:
+            return
+        if self.blocked_until_ms is not None and self.now_ms() < self.blocked_until_ms:
+            return
+        h0 = broker_db.health(self.conn)
+        if h0.get("status") != "green":
+            return
+        if h0.get("context") != self.context:
+            # Approved in another launch context (e.g. the LaunchAgent): this process sends nothing
+            # and leaves the work admitted for the approved context, without revoking its approval.
+            self.bump("context_unapproved")
             return
         limits = self.config.get("limits", {})
-        classifier = None
         for _ in range(max_groups):
             now = self.now_ms()
             try:
-                leased = broker_db.lease_group(self.conn, now)
+                leased = broker_db.lease_group(self.conn, now, scope)
             except broker_db.Retry:
                 continue
             if leased is None:
                 return
-            token, ids, _binding = leased
-            group = broker_db.load_group(self.conn, ids)
-            if not group["expected_ids"]:
-                broker_db.decide(self.conn, ids, token, [], now, group["scope"], group["epoch"])
-                continue
-            if not broker_db.reserve_launch(self.conn, now, int(limits.get("hourly_launch_cap", 60)),
-                                            int(limits.get("daily_launch_cap", 400))):
-                broker_db.unlease(self.conn, ids, token)
-                self.log("launch_cap_reached")
-                return
+            token, ids, _scope = leased
+            keep = ids
             try:
-                if classifier is None:
-                    classifier = self.classifier_factory(cfg, self.rubric())
-                text = dc.render_observation(group["payloads"], group["expected_ids"])
+                group = broker_db.load_group(self.conn, ids)
+                items = group["items"]
+                k = self.pack(items)
+                keep = [i["obs_id"] for i in items[:k]]
+                if len(keep) < len(ids):
+                    broker_db.unlease(self.conn, [i["obs_id"] for i in items[k:]], token)
+                expected = sorted({m for i in items[:k] for m in i["expected"]})
+                if not expected:
+                    broker_db.decide(self.conn, keep, token, [], now, scope, group["epoch"])
+                    continue
+                text = dc.render_observation([i["payload"] for i in items[:k]], expected)
+                # Immediately before the launch, before any content leaves: fresh approval check.
+                rubric = self.rubric()
+                fp, _ = self.approval_identity(rubric)
+                h = broker_db.health(self.conn)
+                if h.get("status") != "green" or h.get("fingerprint") != fp or h.get("context") != self.context:
+                    broker_db.hold_leased(self.conn, keep, token)
+                    self.set_red("fingerprint_mismatch")
+                    self.log("health_red", reason="fingerprint_mismatch")
+                    return
+                ok, next_slot = broker_db.reserve_launch(self.conn, now, int(limits.get("hourly_launch_cap", 60)),
+                                                         int(limits.get("daily_launch_cap", 400)))
+                if not ok:
+                    broker_db.unlease(self.conn, keep, token)
+                    self.blocked_until_ms = next_slot
+                    self.log("launch_cap_reached", next_slot_in_s=int(((next_slot or now) - now) / 1000))
+                    return
+                self.blocked_until_ms = None
+                classifier = self.classifier_factory(cfg, rubric)
                 key = self.key_loader(cfg)
-                decisions = classifier.classify(text, group["expected_ids"], key)
-                del key
-                broker_db.decide(self.conn, ids, token, decisions, self.now_ms(), group["scope"], group["epoch"])
+                try:
+                    decisions = classifier.classify(text, expected, key)
+                finally:
+                    del key
+                broker_db.decide(self.conn, keep, token, decisions, self.now_ms(), scope, group["epoch"])
                 self.bump("decided_groups")
                 self.log("decided", triggers=len(decisions))
             except dc.ClassifierError as exc:
                 self.log("classify_failed", kind=exc.kind)
                 if exc.kind in dc.HEALTH_KINDS:
-                    broker_db.hold_leased(self.conn, ids, token)
+                    broker_db.hold_leased(self.conn, keep, token)
                     self.set_red(exc.kind)
                     return
-                outcome = broker_db.release_failed(self.conn, ids, token, self.now_ms())
-                self.bump("classify_" + outcome)
+                self._release(keep, token)
             except broker_db.Retry:
                 self.log("lease_lost")
-            except Exception as exc:  # never let one group crash the drain; retry with backoff
+            except sqlite3.Error as exc:
+                self.log("db_error", kind=type(exc).__name__)
+                if self.conn.in_transaction:
+                    self.reopen_db()
+                return
+            except Exception as exc:  # never let one group crash the drain; per-observation retry
                 self.log("classify_failed", kind="internal_" + type(exc).__name__)
-                try:
-                    outcome = broker_db.release_failed(self.conn, ids, token, self.now_ms())
-                    self.bump("classify_" + outcome)
-                except broker_db.Retry:
-                    self.log("lease_lost")
+                self._release(keep, token)
+
+    def _release(self, ids: List[str], token: str) -> None:
+        try:
+            outcome = broker_db.release_failed(self.conn, ids, token, self.now_ms())
+            self.bump("classify_" + outcome)
+        except broker_db.Retry:
+            self.log("lease_lost")
 
     # -- maintenance ---------------------------------------------------------------------------
     def maintenance(self) -> None:
@@ -457,43 +759,64 @@ class Broker:
                 broker_db.kv_set(self.conn, "last_retention_ms", str(now))
             self.log("retention", **{k: v for k, v in counts.items()})
             self.prune_rejected(now)
+        scope = self.reconcile()
         if self.model_enabled() and self.config.get("dsh"):
-            held = self.conn.execute("SELECT COUNT(*) FROM observation WHERE status='held_health'").fetchone()[0]
-            if held and self.check_fingerprint():
-                released, exp = broker_db.release_held(self.conn, now, self.scope_valid)
-                self.log("held_released", released=released, expired=exp)
-            elif held and self.auto_probe and now >= int(broker_db.health(self.conn).get("next_probe_ms", 0)):
-                self.health_check()
             h = broker_db.health(self.conn)
-            if self.auto_probe and h.get("status") == "green" and now >= int(h.get("next_probe_ms", 0)):
-                self.health_check()  # 7-day re-validation
-
-    def scope_valid(self, scope: str) -> bool:
-        current = broker_db.kv_get(self.conn, "recipient_scope_current")
-        return current is None or current == scope
+            due = now >= int(h.get("next_probe_ms", 0))  # never checked, red backoff elapsed, or 7-day re-validation
+            # Only the LaunchAgent re-accepts on a context mismatch (an interactive approval never
+            # authorizes it); an interactive drain just holds, so the two never re-probe each other.
+            foreign = h.get("status") == "green" and h.get("context") != self.context and self.context == "launchagent"
+            if self.auto_probe and (due or foreign):
+                self.health_check()  # releases valid held work itself when green
+            held = self.conn.execute("SELECT COUNT(*) FROM observation WHERE status='held_health'").fetchone()[0]
+            if held and self.approved_now():
+                released, exp = broker_db.release_held(self.conn, now, scope)
+                if released or exp:
+                    self.log("held_released", released=released, expired=exp)
 
     def prune_rejected(self, now_ms: int) -> None:
         cutoff = now_ms / 1000 - 7 * 86400
         for leaf in LEAVES:
             d = os.path.join(self.paths.rejected, leaf)
-            for name in os.listdir(d) if os.path.isdir(d) else []:
+            try:
+                names = os.listdir(d)
+            except OSError:
+                continue
+            for name in names:
                 p = os.path.join(d, name)
                 try:
-                    if os.lstat(p).st_mtime < cutoff:
-                        if os.path.isdir(p) and not os.path.islink(p):
+                    st = os.lstat(p)
+                    if st.st_mtime < cutoff:
+                        if stat.S_ISDIR(st.st_mode):
                             shutil.rmtree(p, ignore_errors=True)
                         else:
                             os.unlink(p)
                 except OSError:
                     pass
 
-    def due_soon(self) -> bool:
-        if not self.model_enabled() or not broker_db.is_green(self.conn, self.current_fingerprint()):
-            return False
-        row = self.conn.execute("SELECT COUNT(*) FROM observation WHERE (status='admitted' AND not_before_ms<=?)"
-                                " OR (status='leased' AND lease_until_ms<=?)",
-                                (self.now_ms() + 60_000, self.now_ms() + 60_000)).fetchone()
-        return row[0] > 0
+    def next_wake_s(self) -> Optional[float]:
+        """Seconds until there is something to do, or None (exit; launchd wakes us later)."""
+        now = self.now()
+        wakes: List[float] = []
+        if self.stuck:
+            wakes.append(min(s.next_retry for s in self.stuck.values()))
+        h = broker_db.health(self.conn)
+        # Model work wakes this process only when it is the approved context (it could not act otherwise).
+        if self.model_enabled() and h.get("status") == "green" and h.get("context") == self.context:
+            row = self.conn.execute("SELECT MIN(not_before_ms) FROM observation WHERE status='admitted'").fetchone()
+            lease = self.conn.execute("SELECT MIN(lease_until_ms) FROM observation WHERE status='leased'").fetchone()
+            due = [v for v in (row[0], lease[0]) if v is not None]
+            if due and read_binding(self.paths.binding) is not None:
+                at = min(due)
+                if self.blocked_until_ms is not None:
+                    at = max(at, self.blocked_until_ms)  # sleep until the next launch slot, never poll
+                wakes.append(at / 1000.0)
+        if not wakes:
+            return None
+        wait = max(min(wakes) - now, 0.05)
+        if wait > IDLE_EXIT_S and not self.stuck:
+            return None
+        return min(wait, BACKOFF_MAX_S)
 
     # -- drain ---------------------------------------------------------------------------------
     def drain(self, once: bool = False, max_loops: int = 1_000_000) -> Dict[str, int]:
@@ -503,13 +826,9 @@ class Broker:
             self.classify_ready()
             if once:
                 break
-            if self.leaves_empty() and not self.stuck and not self.due_soon():
+            wait = 0.05 if self.unstuck_entries() else self.next_wake_s()
+            if wait is None:
                 break
-            if self.stuck:
-                wait = max(0.0, min(s.next_retry for s in self.stuck.values()) - self.now())
-                wait = min(max(wait, 0.05), BACKOFF_MAX_S)
-            else:
-                wait = 1.0
             self.sleeps.append(wait)
             self.sleep(wait)
         return dict(self.stats)
@@ -521,6 +840,9 @@ class Broker:
     )
 
     def health_check(self) -> Dict[str, Any]:
+        """Synthetic acceptance for the CURRENT installation, policy, route and context: Seatbelt
+        denial probe, then a positive and a negative classification whose wire request the trusted
+        forwarder accepted exactly once with upstream 200. Only then is the approval recorded."""
         cfg = self.config.get("dsh")
         if not cfg:
             raise SystemExit("run configure-dsh first")
@@ -529,32 +851,47 @@ class Broker:
         try:
             rubric = self.rubric()
             dc.validate_rubric(rubric)
-            self._fingerprint = None
-            fp = self.current_fingerprint()
-            classifier = self.classifier_factory(cfg, rubric)
-            probe = dc.seatbelt_probe(self.paths.run, dc.default_deny_paths(os.path.expanduser("~"), self.paths.root, self.paths.db), {
+            fp, _ = self.approval_identity(rubric)
+            node, dsh_root = cfg.get("node", dc.DEFAULT_NODE), cfg.get("dsh_root", dc.DEFAULT_DSH_ROOT)
+            # The full content digest (minutes on a 1.3 GB install) is recomputed only when the
+            # metadata fingerprint (path, mode, size, mtime, ctime, inode of every entry) changed.
+            prev = broker_db.health(self.conn)
+            content = prev.get("content_sha256") if prev.get("fingerprint") == fp else None
+            if not content:
+                content = dc.install_content_sha256(node, dsh_root)
+            probe = dc.seatbelt_probe(self.paths.run, self.deny_paths(), {
                 "outside": self.paths.config, "orca_dir": os.path.join(os.path.expanduser("~"), ".orca"),
-                "db": self.paths.db, "write_outside": os.path.join(self.paths.root, "probe-should-not-exist")})
-            denied = all(probe.get(k) == "EPERM" for k in ("read_outside", "list_orca", "read_db", "write_outside", "spawn",
-                                                           "loopback_other", "direct_remote"))
-            if not denied or probe.get("proxy") != "ALLOWED":
+                "db": self.paths.db, "write_outside": os.path.join(self.paths.root, "probe-should-not-exist")},
+                node_path=node, dsh_root=dsh_root)
+            if not dc.probe_ok(probe):
                 raise dc.ClassifierError("policy_denied", "seatbelt probe did not match the expected denials")
+            classifier = self.classifier_factory(cfg, rubric)
             key = self.key_loader(cfg)
-            for mid, label, text, expected in self.PROBES:
-                body = {"chat_name": "合成探测群", "triggers": [{"message_id": mid, "create_time_ms": now, "sender_label": label,
-                                                             "msg_type": "text", "text": text, "broadcast_also": False}],
-                        "context": []}
-                if not broker_db.reserve_launch(self.conn, now, int(self.config["limits"]["hourly_launch_cap"]),
-                                                int(self.config["limits"]["daily_launch_cap"])):
-                    raise dc.ClassifierError("launch_cap")
-                decisions = classifier.classify(dc.render_observation([body], [mid]), [mid], key)
-                if decisions[0]["class"] != expected:
-                    raise dc.ClassifierError("probe_misclassified", mid)
-            del key
-            result = {"status": "green", "fingerprint": fp, "checked_ms": now, "mode": "dsh", "probe_failures": 0,
-                      "next_probe_ms": now + 7 * broker_db.DAY_MS}
+            try:
+                for mid, label, text, expected in self.PROBES:
+                    body = {"chat_name": "合成探测群", "triggers": [{"message_id": mid, "create_time_ms": now, "sender_label": label,
+                                                                 "msg_type": "text", "text": text, "broadcast_also": False}],
+                            "context": []}
+                    ok, _slot = broker_db.reserve_launch(self.conn, now, int(self.config["limits"]["hourly_launch_cap"]),
+                                                        int(self.config["limits"]["daily_launch_cap"]))
+                    if not ok:
+                        raise dc.ClassifierError("launch_cap")
+                    decisions = classifier.classify(dc.render_observation([body], [mid]), [mid], key)
+                    report = getattr(classifier, "last_report", None)
+                    audit = [tuple(a[:3]) for a in (report.proxy_audit if report is not None else [])]
+                    if audit != [("allow", "approved", 200)]:
+                        raise dc.ClassifierError("policy_violation", "wire acceptance")
+                    if decisions[0]["class"] != expected:
+                        raise dc.ClassifierError("probe_misclassified", mid)
+            finally:
+                del key
+            if self.approval_identity(rubric)[0] != fp:
+                raise dc.ClassifierError("fingerprint_mismatch", "changed during acceptance")
+            result = {"status": "green", "fingerprint": fp, "content_sha256": content, "context": self.context,
+                      "checked_ms": now, "mode": "dsh", "probe_failures": 0, "next_probe_ms": now + 7 * broker_db.DAY_MS}
             broker_db.set_health(self.conn, result)
-            released, expired = broker_db.release_held(self.conn, now, self.scope_valid)
+            scope = self.reconcile()
+            released, expired = broker_db.release_held(self.conn, now, scope)
             result = dict(result, released=released, expired_binding=expired)
             self.log("health_green", released=released)
         except dc.ClassifierError as exc:
@@ -581,7 +918,7 @@ class InstanceLock:
         self.fd: Optional[int] = None
 
     def acquire(self) -> bool:
-        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return True
@@ -603,11 +940,15 @@ def doctor(root: str) -> List[Tuple[str, bool]]:
     paths = Paths(root)
     checks: List[Tuple[str, bool]] = []
     for d in paths.dirs():
-        ok = os.path.isdir(d) and not os.path.islink(d) and stat.S_IMODE(os.lstat(d).st_mode) == 0o700
+        try:
+            ok = stat.S_IMODE(_real_dir(d).st_mode) == 0o700
+        except (OSError, SystemExit):
+            ok = False
         checks.append(("dir_0700:%s" % os.path.relpath(d, paths.root), ok))
     for f in (paths.config, paths.rubric, paths.db):
-        ok = os.path.isfile(f) and stat.S_IMODE(os.lstat(f).st_mode) == 0o600
+        ok = os.path.isfile(f) and not os.path.islink(f) and stat.S_IMODE(os.lstat(f).st_mode) == 0o600
         checks.append(("file_0600:%s" % os.path.basename(f), ok))
+    checks.append(("binding_record_valid", read_binding(paths.binding) is not None))
     try:
         conn = broker_db.connect(paths.db)
         checks.append(("db_foreign_keys", conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1))
@@ -626,10 +967,12 @@ def doctor(root: str) -> List[Tuple[str, bool]]:
         checks.append(("rubric_valid", True))
         if cfg.get("dsh"):
             d = cfg["dsh"]
-            cl = dc.DshClassifier(d["base_url"], d["model"], d["effort"], rubric, paths.run)
+            cl = dc.DshClassifier(d["base_url"], d["model"], d["effort"], rubric, paths.run,
+                                  node_path=d.get("node", dc.DEFAULT_NODE), dsh_root=d.get("dsh_root", dc.DEFAULT_DSH_ROOT))
             cl.check_install()
             dc.verify_composition(cl.dsh_root, dc.render_patch(d["base_url"], d["model"], d["effort"], rubric))
             checks.append(("dsh_installed_and_composition", True))
+            dc.validate_keychain_ids(d["keychain_service"], d["keychain_account"])
             res = __import__("subprocess").run(
                 ["/usr/bin/security", "find-generic-password", "-s", d["keychain_service"], "-a", d["keychain_account"]],
                 stdout=__import__("subprocess").DEVNULL, stderr=__import__("subprocess").DEVNULL, timeout=5)
@@ -694,7 +1037,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         try:
             if args.cmd == "health-check":
                 res = broker.health_check()
-                print(json.dumps(res))
+                print(json.dumps({k: v for k, v in res.items() if k in ("status", "reason", "context", "released")}))
                 return 0 if res.get("status") == "green" else 1
             if args.cmd == "drain":
                 print(json.dumps({"ok": True, "stats": broker.drain(once=args.once)}))

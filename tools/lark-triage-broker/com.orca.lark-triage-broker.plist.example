@@ -6,8 +6,14 @@
     1. Replace /Users/YOU with your home directory (LaunchAgents do not expand ~).
     2. cp com.orca.lark-triage-broker.plist.example ~/Library/LaunchAgents/com.orca.lark-triage-broker.plist
     3. launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.orca.lark-triage-broker.plist
+    4. launchctl kickstart -k gui/$(id -u)/com.orca.lark-triage-broker
+       The agent runs the synthetic health check itself, in ITS OWN context (launchd sets
+       XPC_SERVICE_NAME to the Label; an interactive approval never authorizes the agent).
+       Confirm with `triage_broker.py status` (health.status green, context launchagent).
 
-  No secrets belong in this file: the DSH API key is read from the login Keychain at run time.
+  Keep the Label exactly com.orca.lark-triage-broker: the Broker recognizes its launch context by it.
+  No secrets belong in this file: the DSH API key is read from the login Keychain at run time and
+  handed only to the Broker's trusted forwarder (never to the sandboxed child).
   No EnvironmentVariables are set on purpose (the classifier child gets an allowlisted environment).
 -->
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

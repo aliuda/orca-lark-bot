@@ -19,7 +19,11 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 import schema
 
 DAY_MS = 86_400_000
+HOUR_MS = 3_600_000
 HELD_HEALTH_TTL_MS = 7 * DAY_MS
+# Design §4.4: an IM older than 25 days is stale on arrival (strictly inside the 30-day IM dedupe
+# horizon, so a replayed old file can never become fresh work after retention).
+STALE_IM_MS = 25 * DAY_MS
 LEASE_MS = 300_000
 MAX_ATTEMPTS = 3
 SHADOW_DB_NAME = "shadow-pilot.db"
@@ -31,6 +35,10 @@ class Retry(Exception):
 
 class ShadowGuardError(RuntimeError):
     pass
+
+
+class Unsettled(Exception):
+    """A decide would leave an expected revision of the lease without a class: rolled back."""
 
 
 # ---------------------------------------------------------------------------------------------
@@ -118,10 +126,21 @@ def tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     try:
         yield conn
     except BaseException:
-        conn.execute("ROLLBACK")
+        _rollback(conn)
         raise
-    else:
+    try:
         conn.execute("COMMIT")
+    except BaseException:
+        _rollback(conn)
+        raise
+
+
+def _rollback(conn: sqlite3.Connection) -> None:
+    try:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+    except sqlite3.Error:
+        pass
 
 
 def kv_get(conn: sqlite3.Connection, key: str) -> Optional[str]:
@@ -250,7 +269,9 @@ def insert_outbox(conn: sqlite3.Connection, kind: str, scope: str, epoch: str, e
 def admit_watch(conn: sqlite3.Connection, env: Dict[str, Any], now: int, model_enabled: bool = True,
                 fingerprint: Optional[str] = None) -> str:
     """One ``BEGIN IMMEDIATE`` transaction. Returns ``admitted``, ``held_health``, ``decided``
-    (metadata_only, no model) or ``duplicate``. The binding is taken ONLY from the envelope."""
+    (metadata_only, no model), ``stale`` (every trigger older than 25 days) or ``duplicate``.
+    The binding is taken ONLY from the envelope. Stale triggers never create an entity, so a
+    replay after retention cannot become fresh work; fresh triggers of a mixed batch proceed."""
     schema.validate_watch_envelope(env)
     rb = env["recipient_binding"]
     epoch = rb["pairing_epoch"]
@@ -270,7 +291,11 @@ def admit_watch(conn: sqlite3.Connection, env: Dict[str, Any], now: int, model_e
         except sqlite3.IntegrityError:
             return "duplicate"
         new_keys: List[str] = []
-        for t in body["triggers"]:
+        fresh = [t for t in body["triggers"] if now - int(t["create_time_ms"]) <= STALE_IM_MS]
+        if not fresh:
+            conn.execute("UPDATE observation SET status='stale', terminal_ms=? WHERE obs_id=?", (now, obs_id))
+            return "stale"
+        for t in fresh:
             key = "im:" + t["message_id"]
             cur = conn.execute(
                 "INSERT OR IGNORE INTO entity(entity_key, domain, immutable, first_seen_ms, current_revision, updated_ms)"
@@ -291,7 +316,7 @@ def admit_watch(conn: sqlite3.Connection, env: Dict[str, Any], now: int, model_e
             # No model: one uniform digest item per new trigger; never held_health (§4.4 / D2-C).
             label = body.get("chat_name") or "群"
             decisions = []
-            for t in body["triggers"]:
+            for t in fresh:
                 if "im:" + t["message_id"] in new_keys:
                     decisions.append({"message_id": t["message_id"], "class": "fyi",
                                       "reason": "%s · %s @了你" % (label, t["sender_label"]), "confidence": 1.0})
@@ -308,47 +333,54 @@ def admit_watch(conn: sqlite3.Connection, env: Dict[str, Any], now: int, model_e
 # Lease (§3.3): explicit group, same binding_key, dynamic `?` placeholders, rowcount fence
 # ---------------------------------------------------------------------------------------------
 
-def lease_group(conn: sqlite3.Connection, now: int, limit: int = 10) -> Optional[Tuple[str, List[str], str]]:
+def lease_group(conn: sqlite3.Connection, now: int, scope: Optional[str], limit: int = 10
+                ) -> Optional[Tuple[str, List[str], str]]:
+    """Leases due observations of exactly ONE full ``recipient_scope`` (``bot:<app_id>:<epoch>``),
+    the current one. ``scope=None`` (binding unknown) leases nothing: work is held."""
+    if scope is None:
+        return None
     with tx(conn):
-        head = conn.execute(
-            "SELECT obs_id, binding_key FROM observation"
-            " WHERE (status='admitted' AND not_before_ms<=?) OR (status='leased' AND lease_until_ms<?)"
-            " ORDER BY received_ms, obs_id LIMIT 1", (now, now)).fetchone()
-        if head is None:
-            return None
         rows = conn.execute(
-            "SELECT obs_id FROM observation WHERE binding_key=?"
+            "SELECT obs_id FROM observation WHERE recipient_scope=?"
             " AND ((status='admitted' AND not_before_ms<=?) OR (status='leased' AND lease_until_ms<?))"
-            " ORDER BY received_ms, obs_id LIMIT ?", (head["binding_key"], now, now, limit)).fetchall()
+            " ORDER BY received_ms, obs_id LIMIT ?", (scope, now, now, limit)).fetchall()
+        if not rows:
+            return None
         ids = [r[0] for r in rows]
         token = uuid.uuid4().hex
         ph = ",".join("?" * len(ids))
         cur = conn.execute(
             "UPDATE observation SET status='leased', lease_token=?, lease_until_ms=?, attempts=attempts+1"
-            " WHERE obs_id IN (%s) AND binding_key=?"
+            " WHERE obs_id IN (%s) AND recipient_scope=?"
             " AND ((status='admitted' AND not_before_ms<=?) OR (status='leased' AND lease_until_ms<?))" % ph,
-            (token, now + LEASE_MS, *ids, head["binding_key"], now, now))
+            (token, now + LEASE_MS, *ids, scope, now, now))
         if cur.rowcount != len(ids):
             raise Retry("lease rowcount mismatch")
-        return token, ids, head["binding_key"]
+        return token, ids, scope
 
 
 def load_group(conn: sqlite3.Connection, ids: Sequence[str]) -> Dict[str, Any]:
-    """Payloads of a leased group plus the trigger ids that still need a decision (is_new)."""
+    """Per observation (lease order): payload and the trigger ids that still need a decision."""
     ph = ",".join("?" * len(ids))
     obs = conn.execute("SELECT obs_id, payload, recipient_scope, pairing_epoch FROM observation WHERE obs_id IN (%s)"
                        " ORDER BY received_ms, obs_id" % ph, tuple(ids)).fetchall()
-    new = conn.execute("SELECT entity_key FROM entity_observation WHERE obs_id IN (%s) AND is_new=1" % ph, tuple(ids)).fetchall()
-    undecided = []
-    for r in new:
-        row = conn.execute("SELECT class FROM revision WHERE entity_key=? AND revision_id='r0' AND recipient_scope=?",
-                           (r[0], obs[0]["recipient_scope"])).fetchone()
-        if row is not None and row[0] is None:
-            undecided.append(r[0][3:])
+    scopes = {o["recipient_scope"] for o in obs}
+    if len(scopes) != 1 or len(obs) != len(ids):
+        raise Retry("a lease must cover exactly one recipient scope")
+    scope = obs[0]["recipient_scope"]
+    items = []
+    for o in obs:
+        undecided = [r[0][3:] for r in conn.execute(
+            "SELECT eo.entity_key FROM entity_observation eo JOIN revision v ON v.entity_key = eo.entity_key"
+            " AND v.revision_id='r0' AND v.recipient_scope=? WHERE eo.obs_id=? AND eo.is_new=1 AND v.class IS NULL"
+            " ORDER BY eo.entity_key", (scope, o["obs_id"]))]
+        items.append({"obs_id": o["obs_id"], "payload": json.loads(o["payload"]) if o["payload"] else {},
+                      "expected": undecided})
     return {
-        "payloads": [json.loads(o["payload"]) for o in obs],
-        "expected_ids": sorted(set(undecided)),
-        "scope": obs[0]["recipient_scope"],
+        "items": items,
+        "payloads": [i["payload"] for i in items],
+        "expected_ids": sorted({m for i in items for m in i["expected"]}),
+        "scope": scope,
         "epoch": obs[0]["pairing_epoch"],
     }
 
@@ -380,6 +412,13 @@ def _apply_decisions(conn: sqlite3.Connection, ids: Sequence[str], token: Option
             # P0.1 shadow: Owner DM notifications are OFF, so every outbox row stays `held`.
             insert_outbox(conn, kind, scope, epoch, key, "r0", d["class"], summary, now, status="held")
         conn.execute("UPDATE entity SET notified_revision='r0', updated_ms=? WHERE entity_key=?", (now, key))
+    # Every expected revision of these observations must now carry a class (same scope only).
+    left = conn.execute(
+        "SELECT COUNT(*) FROM entity_observation eo JOIN revision v ON v.entity_key = eo.entity_key"
+        " AND v.revision_id='r0' AND v.recipient_scope=? WHERE eo.obs_id IN (%s) AND eo.is_new=1 AND v.class IS NULL"
+        % ph, (scope, *ids)).fetchone()[0]
+    if left:
+        raise Unsettled("%d expected revisions without a decision" % left)
 
 
 def decide(conn: sqlite3.Connection, ids: Sequence[str], token: str, decisions: Sequence[Dict[str, Any]], now: int,
@@ -390,24 +429,27 @@ def decide(conn: sqlite3.Connection, ids: Sequence[str], token: str, decisions: 
 
 
 def release_failed(conn: sqlite3.Connection, ids: Sequence[str], token: str, now: int, source_label: str = "飞书群") -> str:
-    """A failed classification: retry later, or after MAX_ATTEMPTS mark `failed` with the fixed DM."""
+    """A failed classification. Retry exhaustion is tracked PER OBSERVATION: only members that used
+    their MAX_ATTEMPTS become ``failed`` (with the fixed held DM); the others retry after 60 s.
+    Returns ``retry``, ``failed`` or ``mixed``."""
     ph = ",".join("?" * len(ids))
     with tx(conn):
         rows = conn.execute("SELECT obs_id, attempts, recipient_scope, pairing_epoch FROM observation WHERE obs_id IN (%s)"
                             " AND status='leased' AND lease_token=?" % ph, (*ids, token)).fetchall()
         if len(rows) != len(ids):
             raise Retry("lease lost before release")
-        if max(r["attempts"] for r in rows) >= MAX_ATTEMPTS:
-            conn.execute("UPDATE observation SET status='failed', terminal_ms=?, lease_token=NULL WHERE obs_id IN (%s)" % ph,
-                         (now, *ids))
-            for r in rows:
-                insert_outbox(conn, "dm", r["recipient_scope"], r["pairing_epoch"], None, None, "failed",
-                              "有 1 条事项未能自动分类：%s" % source_label, now, status="held",
-                              notify_key="dm|%s|failed|%s" % (r["recipient_scope"], r["obs_id"]))
-            return "failed"
-        conn.execute("UPDATE observation SET status='admitted', lease_token=NULL, lease_until_ms=NULL,"
-                     " not_before_ms=? WHERE obs_id IN (%s)" % ph, (now + 60_000, *ids))
-        return "retry"
+        failed = [r for r in rows if r["attempts"] >= MAX_ATTEMPTS]
+        retry = [r for r in rows if r["attempts"] < MAX_ATTEMPTS]
+        for r in failed:
+            conn.execute("UPDATE observation SET status='failed', terminal_ms=?, lease_token=NULL WHERE obs_id=?",
+                         (now, r["obs_id"]))
+            insert_outbox(conn, "dm", r["recipient_scope"], r["pairing_epoch"], None, None, "failed",
+                          "有 1 条事项未能自动分类：%s" % source_label, now, status="held",
+                          notify_key="dm|%s|failed|%s" % (r["recipient_scope"], r["obs_id"]))
+        for r in retry:
+            conn.execute("UPDATE observation SET status='admitted', lease_token=NULL, lease_until_ms=NULL,"
+                         " not_before_ms=? WHERE obs_id=?", (now + 60_000, r["obs_id"]))
+        return "failed" if not retry else ("retry" if not failed else "mixed")
 
 
 def hold_leased(conn: sqlite3.Connection, ids: Sequence[str], token: str) -> None:
@@ -426,19 +468,77 @@ def unlease(conn: sqlite3.Connection, ids: Sequence[str], token: str) -> None:
                      " attempts=MAX(attempts-1,0) WHERE obs_id IN (%s) AND status='leased' AND lease_token=?" % ph, (*ids, token))
 
 
-def release_held(conn: sqlite3.Connection, now: int, scope_valid: Callable[[str], bool]) -> Tuple[int, int]:
-    """After a green probe, in ONE transaction: valid `held_health` -> `admitted`, others -> `expired_binding`."""
+def release_held(conn: sqlite3.Connection, now: int, current_scope: Optional[str]) -> Tuple[int, int]:
+    """After a green probe, in ONE transaction: first every `held_health` row older than 7 days
+    becomes `expired_health`; then, only when the current binding is KNOWN, rows of that scope go
+    back to `admitted` and rows of any other scope become `expired_binding`. With an unknown
+    binding (``current_scope=None``) nothing is released or expired by scope: work stays held."""
     with tx(conn):
-        rows = conn.execute("SELECT obs_id, recipient_scope FROM observation WHERE status='held_health'").fetchall()
-        released = expired = 0
-        for r in rows:
-            if scope_valid(r["recipient_scope"]):
-                conn.execute("UPDATE observation SET status='admitted', not_before_ms=0 WHERE obs_id=?", (r["obs_id"],))
-                released += 1
-            else:
-                conn.execute("UPDATE observation SET status='expired_binding', terminal_ms=? WHERE obs_id=?", (now, r["obs_id"]))
-                expired += 1
+        conn.execute("UPDATE observation SET status='expired_health', terminal_ms=? WHERE status='held_health'"
+                     " AND received_ms < ?", (now, now - HELD_HEALTH_TTL_MS))
+        if current_scope is None:
+            return 0, 0
+        released = conn.execute("UPDATE observation SET status='admitted', not_before_ms=0 WHERE status='held_health'"
+                                " AND recipient_scope=?", (current_scope,)).rowcount
+        expired = conn.execute("UPDATE observation SET status='expired_binding', terminal_ms=? WHERE status='held_health'"
+                               " AND recipient_scope<>?", (now, current_scope)).rowcount
         return released, expired
+
+
+def reconcile_binding(conn: sqlite3.Connection, now: int, binding: Optional[Dict[str, Any]]) -> Dict[str, int]:
+    """Applies the plugin's current binding record (``watch-binding.json``) to outstanding work.
+
+    * unknown (absent / unreadable): nothing changes, nothing is leased (work is held);
+    * inactive or unpaired: every outstanding observation is revoked (`expired_binding`);
+    * active and paired: outstanding work of any OTHER scope is revoked;
+    * ``metadata_only``: outstanding full-text work of the current scope is resolved locally,
+      exactly like a metadata-only envelope (text dropped, uniform digest item, no model)."""
+    counts = {"expired_binding": 0, "resolved_metadata_only": 0}
+    if binding is None:
+        return counts
+    open_states = "('admitted','held_health') OR (status='leased' AND lease_until_ms<?)"
+    scope = current_scope_of(binding)
+    with tx(conn):
+        if scope is None:
+            counts["expired_binding"] = conn.execute(
+                "UPDATE observation SET status='expired_binding', terminal_ms=?, lease_token=NULL"
+                " WHERE status IN %s" % open_states, (now, now)).rowcount
+            return counts
+        counts["expired_binding"] = conn.execute(
+            "UPDATE observation SET status='expired_binding', terminal_ms=?, lease_token=NULL"
+            " WHERE recipient_scope<>? AND (status IN %s)" % open_states, (now, scope, now)).rowcount
+        if binding.get("watch_text_mode") != "metadata_only":
+            return counts
+        rows = conn.execute("SELECT obs_id, payload, pairing_epoch FROM observation WHERE recipient_scope=?"
+                            " AND (status IN %s)" % open_states, (scope, now)).fetchall()
+        for r in rows:
+            body = json.loads(r["payload"]) if r["payload"] else {"triggers": [], "context": []}
+            for item in body.get("triggers", []) + body.get("context", []):
+                item["text"] = ""
+            body["context"] = []
+            body["text_mode"] = "metadata_only"
+            conn.execute("UPDATE observation SET payload=?, status='admitted', lease_token=NULL WHERE obs_id=?",
+                         (json.dumps(body, ensure_ascii=False, sort_keys=True), r["obs_id"]))
+            label = body.get("chat_name") or "群"
+            undecided = {k[3:] for (k,) in conn.execute(
+                "SELECT eo.entity_key FROM entity_observation eo JOIN revision v ON v.entity_key = eo.entity_key"
+                " AND v.revision_id='r0' AND v.recipient_scope=? WHERE eo.obs_id=? AND eo.is_new=1 AND v.class IS NULL",
+                (scope, r["obs_id"]))}
+            decisions = [{"message_id": t["message_id"], "class": "fyi", "reason": "%s · %s @了你" % (label, t["sender_label"]),
+                          "confidence": 1.0} for t in body.get("triggers", []) if t["message_id"] in undecided]
+            _apply_decisions(conn, [r["obs_id"]], None, decisions, now, scope, r["pairing_epoch"], decided_by="broker",
+                             reason_code="metadata_only")
+            counts["resolved_metadata_only"] += 1
+        return counts
+
+
+def current_scope_of(binding: Optional[Dict[str, Any]]) -> Optional[str]:
+    """``bot:<app_id>:<epoch>`` of an active, paired binding record; otherwise None."""
+    if not binding or binding.get("active") is not True or binding.get("paired") is not True:
+        return None
+    if not binding.get("pairing_epoch"):
+        return None
+    return "bot:%s:%s" % (binding["app_id"], binding["pairing_epoch"])
 
 
 def expire_held(conn: sqlite3.Connection, now: int) -> int:
@@ -548,19 +648,24 @@ def claim_send(conn: sqlite3.Connection, notify_id: str, now: int, boot: str, mo
 # Launch caps (§4.3): reserved BEFORE every launch (hard caps in SQLite)
 # ---------------------------------------------------------------------------------------------
 
-def reserve_launch(conn: sqlite3.Connection, now: int, hourly_cap: int, daily_cap: int) -> bool:
-    hour_key = "launch:h:%d" % (now // 3_600_000)
-    day_key = "launch:d:%d" % (now // DAY_MS)
+def reserve_launch(conn: sqlite3.Connection, now: int, hourly_cap: int, daily_cap: int) -> Tuple[bool, Optional[int]]:
+    """Rolling windows (the last 3,600 s and 86,400 s), reserved BEFORE every launch. Returns
+    ``(True, None)`` or ``(False, earliest_slot_ms)`` when a cap is exhausted."""
     with tx(conn):
-        h = conn.execute("SELECT value FROM counter WHERE name=?", (hour_key,)).fetchone()
-        d = conn.execute("SELECT value FROM counter WHERE name=?", (day_key,)).fetchone()
-        if (h[0] if h else 0) >= hourly_cap or (d[0] if d else 0) >= daily_cap:
-            return False
-        for key in (hour_key, day_key):
-            conn.execute("INSERT INTO counter(name, value) VALUES (?, 1) ON CONFLICT(name) DO UPDATE SET value=value+1", (key,))
-        conn.execute("DELETE FROM counter WHERE (name LIKE 'launch:h:%' AND name < ?) OR (name LIKE 'launch:d:%' AND name < ?)",
-                     ("launch:h:%d" % (now // 3_600_000 - 48), "launch:d:%d" % (now // DAY_MS - 14)))
-        return True
+        stamps = [int(t) for t in kv_json(conn, "launches", []) if isinstance(t, int) and t > now - DAY_MS]
+        stamps.sort()
+        hour = [t for t in stamps if t > now - HOUR_MS]
+        waits = []
+        if len(hour) >= hourly_cap:
+            waits.append(hour[len(hour) - hourly_cap] + HOUR_MS)
+        if len(stamps) >= daily_cap:
+            waits.append(stamps[len(stamps) - daily_cap] + DAY_MS)
+        if waits:
+            kv_set(conn, "launches", json.dumps(stamps))
+            return False, max(waits)
+        stamps.append(now)
+        kv_set(conn, "launches", json.dumps(stamps))
+        return True, None
 
 
 def status_counts(conn: sqlite3.Connection) -> Dict[str, Any]:

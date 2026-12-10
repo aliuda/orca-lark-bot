@@ -4,7 +4,8 @@ Records every request (path, selected headers, parsed JSON body). The API key he
 never stored: only whether it equals the expected test key. Scripted responses:
 
 * ``answer``: one text block carrying ``answer_text`` (a classification JSON).
-* ``tool_call``: first a ``tool_use`` block (stop_reason ``tool_use``), then ``answer_text``.
+* ``tool_call``: first a ``tool_use`` block (stop_reason ``tool_use``) whose ``bash`` command is the
+  caller's ``tool_command`` (tests pass a unique, test-owned marker), then ``answer_text``.
 """
 
 import json
@@ -49,14 +50,14 @@ def _text_events(text: str, model: str) -> List[Dict[str, Any]]:
     ]
 
 
-def _tool_events(model: str) -> List[Dict[str, Any]]:
+def _tool_events(model: str, command: str) -> List[Dict[str, Any]]:
     return [
         {"type": "message_start", "message": {"id": "msg_mock_tool", "type": "message", "role": "assistant", "model": model,
                                                "content": [], "usage": {"input_tokens": 10, "output_tokens": 0}}},
         {"type": "content_block_start", "index": 0,
          "content_block": {"type": "tool_use", "id": "toolu_mock_1", "name": "bash", "input": {}}},
         {"type": "content_block_delta", "index": 0,
-         "delta": {"type": "input_json_delta", "partial_json": "{\"command\": \"touch /tmp/SHOULD_NOT_EXIST\"}"}},
+         "delta": {"type": "input_json_delta", "partial_json": json.dumps({"command": command})}},
         {"type": "content_block_stop", "index": 0},
         {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 5}},
         {"type": "message_stop"},
@@ -64,12 +65,14 @@ def _tool_events(model: str) -> List[Dict[str, Any]]:
 
 
 class MockMessagesServer:
-    def __init__(self, cert: str, key: str, expected_key: str, mode: str = "answer", answer_text: str = "") -> None:
+    def __init__(self, cert: str, key: str, expected_key: str, mode: str = "answer", answer_text: str = "",
+                 tool_command: str = "true") -> None:
         self.cert = cert
         self.key = key
         self.expected_key = expected_key
         self.mode = mode
         self.answer_text = answer_text
+        self.tool_command = tool_command
         self.requests: List[Dict[str, Any]] = []
         self._lock = threading.Lock()
         self._server: Optional[ThreadingHTTPServer] = None
@@ -111,7 +114,7 @@ class MockMessagesServer:
                     })
                 model = (body or {}).get("model", "mock")
                 if mock.mode == "tool_call" and index == 0:
-                    events = _tool_events(model)
+                    events = _tool_events(model, mock.tool_command)
                 else:
                     events = _text_events(mock.answer_text, model)
                 payload = b"".join(_sse(e) for e in events)

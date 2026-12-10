@@ -186,7 +186,14 @@ MESSAGE_ID_RE = re.compile(r"^om_[A-Za-z0-9_-]{1,120}$")
 CHAT_ID_RE = re.compile(r"^oc_[A-Za-z0-9_-]{1,64}$")
 APP_ID_RE = re.compile(r"^cli_[A-Za-z0-9_]{1,64}$")
 EPOCH_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+# Poison-file read ceiling for any producer (bounded read, then quarantine).
 MAX_INBOX_BYTES = 64 * 1024
+# The plugin watch producer's own wire limit (it never writes more than 16 KB of UTF-8).
+PLUGIN_MAX_BYTES = 16 * 1024
+MAX_JSON_DEPTH = 32
+THREAD_ID_RE = re.compile(r"^omt_[A-Za-z0-9_-]{1,120}$")
+DEGRADED_RE = re.compile(r"^[a-z_]{1,64}$")
+FORBIDDEN_KEYS = {"open_id", "sender_open_id", "request_id", "conversation_key", "thread_link"}
 
 ENVELOPE_KEYS = {"schema_version", "producer", "kind", "delivery_id", "produced_at_ms", "recipient_binding", "body"}
 BODY_KEYS = {
@@ -200,6 +207,96 @@ CONTEXT_KEYS = {"message_id", "create_time_ms", "sender_label", "msg_type", "tex
 
 class EnvelopeError(ValueError):
     pass
+
+
+def _max_depth(text: str) -> int:
+    """Nesting depth of a JSON text without recursion (strings and escapes are skipped)."""
+    depth = deepest = 0
+    in_str = esc = False
+    for ch in text:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch in "[{":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif ch in "]}":
+            depth -= 1
+    return deepest
+
+
+def strict_json_loads(text: str, max_depth: int = MAX_JSON_DEPTH) -> Any:
+    """One JSON value: bounded nesting, no duplicate object keys, no NaN / Infinity."""
+    if _max_depth(text) > max_depth:
+        raise ValueError("JSON nesting too deep")
+
+    def pairs(items: List[Any]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in items:
+            if k in out:
+                raise ValueError("duplicate JSON key")
+            out[k] = v
+        return out
+
+    def no_constant(name: str) -> Any:
+        raise ValueError("non-standard JSON constant")
+
+    try:
+        return json.loads(text, object_pairs_hook=pairs, parse_constant=no_constant)
+    except RecursionError:
+        raise ValueError("JSON nesting too deep")
+
+
+def _encodable(value: Any) -> bool:
+    """Every string (keys included) must be storable as UTF-8 (no lone surrogates)."""
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, str):
+            try:
+                v.encode("utf-8")
+            except UnicodeEncodeError:
+                return False
+        elif isinstance(v, dict):
+            stack.extend(v.keys())
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+    return True
+
+
+def _has_forbidden_key(value: Any) -> bool:
+    """Actual object keys only: a message whose text is the word "open_id" is legitimate."""
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, dict):
+            if FORBIDDEN_KEYS & set(v.keys()):
+                return True
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+    return False
+
+
+def parse_inbox_bytes(raw: bytes, producer_limit: int = PLUGIN_MAX_BYTES) -> Dict[str, Any]:
+    """Untrusted inbox bytes -> validated envelope, or EnvelopeError (a per-entry DATA failure)."""
+    if len(raw) > producer_limit:
+        raise EnvelopeError("larger than the producer wire limit")
+    try:
+        text = raw.decode("utf-8")
+        env = strict_json_loads(text)
+    except (UnicodeDecodeError, ValueError):
+        raise EnvelopeError("not strict UTF-8 JSON")
+    if not _encodable(env):
+        raise EnvelopeError("unencodable string")
+    return validate_watch_envelope(env)
 
 
 def _req(cond: bool, what: str) -> None:
@@ -240,9 +337,15 @@ def validate_watch_envelope(env: Any) -> Dict[str, Any]:
     for k in ("trigger_in_context", "context_gap", "truncated"):
         _req(isinstance(body[k], bool), "body." + k)
     _req(_int(body.get("overflow", 0)), "body.overflow")
-    for k in ("thread_id", "root_id", "degraded_reason"):
-        if k in body:
-            _req(_str(body[k], 160), "body." + k)
+    if "thread_id" in body:
+        _req(isinstance(body["thread_id"], str) and THREAD_ID_RE.match(body["thread_id"]) is not None, "body.thread_id")
+    if "root_id" in body:
+        _req(isinstance(body["root_id"], str) and MESSAGE_ID_RE.match(body["root_id"]) is not None, "body.root_id")
+    if "degraded_reason" in body:
+        _req(isinstance(body["degraded_reason"], str) and DEGRADED_RE.match(body["degraded_reason"]) is not None,
+             "body.degraded_reason")
+    if "chronology" in body:
+        _req(body["chronology"] == "create_time_best_effort", "body.chronology")
     if "split" in body:
         sp = body["split"]
         _req(isinstance(sp, dict) and set(sp.keys()) == {"index", "total"} and _int(sp["index"]) and _int(sp["total"])
@@ -258,6 +361,7 @@ def validate_watch_envelope(env: Any) -> Dict[str, Any]:
         _req(_int(t["create_time_ms"]), "trigger.create_time_ms")
         _req(_str(t["sender_label"], 64) and _str(t["msg_type"], 32) and _str(t["text"], 8000), "trigger fields")
         _req(isinstance(t["broadcast_also"], bool), "trigger.broadcast_also")
+        _req(t.get("tie", True) is True, "trigger.tie")
         if body.get("text_mode") == "metadata_only":
             _req(t["text"] == "", "metadata_only trigger carries text")
     ctx = body["context"]
@@ -266,10 +370,11 @@ def validate_watch_envelope(env: Any) -> Dict[str, Any]:
         _req(isinstance(c, dict) and set(c.keys()) <= CONTEXT_KEYS and (CONTEXT_KEYS - {"tie"}) <= set(c.keys()), "context keys")
         _req(isinstance(c["message_id"], str) and MESSAGE_ID_RE.match(c["message_id"]) is not None, "context.message_id")
         _req(_int(c["create_time_ms"]) and _str(c["sender_label"], 64) and _str(c["msg_type"], 32) and _str(c["text"], 2000), "context fields")
+        _req(c.get("tie", True) is True, "context.tie")
         if body.get("text_mode") == "metadata_only":
             _req(c["text"] == "", "metadata_only context carries text")
-    blob = json.dumps(body)
-    _req(re.search(r'"(?:open_id|sender_open_id|request_id|conversation_key|thread_link)"', blob) is None, "forbidden body field")
+    _req(not _has_forbidden_key(body), "forbidden body field")
+    _req(_encodable(env), "unencodable string")
     return env
 
 
@@ -323,6 +428,6 @@ def parse_bare_json(text: Optional[str]) -> Any:
     if not stripped.startswith("{"):
         raise DecisionError("final text is not a bare JSON object")
     try:
-        return json.loads(stripped)
+        return strict_json_loads(stripped)
     except ValueError as exc:
         raise DecisionError("final text is not valid JSON") from exc

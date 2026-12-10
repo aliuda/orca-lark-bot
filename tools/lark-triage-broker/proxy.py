@@ -1,278 +1,75 @@
-"""Trusted local allowlist forward proxy for the sandboxed DSH classifier (Python 3.9 stdlib only).
+"""Trusted Messages forwarder for the sandboxed DSH classifier (Python 3.9 stdlib only).
 
-The Seatbelt policy lets the classifier child connect to exactly one place: this proxy's numeric
-loopback listener. The proxy accepts only ``CONNECT <host>:<port>`` to the single host:port taken
-from the approved ``baseURL``; everything else (other hosts / ports, plain HTTP, any other method,
-malformed requests) is answered ``403`` and closed. After ``200``, the first TLS record must be a
-ClientHello whose SNI equals the CONNECT host, otherwise the tunnel is dropped.
+The Seatbelt policy lets the classifier child open exactly one TCP connection target: this
+forwarder's numeric loopback listener. The child is configured with
+``baseURL = http://<approved-host>/<path>`` and ``HTTP(S)_PROXY = http://127.0.0.1:<port>``. DSH
+(undici 8) sends a plain-HTTP absolute-form request to the proxy for an ``http:`` origin (no
+tunnel). The host is non-loopback, so DSH never bypasses the proxy. This trusted process then
+enforces everything a compromised client could otherwise skip:
 
-The proxy is opaque: it never sees plaintext, so upstream certificate validation is done by the
-client (Node's trust store). The audit log keeps only ``(decision, host, port, bytes_up,
-bytes_down)``; never headers, bodies or credentials.
+* request authority: only ``POST http://<approved-host>[:80]<messages path> HTTP/1.1`` with one
+  matching ``Host`` header, a strict header grammar, one ``Content-Length`` and no transfer coding;
+* request content: one strict JSON object (no duplicate keys, no NaN), no ``tools`` or
+  ``tool_choice``, the exact model, ``system`` equal to the approved rubric, the approved effort and
+  exactly one user turn of text blocks;
+* credentials: inbound credential headers are dropped. The Broker injects the Keychain key here,
+  so the key never enters the sandbox;
+* upstream identity: the approved name is resolved here, and every non-public address (loopback,
+  private, link-local, unspecified, multicast, reserved, IPv4-mapped) is refused, which defeats DNS
+  rebinding to local services. TLS uses ``ssl.create_default_context()`` with hostname checking,
+  CERT_REQUIRED and TLS 1.2 or later. A sandboxed client cannot weaken any of it;
+* resources: bounded concurrent connections, absolute per-connection deadlines, bounded bodies,
+  an audit ring buffer, and every active socket closed on ``stop()``.
+
+The audit keeps only ``(decision, label, upstream_status, bytes_up, bytes_down)``. The label is a
+fixed word (``approved`` / ``other``), never a caller-controlled hostname. No headers, bodies or
+credentials are ever recorded.
 """
 
+import collections
+import http.client
+import ipaddress
 import json
 import re
-import select
 import socket
 import socketserver
-import struct
+import ssl
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlsplit
 
 HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
-MAX_HEADER_BYTES = 8192
-MAX_CLIENT_HELLO_BYTES = 16384
+TOKEN_RE = re.compile(rb"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
+HEADER_VALUE_RE = re.compile(rb"^[\x20-\x7e\t]*$")
+MAX_HEADER_BYTES = 16_384
+MAX_HEADERS = 64
+MAX_BODY_BYTES = 262_144
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_CONNECTIONS = 4
+AUDIT_MAX = 256
+HEADER_DEADLINE_S = 10.0
+CONNECTION_DEADLINE_S = 120.0
 CONNECT_TIMEOUT_S = 10.0
-IDLE_TIMEOUT_S = 120.0
-SEND_TIMEOUT_S = 30.0
+
+# Request headers passed upstream (everything else is dropped; credentials are injected).
+FORWARD_REQUEST_HEADERS = {"content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent"}
+# Response headers passed back to the child.
+FORWARD_RESPONSE_HEADERS = {"content-type", "request-id", "x-request-id", "retry-after", "anthropic-ratelimit-requests-remaining"}
+DROP_ALWAYS = {"authorization", "x-api-key", "proxy-authorization", "cookie"}
 
 
-def parse_sni(record: bytes) -> Optional[str]:
-    """Server name from a TLS ClientHello record, or None when absent / malformed."""
-    try:
-        if len(record) < 5 or record[0] != 0x16:
-            return None
-        rec_len = struct.unpack("!H", record[3:5])[0]
-        body = record[5 : 5 + rec_len]
-        if len(body) < 4 or body[0] != 0x01:
-            return None
-        p = 4 + 2 + 32  # handshake header, client_version, random
-        sid_len = body[p]
-        p += 1 + sid_len
-        cs_len = struct.unpack("!H", body[p : p + 2])[0]
-        p += 2 + cs_len
-        comp_len = body[p]
-        p += 1 + comp_len
-        if p + 2 > len(body):
-            return None
-        ext_total = struct.unpack("!H", body[p : p + 2])[0]
-        p += 2
-        end = min(len(body), p + ext_total)
-        while p + 4 <= end:
-            ext_type, ext_len = struct.unpack("!HH", body[p : p + 4])
-            p += 4
-            if ext_type == 0:  # server_name
-                q = p + 2
-                while q + 3 <= p + ext_len:
-                    name_type = body[q]
-                    name_len = struct.unpack("!H", body[q + 1 : q + 3])[0]
-                    q += 3
-                    if name_type == 0:
-                        return body[q : q + name_len].decode("ascii", "strict").lower()
-                    q += name_len
-                return None
-            p += ext_len
-    except (IndexError, struct.error, UnicodeDecodeError):
-        return None
-    return None
+class ForwarderError(Exception):
+    """A request the forwarder refuses. ``kind`` is a fixed, content-free label."""
 
-
-def _read_tls_record(sock: socket.socket, deadline: float) -> bytes:
-    buf = b""
-    need = 5
-    while len(buf) < need:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("client hello timeout")
-        sock.settimeout(remaining)
-        chunk = sock.recv(need - len(buf))
-        if not chunk:
-            raise ConnectionError("client closed before hello")
-        buf += chunk
-        if len(buf) == 5 and need == 5:
-            rec_len = struct.unpack("!H", buf[3:5])[0]
-            if rec_len > MAX_CLIENT_HELLO_BYTES:
-                raise ValueError("client hello too large")
-            need = 5 + rec_len
-    return buf
-
-
-class AllowlistProxy:
-    """One allowed ``host:port``; numeric loopback listener; in-memory audit tuples."""
-
-    def __init__(
-        self,
-        allowed_host: str,
-        allowed_port: int,
-        listen_port: int = 0,
-        resolve_override: Optional[Dict[Tuple[str, int], Tuple[str, int]]] = None,
-        audit_path: Optional[str] = None,
-        require_sni: bool = True,
-    ) -> None:
-        host = allowed_host.lower()
-        if not HOST_RE.match(host) or re.match(r"^[0-9.]+$", host) or not (0 < int(allowed_port) < 65536):
-            raise ValueError("invalid allowlisted host or port")
-        self.allowed = (host, int(allowed_port))
-        self.listen_port = int(listen_port)
-        self.resolve_override = dict(resolve_override or {})
-        self.audit_path = audit_path
-        self.require_sni = require_sni
-        self.audit: List[Tuple[str, str, int, int, int]] = []
-        self._lock = threading.Lock()
-        self._server: Optional[socketserver.ThreadingTCPServer] = None
-        self._thread: Optional[threading.Thread] = None
-
-    # -- audit ---------------------------------------------------------------------------------
-    def _record(self, decision: str, host: str, port: int, up: int = 0, down: int = 0) -> None:
-        safe_host = host if HOST_RE.match(host or "") else "<invalid>"
-        entry = (decision, safe_host, int(port) if isinstance(port, int) else 0, int(up), int(down))
-        with self._lock:
-            self.audit.append(entry)
-            if self.audit_path:
-                with open(self.audit_path, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps({"decision": entry[0], "host": entry[1], "port": entry[2], "bytes_up": entry[3], "bytes_down": entry[4], "at": int(time.time())}) + "\n")
-
-    def audit_snapshot(self) -> List[Tuple[str, str, int, int, int]]:
-        with self._lock:
-            return list(self.audit)
-
-    # -- lifecycle -----------------------------------------------------------------------------
-    def start(self) -> Tuple[str, int]:
-        proxy = self
-
-        class Handler(socketserver.BaseRequestHandler):
-            def handle(self) -> None:  # noqa: D401
-                proxy._handle(self.request)
-
-        class Server(socketserver.ThreadingTCPServer):
-            allow_reuse_address = True
-            daemon_threads = True
-
-        self._server = Server(("127.0.0.1", self.listen_port), Handler)
-        self._thread = threading.Thread(target=self._server.serve_forever, name="triage-proxy", daemon=True)
-        self._thread.start()
-        return self._server.server_address  # type: ignore[return-value]
-
-    @property
-    def address(self) -> Tuple[str, int]:
-        assert self._server is not None
-        return self._server.server_address  # type: ignore[return-value]
-
-    def stop(self) -> None:
-        if self._server is not None:
-            self._server.shutdown()
-            self._server.server_close()
-            self._server = None
-
-    def __enter__(self) -> "AllowlistProxy":
-        self.start()
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.stop()
-
-    # -- request handling ----------------------------------------------------------------------
-    def _deny(self, client: socket.socket, decision: str, host: str = "", port: int = 0) -> None:
-        self._record(decision, host, port)
-        try:
-            client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        except OSError:
-            pass
-
-    def _handle(self, client: socket.socket) -> None:
-        try:
-            client.settimeout(10.0)
-            head = b""
-            while b"\r\n\r\n" not in head:
-                chunk = client.recv(1024)
-                if not chunk:
-                    return
-                head += chunk
-                if len(head) > MAX_HEADER_BYTES:
-                    return self._deny(client, "deny_header_too_large")
-            request_line = head.split(b"\r\n", 1)[0].decode("latin-1")
-            parts = request_line.split(" ")
-            if len(parts) != 3 or parts[0] != "CONNECT" or not parts[2].startswith("HTTP/1."):
-                return self._deny(client, "deny_method")
-            target = parts[1]
-            m = re.match(r"^\[?([A-Za-z0-9.\-:]+?)\]?:(\d{1,5})$", target)
-            if not m:
-                return self._deny(client, "deny_target")
-            host, port = m.group(1).lower(), int(m.group(2))
-            if (host, port) != self.allowed:
-                return self._deny(client, "deny_host", host, port)
-            # Bytes already read past the header would be the start of the TLS stream: refuse
-            # pipelining so the SNI check always sees the first record.
-            if head.index(b"\r\n\r\n") + 4 != len(head):
-                return self._deny(client, "deny_pipelined", host, port)
-            upstream_addr = self.resolve_override.get((host, port), (host, port))
-            try:
-                upstream = socket.create_connection(upstream_addr, timeout=CONNECT_TIMEOUT_S)
-            except OSError:
-                self._record("upstream_unreachable", host, port)
-                client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                return
-            with upstream:
-                client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                first = b""
-                if self.require_sni:
-                    try:
-                        first = _read_tls_record(client, time.monotonic() + 10.0)
-                    except (OSError, ValueError, TimeoutError, ConnectionError):
-                        self._record("deny_no_client_hello", host, port)
-                        return
-                    if parse_sni(first) != host:
-                        self._record("deny_sni_mismatch", host, port)
-                        return
-                    upstream.sendall(first)
-                up, down = self._relay(client, upstream)
-                self._record("allow", host, port, up + len(first), down)
-        except OSError:
-            return
-
-    @staticmethod
-    def _relay(a: socket.socket, b: socket.socket) -> Tuple[int, int]:
-        up = down = 0
-        a.setblocking(False)
-        b.setblocking(False)
-        socks = [a, b]
-        last = time.monotonic()
-        while True:
-            readable, _, errored = select.select(socks, [], socks, 1.0)
-            if errored:
-                break
-            if not readable:
-                if time.monotonic() - last > IDLE_TIMEOUT_S:
-                    break
-                continue
-            last = time.monotonic()
-            closed = False
-            for s in readable:
-                try:
-                    data = s.recv(65536)
-                except (BlockingIOError, InterruptedError):
-                    continue
-                except OSError:
-                    closed = True
-                    break
-                if not data:
-                    closed = True
-                    break
-                other = b if s is a else a
-                # Bounded send: a peer that stops reading cannot pin this thread forever.
-                other.settimeout(SEND_TIMEOUT_S)
-                try:
-                    other.sendall(data)
-                except OSError:  # includes socket.timeout
-                    closed = True
-                    break
-                finally:
-                    other.setblocking(False)
-                if s is a:
-                    up += len(data)
-                else:
-                    down += len(data)
-            if closed:
-                break
-        return up, down
+    def __init__(self, kind: str, status: int = 403) -> None:
+        super().__init__(kind)
+        self.kind = kind
+        self.status = status
 
 
 def host_port_from_base_url(base_url: str) -> Tuple[str, int]:
-    """``https://host[:port]/path`` -> ``(host, port)``; only https is accepted."""
-    from urllib.parse import urlsplit
-
+    """``https://host[:port]/path`` -> ``(host, port)``; only https is accepted for the upstream."""
     parts = urlsplit(base_url)
     if parts.scheme != "https" or not parts.hostname:
         raise ValueError("baseURL must be an absolute https URL")
@@ -285,4 +82,387 @@ def host_port_from_base_url(base_url: str) -> Tuple[str, int]:
     return host, parts.port or 443
 
 
-__all__ = ["AllowlistProxy", "host_port_from_base_url", "parse_sni"]
+def messages_path(base_url: str) -> str:
+    """DSH ``messagesApiRoot(baseURL) + '/messages'`` (``/v1`` appended unless already present)."""
+    path = urlsplit(base_url).path.rstrip("/")
+    if not re.match(r"^(/[A-Za-z0-9._~-]+)*$", path):
+        raise ValueError("baseURL path must be plain path segments")
+    root = path if path.endswith("/v1") else path + "/v1"
+    return root + "/messages"
+
+
+def child_base_url(base_url: str) -> str:
+    """The ``http:`` origin the sandboxed child is given (same host and path, no port)."""
+    host, _ = host_port_from_base_url(base_url)
+    return "http://%s%s" % (host, urlsplit(base_url).path.rstrip("/"))
+
+
+def address_is_public(addr: str) -> bool:
+    ip = ipaddress.ip_address(addr)
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return False
+    # Globally routable only: excludes private, loopback, link-local, shared (100.64/10), benchmark,
+    # documentation, NAT64, multicast and reserved space.
+    return bool(ip.is_global) and not (ip.is_multicast or ip.is_reserved or ip.is_loopback or ip.is_link_local
+                                       or getattr(ip, "is_site_local", False))
+
+
+def _strict_json(raw: bytes) -> Any:
+    def pairs(items: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in items:
+            if k in out:
+                raise ValueError("duplicate key")
+            out[k] = v
+        return out
+
+    def no_constants(name: str) -> Any:
+        raise ValueError("non-standard constant")
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=no_constants)
+
+
+class Policy:
+    """What one approved run may send (all checked in the trusted process)."""
+
+    def __init__(self, base_url: str, model: str, effort: str, rubric: str) -> None:
+        self.host, self.port = host_port_from_base_url(base_url)
+        self.path = messages_path(base_url)
+        self.model = model
+        self.effort = effort
+        self.rubric = rubric
+
+    def check_body(self, body: Any) -> None:
+        if not isinstance(body, dict):
+            raise ForwarderError("body_not_object")
+        if "tools" in body or "tool_choice" in body or "mcp_servers" in body:
+            raise ForwarderError("body_tools")
+        if body.get("model") != self.model:
+            raise ForwarderError("body_model")
+        if body.get("system") != self.rubric:
+            raise ForwarderError("body_system")
+        if self.effort != "off":
+            oc = body.get("output_config")
+            if not isinstance(oc, dict) or oc.get("effort") != self.effort:
+                raise ForwarderError("body_effort")
+        msgs = body.get("messages")
+        if not (isinstance(msgs, list) and len(msgs) == 1 and isinstance(msgs[0], dict) and msgs[0].get("role") == "user"):
+            raise ForwarderError("body_turns")
+        content = msgs[0].get("content")
+        blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
+        if not isinstance(blocks, list) or not blocks or any(
+                not isinstance(b, dict) or b.get("type") != "text" or not isinstance(b.get("text"), str) for b in blocks):
+            raise ForwarderError("body_content")
+
+
+class _Deadline:
+    def __init__(self, seconds: float) -> None:
+        self.at = time.monotonic() + seconds
+
+    def left(self) -> float:
+        remaining = self.at - time.monotonic()
+        if remaining <= 0:
+            raise ForwarderError("deadline", 504)
+        return remaining
+
+
+class TrustedForwarder:
+    """Loopback TCP listener; one approved upstream; injected credentials; content-free audit."""
+
+    def __init__(self, policy: Policy, api_key: Callable[[], str], listen_port: int = 0,
+                 max_connections: int = MAX_CONNECTIONS, connection_deadline_s: float = CONNECTION_DEADLINE_S,
+                 # Test-only (never from broker.json): a resolve map, permission for non-public
+                 # test addresses, and a CA file for a local mock TLS endpoint.
+                 _resolve_override: Optional[Dict[Tuple[str, int], Tuple[str, int]]] = None,
+                 _allow_private: bool = False, _cafile: Optional[str] = None) -> None:
+        self.policy = policy
+        self._api_key = api_key
+        self.listen_port = int(listen_port)
+        self.connection_deadline_s = connection_deadline_s
+        self._slots = threading.BoundedSemaphore(max_connections)
+        self._resolve_override = dict(_resolve_override or {})
+        self._allow_private = _allow_private
+        self._cafile = _cafile
+        self._audit: Deque[Tuple[str, str, int, int, int]] = collections.deque(maxlen=AUDIT_MAX)
+        self._lock = threading.Lock()
+        self._active: Set[socket.socket] = set()
+        self._server: Optional[socketserver.ThreadingTCPServer] = None
+        self._stopped = False
+
+    # -- audit ---------------------------------------------------------------------------------
+    def _record(self, decision: str, label: str, status: int = 0, up: int = 0, down: int = 0) -> None:
+        with self._lock:
+            self._audit.append((decision, label, int(status), int(up), int(down)))
+
+    def audit_snapshot(self) -> List[Tuple[str, str, int, int, int]]:
+        with self._lock:
+            return list(self._audit)
+
+    # -- lifecycle -----------------------------------------------------------------------------
+    def start(self) -> Tuple[str, int]:
+        fwd = self
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self) -> None:  # noqa: D401
+                fwd._handle(self.request)
+
+        class Server(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+            block_on_close = False
+
+        self._server = Server(("127.0.0.1", self.listen_port), Handler)
+        threading.Thread(target=self._server.serve_forever, name="triage-forwarder", daemon=True).start()
+        return self._server.server_address  # type: ignore[return-value]
+
+    @property
+    def address(self) -> Tuple[str, int]:
+        assert self._server is not None
+        return self._server.server_address  # type: ignore[return-value]
+
+    def stop(self) -> None:
+        self._stopped = True
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        with self._lock:
+            active = list(self._active)
+            self._active.clear()
+        for s in active:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    def __enter__(self) -> "TrustedForwarder":
+        self.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop()
+
+    def _track(self, s: socket.socket) -> None:
+        with self._lock:
+            if self._stopped:
+                raise ForwarderError("stopped", 503)
+            self._active.add(s)
+
+    def _untrack(self, s: socket.socket) -> None:
+        with self._lock:
+            self._active.discard(s)
+
+    # -- request handling ----------------------------------------------------------------------
+    def _respond(self, client: socket.socket, status: int) -> None:
+        reason = {403: "Forbidden", 400: "Bad Request", 502: "Bad Gateway", 503: "Service Unavailable",
+                  504: "Gateway Timeout", 413: "Payload Too Large"}.get(status, "Error")
+        try:
+            client.settimeout(2.0)
+            client.sendall(b"HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" % (status, reason.encode()))
+        except OSError:
+            pass
+
+    def _handle(self, client: socket.socket) -> None:
+        if not self._slots.acquire(blocking=False):
+            self._record("deny_busy", "other")
+            self._respond(client, 503)
+            return
+        try:
+            self._track(client)
+            deadline = _Deadline(self.connection_deadline_s)
+            try:
+                head, rest = self._read_head(client, deadline)
+                headers, length = self._parse_request(head)
+                body_raw = self._read_body(client, rest, length, deadline)
+                try:
+                    body = _strict_json(body_raw)
+                except (ValueError, UnicodeDecodeError, RecursionError):
+                    raise ForwarderError("body_json")
+                self.policy.check_body(body)
+                self._forward(client, headers, body_raw, deadline)
+            except ForwarderError as exc:
+                self._record("deny_" + exc.kind, "approved" if exc.kind.startswith(("body_", "upstream_", "deadline")) else "other",
+                             exc.status)
+                self._respond(client, exc.status)
+            except socket.timeout:
+                # A client that trickles bytes is cut at the absolute deadline with a definite answer.
+                self._record("deny_deadline", "other", 408)
+                self._respond(client, 408)
+            except OSError:
+                self._record("client_error", "other")
+        finally:
+            self._untrack(client)
+            self._slots.release()
+
+    def _read_head(self, client: socket.socket, deadline: _Deadline) -> Tuple[bytes, bytes]:
+        buf = b""
+        header_deadline = time.monotonic() + HEADER_DEADLINE_S
+        while b"\r\n\r\n" not in buf:
+            left = min(deadline.left(), header_deadline - time.monotonic())
+            if left <= 0:
+                raise ForwarderError("header_timeout", 408)
+            client.settimeout(left)
+            chunk = client.recv(4096)
+            if not chunk:
+                raise ForwarderError("closed", 400)
+            buf += chunk
+            if len(buf) > MAX_HEADER_BYTES:
+                raise ForwarderError("header_too_large", 431)
+        head, rest = buf.split(b"\r\n\r\n", 1)
+        return head, rest
+
+    def _parse_request(self, head: bytes) -> Tuple[Dict[str, str], int]:
+        lines = head.split(b"\r\n")
+        parts = lines[0].split(b" ")
+        if len(parts) != 3 or parts[0] != b"POST" or parts[2] != b"HTTP/1.1":
+            raise ForwarderError("method")
+        target = parts[1].decode("ascii", "strict") if parts[1].isascii() else ""
+        u = urlsplit(target)
+        if (u.scheme != "http" or (u.hostname or "") != self.policy.host or u.port not in (None, 80)
+                or u.username or u.password or u.query or u.fragment or u.path != self.policy.path
+                or target != "http://%s%s%s" % (self.policy.host, ":80" if u.port == 80 else "", self.policy.path)):
+            raise ForwarderError("target")
+        headers: Dict[str, str] = {}
+        if len(lines) - 1 > MAX_HEADERS:
+            raise ForwarderError("header_count")
+        for line in lines[1:]:
+            name, sep, value = line.partition(b":")
+            if not sep or not TOKEN_RE.match(name) or not HEADER_VALUE_RE.match(value):
+                raise ForwarderError("header_syntax", 400)
+            key = name.decode("ascii").lower()
+            if key in headers:
+                raise ForwarderError("header_duplicate", 400)
+            headers[key] = value.decode("ascii").strip()
+        if headers.get("host") not in (self.policy.host, "%s:80" % self.policy.host):
+            raise ForwarderError("host")
+        if "transfer-encoding" in headers or "expect" in headers or "upgrade" in headers:
+            raise ForwarderError("transfer_coding", 400)
+        cl = headers.get("content-length", "")
+        if not cl.isdigit() or len(cl) > 7:
+            raise ForwarderError("content_length", 411)
+        length = int(cl)
+        if length > MAX_BODY_BYTES:
+            raise ForwarderError("body_too_large", 413)
+        if not headers.get("content-type", "").lower().startswith("application/json"):
+            raise ForwarderError("content_type", 415)
+        return headers, length
+
+    def _read_body(self, client: socket.socket, rest: bytes, length: int, deadline: _Deadline) -> bytes:
+        body = rest
+        if len(body) > length:
+            raise ForwarderError("pipelined", 400)
+        while len(body) < length:
+            client.settimeout(deadline.left())
+            chunk = client.recv(min(65536, length - len(body)))
+            if not chunk:
+                raise ForwarderError("closed", 400)
+            body += chunk
+        return body
+
+    def _resolve(self) -> Tuple[str, int]:
+        target = self._resolve_override.get((self.policy.host, self.policy.port))
+        if target is not None:
+            addr, port = target
+        else:
+            try:
+                infos = socket.getaddrinfo(self.policy.host, self.policy.port, type=socket.SOCK_STREAM)
+            except OSError:
+                raise ForwarderError("upstream_dns", 502)
+            addrs = [i[4][0] for i in infos]
+            if not addrs:
+                raise ForwarderError("upstream_dns", 502)
+            # Every resolved address must be public: one private answer fails the request.
+            if not self._allow_private and not all(address_is_public(a) for a in addrs):
+                raise ForwarderError("upstream_address", 502)
+            addr, port = addrs[0], self.policy.port
+        if not self._allow_private and not address_is_public(addr):
+            raise ForwarderError("upstream_address", 502)
+        return addr, port
+
+    def _tls_context(self) -> ssl.SSLContext:
+        ctx = ssl.create_default_context(cafile=self._cafile) if self._cafile else ssl.create_default_context()
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        return ctx
+
+    def _forward(self, client: socket.socket, headers: Dict[str, str], body: bytes, deadline: _Deadline) -> None:
+        addr, port = self._resolve()
+        try:
+            raw = socket.create_connection((addr, port), timeout=min(CONNECT_TIMEOUT_S, deadline.left()))
+        except OSError:
+            raise ForwarderError("upstream_unreachable", 502)
+        self._track(raw)
+        try:
+            try:
+                upstream = self._tls_context().wrap_socket(raw, server_hostname=self.policy.host)
+            except ssl.SSLError:
+                raise ForwarderError("upstream_tls", 502)
+            except OSError:
+                raise ForwarderError("upstream_unreachable", 502)
+            self._track(upstream)
+            try:
+                authority = self.policy.host if self.policy.port == 443 else "%s:%d" % (self.policy.host, self.policy.port)
+                out = ["POST %s HTTP/1.1" % self.policy.path, "Host: %s" % authority,
+                       "Content-Length: %d" % len(body), "Connection: close", "Accept-Encoding: identity"]
+                for k in sorted(headers):
+                    if k in FORWARD_REQUEST_HEADERS and k not in DROP_ALWAYS:
+                        out.append("%s: %s" % (k, headers[k]))
+                out.append("x-api-key: %s" % self._api_key())
+                upstream.settimeout(deadline.left())
+                upstream.sendall(("\r\n".join(out) + "\r\n\r\n").encode("latin-1") + body)
+                del out
+                resp = http.client.HTTPResponse(upstream, method="POST")
+                upstream.settimeout(deadline.left())
+                try:
+                    resp.begin()
+                except (http.client.HTTPException, ValueError):
+                    raise ForwarderError("upstream_protocol", 502)
+                down = self._relay_response(client, upstream, resp, deadline)
+                self._record("allow", "approved", resp.status, len(body), down)
+            finally:
+                self._untrack(upstream)
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
+        finally:
+            self._untrack(raw)
+            try:
+                raw.close()
+            except OSError:
+                pass
+
+    def _relay_response(self, client: socket.socket, upstream: socket.socket, resp: http.client.HTTPResponse,
+                        deadline: _Deadline) -> int:
+        lines = ["HTTP/1.1 %d %s" % (resp.status, re.sub(r"[^\x20-\x7e]", "", resp.reason or "")[:64])]
+        for k, v in resp.getheaders():
+            if k.lower() in FORWARD_RESPONSE_HEADERS and HEADER_VALUE_RE.match(v.encode("latin-1", "replace")):
+                lines.append("%s: %s" % (k.lower(), v))
+        lines += ["Transfer-Encoding: chunked", "Connection: close"]
+        client.settimeout(deadline.left())
+        client.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+        down = 0
+        while True:
+            upstream.settimeout(deadline.left())  # every read is bounded by the absolute deadline
+            try:
+                chunk = resp.read1(65536)
+            except (http.client.HTTPException, ValueError):
+                raise ForwarderError("upstream_protocol", 502)
+            if not chunk:
+                break
+            down += len(chunk)
+            if down > MAX_RESPONSE_BYTES:
+                raise ForwarderError("upstream_too_large", 502)
+            client.settimeout(deadline.left())
+            client.sendall(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+        client.sendall(b"0\r\n\r\n")
+        return down
+
+
+__all__ = ["TrustedForwarder", "Policy", "ForwarderError", "host_port_from_base_url", "messages_path", "child_base_url",
+           "address_is_public"]

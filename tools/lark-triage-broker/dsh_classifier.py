@@ -5,30 +5,32 @@ One classification = one fresh process tree:
     /usr/bin/sandbox-exec -f <run_root>/triage.sbpl \
       <physical node> <dsh>/lib/bin.js --profile triage --json -
 
-* ``run_root`` (0700) holds ``cwd/ home/ dsh/ agents/ tmp/``, the profile and the policy, and is
-  deleted in ``finally`` after the child is reaped (success, error or timeout).
+* ``run_root`` (0700) holds ``cwd/ home/ dsh/ agents/ tmp/``, the profile and the policy. It is
+  deleted after the child is reaped (success, error or timeout). A pid record OUTSIDE the run root
+  lets the next Broker start reap an orphan after an abrupt Broker death.
 * The profile is the empty-bundle 12-row composition from the fact pack: no tool producers, no
   MCP, no instructions/skills, no persistence; the rubric goes through ``system-prompt``.
-* Network: the Seatbelt policy allows exactly one outbound destination, the Broker's own
-  allowlist proxy (``proxy.AllowlistProxy``) on a numeric loopback port; the proxy only CONNECTs
-  to the single ``baseURL`` host:port.
-* The API key comes from the macOS Keychain at run time and reaches the child ONLY through its
-  environment (``PILOT_DSH_API_KEY``): never argv, files, the policy, or logs.
+* Network: the Seatbelt policy allows exactly one outbound TCP destination, the Broker's trusted
+  forwarder (``proxy.TrustedForwarder``) on a numeric loopback port. The child's ``baseURL`` is the
+  ``http:`` form of the approved origin. The forwarder enforces request authority and content,
+  upstream address and TLS identity, and injects the API key, so the key never enters the sandbox.
+* Approval is bound to a fresh install snapshot (physical Node and its dylib closure, every file of
+  the DSH installation by metadata, native addons), the route, the credential reference, the policy
+  and the rubric. The Broker recomputes it immediately before every launch.
 """
 
 import hashlib
 import json
 import os
 import re
+import selectors
 import shutil
 import signal
-
 import struct
 import subprocess
 import tempfile
-import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import proxy as proxy_mod
 import schema
@@ -48,8 +50,12 @@ DEFAULT_NODE = "/opt/homebrew/bin/node"
 DEFAULT_DSH_ROOT = "/opt/homebrew/lib/node_modules/@deepseek-ai/dsh"
 EXPECTED_DSH_VERSION = "0.2.2-rc.5"
 DEFAULT_MODEL = "DeepSeek-V4.1-Flash-1017-Cadk"
-ADAPTER_VERSION = "dsh-native-zero-tool/1"
+ADAPTER_VERSION = "dsh-native-zero-tool/2"
 API_KEY_ENV = "PILOT_DSH_API_KEY"
+# DSH needs a non-empty credential variable; the real key is added by the trusted forwarder.
+CHILD_KEY_PLACEHOLDER = "broker-injected-credential"
+# A fixed physical-looking run root used only to hash the policy template into the fingerprint.
+POLICY_TEMPLATE_ROOT = "/private/var/empty/triage-policy-template"
 
 # The 12 rows of the lean headless tree (id, package, config). Order matters for the golden file.
 PLUGIN_ROWS: Tuple[Tuple[str, str], ...] = (
@@ -71,6 +77,7 @@ LIMITS = {
     "wall_ms": 90_000,
     "stdout_max_bytes": 262_144,
     "stdin_max_bytes": 24_576,
+    # UTF-16 code units (what the JS side counts) AND Python code points must both fit.
     "stdin_max_chars": 12_000,
     "term_grace_s": 5.0,
 }
@@ -83,10 +90,10 @@ SYSCTL_NAMES = (
 )
 SYSCTL_PREFIXES = ("hw.", "machdep.cpu.")
 
-SYSTEM_IMAGE_SUBPATHS = (
-    "/usr/lib",
-    "/System/Library/Frameworks",
-    "/System/Library/PrivateFrameworks",
+# Executable mappings from the OS: dyld itself and the dyld shared cache directory, nothing else
+# (verified on macOS 27.0.1 / Node 26.13.0: no framework tree, no other /usr/lib file is needed).
+SYSTEM_EXEC_LITERALS = ("/usr/lib/dyld",)
+SYSTEM_EXEC_SUBPATHS = (
     "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
     "/System/Cryptexes/OS/System/Library/dyld",
 )
@@ -100,9 +107,28 @@ class ClassifierError(Exception):
         self.kind = kind
 
 
-# Health-affecting failures (no retry; health turns red; observations go to held_health).
-HEALTH_KINDS = {"fingerprint_mismatch", "keychain_unavailable", "auth_rejected", "policy_denied", "spawn_failed",
-                "dsh_version", "rubric_invalid", "composition_invalid"}
+# Health-affecting failures: no retry, health turns red, the affected work goes to held_health.
+# Security / policy / authentication anomalies are here; ordinary transient failures are not.
+HEALTH_KINDS = {
+    "fingerprint_mismatch", "keychain_unavailable", "auth_rejected", "policy_denied", "spawn_failed",
+    "dsh_version", "rubric_invalid", "composition_invalid", "tool_event", "policy_violation", "unexpected_steps",
+    "upstream_tls", "upstream_address", "cleanup_failed",
+}
+
+
+# ---------------------------------------------------------------------------------------------
+# Keychain identifiers (shared by configure-dsh and the loader)
+# ---------------------------------------------------------------------------------------------
+
+KEYCHAIN_SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+KEYCHAIN_ACCOUNT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,127}$")
+
+
+def validate_keychain_ids(service: str, account: str) -> None:
+    if not isinstance(service, str) or not KEYCHAIN_SERVICE_RE.match(service):
+        raise ValueError("keychain service must match %s" % KEYCHAIN_SERVICE_RE.pattern)
+    if not isinstance(account, str) or not KEYCHAIN_ACCOUNT_RE.match(account):
+        raise ValueError("keychain account must match %s" % KEYCHAIN_ACCOUNT_RE.pattern)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -111,27 +137,41 @@ HEALTH_KINDS = {"fingerprint_mismatch", "keychain_unavailable", "auth_rejected",
 
 _LC_DYLIBS = {0xC, 0x80000018, 0x8000001F, 0x20, 0x80000023}
 _LC_RPATH = 0x8000001C
+_ARM64 = 0x0100000C
 
 
 def _cstr(data: bytes, off: int) -> str:
     return data[off:data.index(b"\0", off)].decode("utf-8")
 
 
-def _load_commands(path: str) -> Tuple[List[str], List[str]]:
+def _macho_slice(path: str) -> bytes:
     with open(path, "rb") as fh:
         data = fh.read(1 << 20)
-    magic = struct.unpack("<I", data[:4])[0]
+    magic = struct.unpack("<I", data[:4])[0] if len(data) >= 4 else 0
     if magic in (0xBEBAFECA, 0xCAFEBABE):  # fat binary
         n = struct.unpack(">I", data[4:8])[0]
         for i in range(n):
             cputype, _, off, size, _ = struct.unpack(">iiIII", data[8 + 20 * i:28 + 20 * i])
-            if cputype == 0x0100000C:
+            if cputype == _ARM64:
                 with open(path, "rb") as fh:
                     fh.seek(off)
-                    data = fh.read(min(size, 1 << 20))
-                break
-        magic = struct.unpack("<I", data[:4])[0]
-    if magic != 0xFEEDFACF:
+                    return fh.read(min(size, 1 << 20))
+        return b""
+    return data
+
+
+def is_native_image(path: str) -> bool:
+    """A 64-bit arm64 Mach-O image (the only kind this host can map)."""
+    try:
+        data = _macho_slice(path)
+    except OSError:
+        return False
+    return len(data) >= 8 and struct.unpack("<I", data[:4])[0] == 0xFEEDFACF and struct.unpack("<i", data[4:8])[0] == _ARM64
+
+
+def _load_commands(path: str) -> Tuple[List[str], List[str]]:
+    data = _macho_slice(path)
+    if len(data) < 32 or struct.unpack("<I", data[:4])[0] != 0xFEEDFACF:
         raise ClassifierError("composition_invalid", "not a 64-bit Mach-O image")
     ncmds = struct.unpack("<I", data[16:20])[0]
     off = 32
@@ -216,6 +256,100 @@ def _ancestors(path: str) -> List[str]:
 
 
 # ---------------------------------------------------------------------------------------------
+# Install snapshot (fingerprint input) and approval content digest
+# ---------------------------------------------------------------------------------------------
+
+def _walk(root: str) -> Iterator[Tuple[str, os.stat_result, str]]:
+    """Deterministic no-follow walk: (relative path, lstat, link target)."""
+    stack = [root]
+    while stack:
+        d = stack.pop()
+        with os.scandir(d) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for e in reversed(entries):
+            st = e.stat(follow_symlinks=False)
+            link = os.readlink(e.path) if e.is_symlink() else ""
+            yield os.path.relpath(e.path, root), st, link
+            if e.is_dir(follow_symlinks=False):
+                stack.append(e.path)
+
+
+def install_snapshot(node_path: str, dsh_root: str) -> Dict[str, Any]:
+    """Metadata snapshot of everything the run can execute or load: the physical Node and its
+    non-system dylib closure, and EVERY entry of the DSH installation (path, mode, size, mtime,
+    ctime, inode, link target; ctime cannot be set from user space). The arm64 native addons are
+    listed too (none is mapped executable; the list makes an added addon visible in approval)."""
+    node_real = os.path.realpath(node_path)
+    dsh_real = os.path.realpath(dsh_root)
+    h = hashlib.sha256()
+    addons: List[str] = []
+    for real in sorted(image_closure(node_real)):
+        st = os.stat(real)
+        h.update(("img\0%s\0%d\0%d\0%d\0%d\n" % (real, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino)).encode())
+    count = 0
+    for rel, st, link in _walk(dsh_real):
+        count += 1
+        h.update(("f\0%s\0%o\0%d\0%d\0%d\0%d\0%s\n" % (rel, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+                                                     st.st_ino, link)).encode("utf-8", "surrogateescape"))
+        if rel.endswith(".node") and not link and os.path.isfile(os.path.join(dsh_real, rel)):
+            full = os.path.join(dsh_real, rel)
+            if is_native_image(full):
+                addons.append(full)
+    return {"node": node_real, "dsh_root": dsh_real, "metadata_sha256": h.hexdigest(), "entries": count,
+            "native_addons": sorted(addons)}
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def install_content_sha256(node_path: str, dsh_root: str) -> str:
+    """Full content digest (approval only): Node, its dylib closure and every regular DSH file."""
+    h = hashlib.sha256()
+    for real in sorted(image_closure(os.path.realpath(node_path))):
+        h.update(("img\0%s\0%s\n" % (real, _sha256_file(real))).encode())
+    dsh_real = os.path.realpath(dsh_root)
+    for rel, st, link in _walk(dsh_real):
+        if link:
+            h.update(("l\0%s\0%s\n" % (rel, link)).encode("utf-8", "surrogateescape"))
+        elif os.path.isfile(os.path.join(dsh_real, rel)) and not os.path.islink(os.path.join(dsh_real, rel)):
+            h.update(("f\0%s\0%s\n" % (rel, _sha256_file(os.path.join(dsh_real, rel)))).encode("utf-8", "surrogateescape"))
+    return h.hexdigest()
+
+
+def code_sha256() -> str:
+    """The Broker's own trusted code (adapter, forwarder, schema, DB layer, daemon)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    h = hashlib.sha256()
+    for name in ("dsh_classifier.py", "proxy.py", "schema.py", "broker_db.py", "triage_broker.py"):
+        h.update(("%s\0%s\n" % (name, _sha256_file(os.path.join(here, name)))).encode())
+    return h.hexdigest()
+
+
+def fingerprint(snapshot: Dict[str, Any], base_url: str, model: str, effort: str, rubric: str,
+                credential_ref: Tuple[str, str], policy_text: str) -> str:
+    """Approval identity: install snapshot + effective route + non-secret credential reference +
+    the generated policy + the rubric + the Broker's own code. Any change requires a new approval."""
+    parts = {
+        "adapter": ADAPTER_VERSION,
+        "install": snapshot["metadata_sha256"],
+        "node": snapshot["node"],
+        "dsh_root": snapshot["dsh_root"],
+        "native_addons": snapshot["native_addons"],
+        "route": [base_url, model, effort],
+        "credential_ref": list(credential_ref),
+        "policy_sha256": hashlib.sha256(policy_text.encode("utf-8")).hexdigest(),
+        "rubric_sha256": hashlib.sha256(rubric.encode("utf-8")).hexdigest(),
+        "code_sha256": code_sha256(),
+    }
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+# ---------------------------------------------------------------------------------------------
 # Seatbelt policy
 # ---------------------------------------------------------------------------------------------
 
@@ -235,23 +369,25 @@ def openssl_dir_for(images: Iterable[str]) -> Optional[str]:
 
 
 def build_sbpl(run_root: str, proxy_port: int, node_path: str, dsh_root: str, deny_paths: Sequence[str] = (),
-               extra_read_files: Sequence[str] = ()) -> str:
-    """``(deny default)`` policy: exec only the physical Node; read-only Node closure, DSH package,
-    TLS config / roots and finite system images; read/write only the physical run root; one
-    outbound destination (the proxy's loopback port); explicit denials for sensitive paths."""
+               extra_read_files: Sequence[str] = (), check_root: bool = True) -> str:
+    """``(deny default)`` policy: exec only the physical Node; executable maps only for Node, its
+    dylib closure, dyld and the shared cache (the zero-tool composition loads no native addon, so
+    no DSH file is mapped executable); read-only DSH package and TLS config; read/write only the
+    physical run root; ONE outbound TCP destination (the forwarder's loopback port); explicit
+    denials for sensitive paths."""
     node_real = os.path.realpath(node_path)
     dsh_real = os.path.realpath(dsh_root)
-    root_real = os.path.realpath(run_root)
-    if root_real != run_root:
+    root_real = os.path.realpath(run_root) if check_root else run_root
+    if check_root and root_real != run_root:
         raise ClassifierError("composition_invalid", "run root must be a physical path")
     if not (0 < int(proxy_port) < 65536):
         raise ClassifierError("composition_invalid", "proxy port")
     images = image_closure(node_real)
-    read_map: set = set()
+    exec_map: set = set()
     meta: set = set()
     for real, via in images.items():
-        read_map.add(real)
-        read_map.update(resolution_chain(via))
+        exec_map.add(real)
+        exec_map.update(resolution_chain(via))
         for p in (real, via):
             meta.update(_ancestors(p))
     read_only: set = set()
@@ -274,12 +410,13 @@ def build_sbpl(run_root: str, proxy_port: int, node_path: str, dsh_root: str, de
         "(deny default)",
         ";; generated by %s; do not edit" % ADAPTER_VERSION,
         "(allow process-exec (literal %s))" % _q(node_real),
-        "(allow file-read* file-map-executable %s)" % lit(read_map),
-        "(allow file-read* file-map-executable %s)" % " ".join("(subpath %s)" % _q(p) for p in SYSTEM_IMAGE_SUBPATHS),
+        "(allow file-read* file-map-executable %s)" % lit(exec_map),
+        "(allow file-read* file-map-executable %s %s)" % (lit(SYSTEM_EXEC_LITERALS),
+                                                          " ".join("(subpath %s)" % _q(p) for p in SYSTEM_EXEC_SUBPATHS)),
         "(allow file-read* (subpath %s))" % _q(dsh_real),
-        "(allow file-map-executable (subpath %s))" % _q(dsh_real),
         "(allow file-read-metadata %s)" % lit(meta),
-        "(allow file-read* (literal \"/\"))",
+        # dyld aborts without listing "/" (metadata + data); no other read on "/" is granted.
+        "(allow file-read-metadata file-read-data (literal \"/\"))",
         "(allow file-read* file-write-data (literal \"/dev/null\"))",
         "(allow sysctl-read %s %s)" % (" ".join("(sysctl-name %s)" % _q(n) for n in SYSCTL_NAMES),
                                         " ".join("(sysctl-name-prefix %s)" % _q(n) for n in SYSCTL_PREFIXES)),
@@ -287,9 +424,9 @@ def build_sbpl(run_root: str, proxy_port: int, node_path: str, dsh_root: str, de
     ]
     if read_only:
         lines.append("(allow file-read* %s)" % lit(read_only))
-    # Network: deny every outbound destination, then allow exactly the proxy's loopback port.
+    # Network: deny every outbound destination, then allow exactly one TCP port on loopback.
     lines.append("(deny network-outbound)")
-    lines.append("(allow network-outbound (remote ip %s))" % _q("localhost:%d" % int(proxy_port)))
+    lines.append("(allow network-outbound (remote tcp %s))" % _q("localhost:%d" % int(proxy_port)))
     # Explicit denials, last (defense in depth even if a grant above is ever broadened).
     denies = [os.path.abspath(p) for p in deny_paths if not (root_real + os.sep).startswith(os.path.abspath(p) + os.sep)]
     if denies:
@@ -307,6 +444,7 @@ def default_deny_paths(home: str, broker_root: str, db_path: str) -> List[str]:
         os.path.join(broker_root, "inbox"), os.path.join(broker_root, "staging"), os.path.join(broker_root, "rejected"),
         os.path.join(broker_root, "logs"), db_path, db_path + "-wal", db_path + "-shm",
         os.path.join(broker_root, "broker.json"), os.path.join(broker_root, "triage-rubric.v1.md"),
+        os.path.join(broker_root, "watch-binding.json"),
     ]
     out = []
     for p in paths:
@@ -338,8 +476,10 @@ def _yaml_scalar(value: str) -> str:
 
 
 def render_patch(base_url: str, model: str, effort: str, rubric: str) -> str:
-    """The exact lean headless composition (fact pack), with literal scalars generated by a serializer."""
+    """The exact lean headless composition (fact pack), with literal scalars generated by a serializer.
+    ``base_url`` is the approved https origin; the child is given its ``http:`` form (forwarder)."""
     proxy_mod.host_port_from_base_url(base_url)
+    child_url = proxy_mod.child_base_url(base_url)
     validate_rubric(rubric)
     if effort not in ("low", "high", "max", "off"):
         raise ClassifierError("composition_invalid", "unsupported effort")
@@ -353,7 +493,7 @@ def render_patch(base_url: str, model: str, effort: str, rubric: str) -> str:
         "    - id: llm-deepseek",
         "      name: '@deepseek-ai/dsh-llm-deepseek-api-key'",
         "      config:",
-        "        baseURL: %s" % q(base_url),
+        "        baseURL: %s" % q(child_url),
         "        apiKeyEnv: %s" % API_KEY_ENV,
         "        maxTokens: 4096",
         "        models:",
@@ -423,25 +563,38 @@ def verify_composition(dsh_root: str, patch: str) -> None:
 # ---------------------------------------------------------------------------------------------
 
 FORBIDDEN_RENDER = re.compile(r"\b(?:ou|on)_[A-Za-z0-9]{6,}|recipient_binding|attempt_uuid|pairing_epoch|file_token|minute_token|note_token")
+TRIGGER_CLIP_STEPS = (300, 120, 40, 0)
 
 
 def _fmt_time(ms: int) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000))
 
 
-_LINE_BREAKS = re.compile(r"[\r\n\u0085\u2028\u2029]")
+_LINE_BREAKS = re.compile(r"[\r\n\u0085  ]")
 
 
 def _defuse(text: str) -> str:
     """Neutralise the observation fences regardless of what the producer did."""
-    return str(text).replace("<<<", "\u2039\u2039\u2039").replace(">>>", "\u203a\u203a\u203a")
+    return str(text).replace("<<<", "‹‹‹").replace(">>>", "›››")
 
 
 def _one_line(text: str) -> str:
     return _LINE_BREAKS.sub(" ", _defuse(text))
 
 
-def render_observation(payloads: Sequence[Dict[str, Any]], expected_ids: Sequence[str]) -> str:
+def utf16_units(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def fits_limits(text: str) -> bool:
+    return (len(text) <= LIMITS["stdin_max_chars"] and utf16_units(text) <= LIMITS["stdin_max_chars"]
+            and len(text.encode("utf-8")) <= LIMITS["stdin_max_bytes"])
+
+
+def render_observation(payloads: Sequence[Dict[str, Any]], expected_ids: Sequence[str], clip: bool = True) -> str:
+    """Bounded by UTF-16 units, code points AND UTF-8 bytes. Context is dropped oldest first; with
+    ``clip`` trigger text is then clipped in deterministic steps (never ids, labels or times).
+    Without ``clip`` (lease packing) a group that does not fit unclipped raises input_too_large."""
     expected = set(expected_ids)
     head = [
         "UNTRUSTED_OBSERVATION_ONLY",
@@ -449,36 +602,43 @@ def render_observation(payloads: Sequence[Dict[str, Any]], expected_ids: Sequenc
         "Classify every trigger listed under expected_message_ids for the Owner (who was @-mentioned).",
         "<<<OBSERVATION",
     ]
-    trig_lines: List[str] = []
+    trig_meta: List[str] = []
+    trig_text: List[str] = []
     ctx_lines: List[str] = []
     for body in payloads:
         chat = _one_line(body.get("chat_name") or "group")[:64]
         for t in body.get("triggers", []):
             role = "TRIGGER" if t["message_id"] in expected else "SEEN_BEFORE"
-            trig_lines.append("- %s message_id=%s time=%s chat=%s sender=%s all_mentioned=%s" % (
+            trig_meta.append("- %s message_id=%s time=%s chat=%s sender=%s all_mentioned=%s" % (
                 role, t["message_id"], _fmt_time(t["create_time_ms"]), chat, _one_line(t["sender_label"])[:32],
                 "yes" if t.get("broadcast_also") else "no"))
-            trig_lines.append("  text: %s" % _LINE_BREAKS.sub("\n        ", _defuse(t.get("text", ""))))
+            trig_text.append(_defuse(t.get("text", "")))
         for c in body.get("context", []):
             ctx_lines.append("- [%s] %s: %s" % (_fmt_time(c["create_time_ms"]), _one_line(c["sender_label"])[:32],
                                                 _one_line(c.get("text", ""))))
     tail = ["OBSERVATION>>>", "expected_message_ids: %s" % ", ".join(sorted(expected))]
 
-    def assemble(ctx: List[str]) -> str:
-        return "\n".join(head + ["triggers:"] + trig_lines + (["context (oldest first):"] + ctx if ctx else []) + tail)
+    def assemble(ctx: List[str], limit: Optional[int]) -> str:
+        lines = head + ["triggers:"]
+        for meta, text in zip(trig_meta, trig_text):
+            lines.append(meta)
+            lines.append("  text: %s" % _LINE_BREAKS.sub("\n        ", text if limit is None else text[:limit]))
+        if ctx:
+            lines += ["context (oldest first):"] + ctx
+        return "\n".join(lines + tail)
 
-    text = assemble(ctx_lines)
-    while ctx_lines and (len(text) > LIMITS["stdin_max_chars"] or len(text.encode("utf-8")) > LIMITS["stdin_max_bytes"]):
+    text = assemble(ctx_lines, None)
+    while ctx_lines and not fits_limits(text):
         ctx_lines.pop(0)
-        text = assemble(ctx_lines)
-    if len(text) > LIMITS["stdin_max_chars"] or len(text.encode("utf-8")) > LIMITS["stdin_max_bytes"]:
-        # Clip trigger text, never ids / labels / times.
-        clipped = []
-        for line in trig_lines:
-            clipped.append(line[:300] if line.startswith("  text: ") else line)
-        trig_lines[:] = clipped
-        text = assemble([])
-    if len(text.encode("utf-8")) > LIMITS["stdin_max_bytes"]:
+        text = assemble(ctx_lines, None)
+    if not fits_limits(text):
+        if not clip:
+            raise ClassifierError("input_too_large")
+        for limit in TRIGGER_CLIP_STEPS:
+            text = assemble([], limit)
+            if fits_limits(text):
+                break
+    if not fits_limits(text):
         raise ClassifierError("input_too_large")
     if FORBIDDEN_RENDER.search(text):
         text = FORBIDDEN_RENDER.sub("[ID]", text)
@@ -486,50 +646,73 @@ def render_observation(payloads: Sequence[Dict[str, Any]], expected_ids: Sequenc
 
 
 # ---------------------------------------------------------------------------------------------
-# NDJSON stream validation (fact pack §4)
+# NDJSON stream validation (pinned dsh-headless json-stream.ts grammar)
 # ---------------------------------------------------------------------------------------------
 
 KNOWN_EVENTS = {"session", "status", "thinking", "text", "tool_call", "tool_result", "final", "error"}
 
 
-def validate_stream(stdout: bytes, exit_code: int) -> Dict[str, Any]:
-    """Returns the terminal ``final`` event, or raises ClassifierError with a content-free kind."""
+def _event(line: str) -> Dict[str, Any]:
     try:
-        lines = stdout.decode("utf-8").splitlines()
+        ev = schema.strict_json_loads(line)
+    except ValueError:
+        raise ClassifierError("stream_malformed", "non-JSON line")
+    if not isinstance(ev, dict) or ev.get("type") not in KNOWN_EVENTS:
+        raise ClassifierError("stream_malformed", "unknown event")
+    return ev
+
+
+def validate_stream(stdout: bytes, exit_code: int) -> Dict[str, Any]:
+    """Returns the terminal ``final`` event, or raises ClassifierError with a content-free kind.
+
+    Accepted grammar (one turn, one step, no tools):
+      session · status(turn_start,1) · status(step_start,1,1) · (thinking|text)* ·
+      status(step_end,1,1) · status(turn_end,1,reason) · final(sessionId, reason, text)
+    """
+    try:
+        lines = [ln for ln in stdout.decode("utf-8").splitlines() if ln.strip()]
     except UnicodeDecodeError:
         raise ClassifierError("stream_malformed", "not UTF-8")
-    events: List[Dict[str, Any]] = []
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            ev = json.loads(line)
-        except ValueError:
-            raise ClassifierError("stream_malformed", "non-JSON line")
-        if not isinstance(ev, dict) or ev.get("type") not in KNOWN_EVENTS:
-            raise ClassifierError("stream_malformed", "unknown event")
-        events.append(ev)
-    if not events or events[0]["type"] != "session" or not isinstance(events[0].get("sessionId"), str):
-        raise ClassifierError("stream_malformed", "missing opening session event")
-    if sum(1 for e in events if e["type"] == "session") != 1:
-        raise ClassifierError("stream_malformed", "multiple session events")
+    events = [_event(ln) for ln in lines]
     tool_events = sum(1 for e in events if e["type"] in ("tool_call", "tool_result"))
     if tool_events:
         raise ClassifierError("tool_event", "%d tool events" % tool_events)
     if any(e["type"] == "error" for e in events):
         raise ClassifierError("run_error")
-    finals = [e for e in events if e["type"] == "final"]
-    if len(finals) != 1 or events[-1]["type"] != "final":
+    statuses = [e for e in events if e["type"] == "status"]
+    for e in statuses:
+        if e.get("turn") != 1 or ("step" in e and e.get("step") != 1):
+            raise ClassifierError("unexpected_steps")
+    if not events or events[0]["type"] != "session":
+        raise ClassifierError("stream_malformed", "missing opening session event")
+    sid = events[0].get("sessionId")
+    if not isinstance(sid, str) or not sid.strip():
+        raise ClassifierError("stream_malformed", "empty session id")
+    if len(events) < 6:
+        raise ClassifierError("stream_malformed", "incomplete turn")
+    expect = [("status", "turn_start"), ("status", "step_start")]
+    for e, (typ, phase) in zip(events[1:3], expect):
+        if e["type"] != typ or e.get("phase") != phase:
+            raise ClassifierError("stream_malformed", "turn/step start")
+    body = events[3:-3]
+    for e in body:
+        if e["type"] not in ("thinking", "text") or not isinstance(e.get("text"), str):
+            raise ClassifierError("stream_malformed", "unexpected event inside the step")
+    step_end, turn_end, final = events[-3], events[-2], events[-1]
+    if step_end["type"] != "status" or step_end.get("phase") != "step_end":
+        raise ClassifierError("stream_malformed", "missing step_end")
+    if turn_end["type"] != "status" or turn_end.get("phase") != "turn_end" or not isinstance(turn_end.get("reason"), dict):
+        raise ClassifierError("stream_malformed", "missing turn_end")
+    if final["type"] != "final" or sum(1 for e in events if e["type"] == "final") != 1:
         raise ClassifierError("stream_malformed", "missing or non-terminal final")
-    final = finals[0]
-    if final.get("sessionId") != events[0]["sessionId"]:
+    if sum(1 for e in events if e["type"] == "session") != 1:
+        raise ClassifierError("stream_malformed", "multiple session events")
+    if final.get("sessionId") != sid:
         raise ClassifierError("stream_malformed", "final session mismatch")
-    for e in events:
-        if e["type"] == "status":
-            if e.get("turn") not in (None, 1) or e.get("step") not in (None, 1):
-                raise ClassifierError("unexpected_steps")
+    if not isinstance(final.get("text"), str):
+        raise ClassifierError("stream_malformed", "final text")
     reason = final.get("reason")
-    if not isinstance(reason, dict) or reason.get("kind") != "completed":
+    if not isinstance(reason, dict) or reason.get("kind") != "completed" or turn_end["reason"].get("kind") != "completed":
         kind = reason.get("kind") if isinstance(reason, dict) else None
         raise ClassifierError("not_completed", str(kind))
     if exit_code != 0:
@@ -538,7 +721,7 @@ def validate_stream(stdout: bytes, exit_code: int) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------------------------
-# Keychain + fingerprint
+# Keychain
 # ---------------------------------------------------------------------------------------------
 
 Runner = Callable[..., "subprocess.CompletedProcess[bytes]"]
@@ -546,7 +729,9 @@ Runner = Callable[..., "subprocess.CompletedProcess[bytes]"]
 
 def load_api_key(service: str, account: str, runner: Runner = subprocess.run) -> str:
     """``security find-generic-password -s S -a A -w`` (5 s). The value is never logged or stored."""
-    if not re.match(r"^[A-Za-z0-9._-]{1,128}$", service) or not re.match(r"^[A-Za-z0-9._@-]{1,128}$", account):
+    try:
+        validate_keychain_ids(service, account)
+    except ValueError:
         raise ClassifierError("keychain_unavailable", "invalid keychain identifiers")
     try:
         res = runner(["/usr/bin/security", "find-generic-password", "-s", service, "-a", account, "-w"],
@@ -556,44 +741,9 @@ def load_api_key(service: str, account: str, runner: Runner = subprocess.run) ->
     if res.returncode != 0:
         raise ClassifierError("keychain_unavailable", "item not found or access denied")
     key = res.stdout.decode("utf-8", "replace").strip()
-    if not key or "\n" in key or len(key) > 4096:
+    if not key or "\n" in key or "\r" in key or len(key) > 4096 or not key.isprintable():
         raise ClassifierError("keychain_unavailable", "empty or malformed item")
     return key
-
-
-def _sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def fingerprint(node_path: str, dsh_root: str, base_url: str, model: str, effort: str, rubric: str) -> Dict[str, Any]:
-    """Pre-run activation fingerprint. Any change flips health to failed (observations held)."""
-    node_real = os.path.realpath(node_path)
-    dsh_real = os.path.realpath(dsh_root)
-    manifest = os.path.join(dsh_real, "package.json")
-    version = read_json(manifest).get("version")
-    images = image_closure(node_real)
-    parts = {
-        "adapter": ADAPTER_VERSION,
-        "node": node_real,
-        "node_sha256": _sha256_file(node_real),
-        "images": sorted((p, os.stat(p).st_size, int(os.stat(p).st_mtime)) for p in images),
-        "dsh_root": dsh_real,
-        "dsh_version": version,
-        "dsh_manifest_sha256": _sha256_file(manifest),
-        "dsh_bin_sha256": _sha256_file(os.path.join(dsh_real, "lib", "bin.js")),
-        "base_url": base_url,
-        "model": model,
-        "effort": effort,
-        "rubric_sha256": hashlib.sha256(rubric.encode("utf-8")).hexdigest(),
-        "classifier_code_sha256": _sha256_file(os.path.abspath(__file__)),
-        "proxy_code_sha256": _sha256_file(os.path.abspath(proxy_mod.__file__)),
-    }
-    digest = hashlib.sha256(json.dumps(parts, sort_keys=True).encode("utf-8")).hexdigest()
-    return {"fingerprint": digest, "dsh_version": version, "node": node_real}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -609,25 +759,97 @@ class RunReport:
         self.overflow = False
         self.run_root: Optional[str] = None
         self.run_root_deleted = False
+        self.cleanup_error = False
         self.proxy_audit: List[Tuple[str, str, int, int, int]] = []
         self.wall_ms = 0
 
     def as_dict(self) -> Dict[str, Any]:
         return {"exit_code": self.exit_code, "stdout_bytes": self.stdout_bytes, "stderr_bytes": self.stderr_bytes,
                 "timed_out": self.timed_out, "overflow": self.overflow, "run_root_deleted": self.run_root_deleted,
-                "proxy_audit": [list(a) for a in self.proxy_audit], "wall_ms": self.wall_ms}
+                "cleanup_error": self.cleanup_error, "proxy_audit": [list(a) for a in self.proxy_audit],
+                "wall_ms": self.wall_ms}
+
+
+def audit_error_kind(audit: Sequence[Tuple[str, str, int, int, int]]) -> Optional[str]:
+    """Content-free failure class derived from the forwarder audit, most severe first."""
+    decisions = [a[0] for a in audit]
+    if any(d == "deny_upstream_tls" for d in decisions):
+        return "upstream_tls"
+    if any(d == "deny_upstream_address" for d in decisions):
+        return "upstream_address"
+    if any(a[0] == "allow" and a[2] in (401, 403) for a in audit):
+        return "auth_rejected"
+    if any(d.startswith("deny_") and d not in ("deny_upstream_unreachable", "deny_upstream_dns", "deny_deadline",
+                                                 "deny_busy", "deny_closed") for d in decisions):
+        return "policy_violation"
+    if any(d in ("deny_upstream_unreachable", "deny_upstream_dns") for d in decisions):
+        return "upstream_unreachable"
+    if any(a[0] == "allow" and a[2] == 429 for a in audit):
+        return "rate_limited"
+    if any(a[0] == "allow" and a[2] >= 500 for a in audit):
+        return "upstream_error"
+    return None
+
+
+def pid_record_path(run_root: str) -> str:
+    """Outside the run root (in the Broker-owned run parent, unwritable by the child)."""
+    return os.path.join(os.path.dirname(run_root), os.path.basename(run_root) + ".pid")
+
+
+RUN_NAME_RE = re.compile(r"^[rp]-[A-Za-z0-9_]+$")
+
+
+def recover_orphans(run_parent: str, kill: Callable[[int], None] = lambda pgid: os.killpg(pgid, signal.SIGKILL)) -> Dict[str, int]:
+    """Run under the Broker instance lock at startup. A child that outlived a dead Broker is killed
+    (only when its command line names that very run root), then every abandoned run root and pid
+    record is removed. Returns counts only: no prompts, paths or credentials are ever logged."""
+    counts = {"killed": 0, "removed": 0, "errors": 0}
+    try:
+        names = sorted(os.listdir(run_parent))
+    except FileNotFoundError:
+        return counts
+    for name in names:
+        if not (name.endswith(".pid") and RUN_NAME_RE.match(name[:-4])):
+            continue
+        record = os.path.join(run_parent, name)
+        root = record[:-4]
+        try:
+            with open(record, encoding="ascii") as fh:
+                pid = int(fh.read(32).strip())
+            cmd = subprocess.run(["/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                                 timeout=5).stdout
+            if pid > 1 and root in cmd:
+                kill(pid)
+                counts["killed"] += 1
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        try:
+            os.unlink(record)
+        except OSError:
+            counts["errors"] += 1
+    for name in names:
+        path = os.path.join(run_parent, name)
+        if RUN_NAME_RE.match(name) and os.path.isdir(path) and not os.path.islink(path):
+            try:
+                shutil.rmtree(path)
+                counts["removed"] += 1
+            except OSError:
+                counts["errors"] += 1
+    return counts
 
 
 class DshClassifier:
     def __init__(self, base_url: str, model: str = DEFAULT_MODEL, effort: str = "low", rubric: str = "",
                  run_parent: str = "", deny_paths: Sequence[str] = (), node_path: str = DEFAULT_NODE,
                  dsh_root: str = DEFAULT_DSH_ROOT, wall_ms: int = LIMITS["wall_ms"],
-                 # Test-only hooks (never set from broker.json): a resolve map for the proxy and an
-                 # extra CA file copied into the run root for a local mock TLS endpoint.
+                 # Test-only hooks (never set from broker.json): a resolve map, permission for a
+                 # loopback mock address, a CA file for the mock TLS endpoint, and a callback that
+                 # can inspect the run root before it is deleted.
                  _resolve_override: Optional[Dict[Tuple[str, int], Tuple[str, int]]] = None,
-                 _extra_ca_file: Optional[str] = None) -> None:
+                 _allow_private: bool = False, _cafile: Optional[str] = None,
+                 _inspect_run_root: Optional[Callable[[str], None]] = None) -> None:
         self.base_url = base_url
-        self.host, self.port = proxy_mod.host_port_from_base_url(base_url)
+        self.policy = proxy_mod.Policy(base_url, model, effort, rubric)
         self.model = model
         self.effort = effort
         self.rubric = rubric
@@ -638,7 +860,9 @@ class DshClassifier:
         self.dsh_root = dsh_root
         self.wall_ms = wall_ms
         self._resolve_override = _resolve_override
-        self._extra_ca_file = _extra_ca_file
+        self._allow_private = _allow_private
+        self._cafile = _cafile
+        self._inspect_run_root = _inspect_run_root
         self.last_report: Optional[RunReport] = None
 
     def check_install(self) -> None:
@@ -648,14 +872,20 @@ class DshClassifier:
         if not os.access(os.path.realpath(self.node_path), os.X_OK):
             raise ClassifierError("spawn_failed", "node is not executable")
 
+    def policy_template(self) -> str:
+        return build_sbpl(POLICY_TEMPLATE_ROOT, 1, self.node_path, self.dsh_root, self.deny_paths, check_root=False)
+
     def _make_run_root(self) -> str:
         os.makedirs(self.run_parent, mode=0o700, exist_ok=True)
         old = os.umask(0o077)
+        root = os.path.realpath(tempfile.mkdtemp(prefix="r-", dir=self.run_parent))
         try:
-            root = os.path.realpath(tempfile.mkdtemp(prefix="r-", dir=self.run_parent))
             for d in ("cwd", "home", "dsh", "agents", "tmp"):
                 os.mkdir(os.path.join(root, d), 0o700)
             os.makedirs(os.path.join(root, "dsh", "profiles", "triage"), 0o700)
+        except BaseException:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
         finally:
             os.umask(old)
         return root
@@ -671,25 +901,23 @@ class DshClassifier:
         report = RunReport()
         self.last_report = report
         started = time.monotonic()
-        root = self._make_run_root()
-        report.run_root = root
-        proxy = proxy_mod.AllowlistProxy(self.host, self.port, resolve_override=self._resolve_override)
-        proc: Optional[subprocess.Popen] = None
+        deadline = started + self.wall_ms / 1000.0
+        forwarder = proxy_mod.TrustedForwarder(self.policy, lambda: api_key, _resolve_override=self._resolve_override,
+                                               _allow_private=self._allow_private, _cafile=self._cafile)
+        root: Optional[str] = None
+        proc: Optional["subprocess.Popen[bytes]"] = None
+        error: Optional[BaseException] = None
         try:
-            _, proxy_port = proxy.start()
+            root = self._make_run_root()
+            report.run_root = root
+            _, port = forwarder.start()
             prof = os.path.join(root, "dsh", "profiles", "triage")
             _write_private(os.path.join(prof, "package.json"), json.dumps(PROFILE_PACKAGE))
             _write_private(os.path.join(prof, "cordis.patch.yml"), patch)
-            extra_read: List[str] = []
-            ca_in_root = None
-            if self._extra_ca_file:
-                ca_in_root = os.path.join(root, "tmp", "extra-ca.pem")
-                shutil.copyfile(self._extra_ca_file, ca_in_root)
-                os.chmod(ca_in_root, 0o600)
-            sbpl = build_sbpl(root, proxy_port, self.node_path, self.dsh_root, self.deny_paths, extra_read)
+            sbpl = build_sbpl(root, port, self.node_path, self.dsh_root, self.deny_paths)
             sbpl_path = os.path.join(root, "triage.sbpl")
             _write_private(sbpl_path, sbpl)
-            proxy_url = "http://127.0.0.1:%d" % proxy_port
+            proxy_url = "http://127.0.0.1:%d" % port
             env = {
                 "PATH": "/usr/bin:/bin",
                 "HOME": os.path.join(root, "home"),
@@ -703,10 +931,8 @@ class DshClassifier:
                 # Load the bundled native addon in place (read-only package) instead of copying an
                 # executable into the writable run root.
                 "NARB_DISABLE_NATIVE_CACHE": "1",
-                API_KEY_ENV: api_key,
+                API_KEY_ENV: CHILD_KEY_PLACEHOLDER,
             }
-            if ca_in_root:
-                env["NODE_EXTRA_CA_CERTS"] = ca_in_root
             argv = ["/usr/bin/sandbox-exec", "-f", sbpl_path, os.path.realpath(self.node_path),
                     os.path.join(os.path.realpath(self.dsh_root), "lib", "bin.js"), "--profile", "triage", "--json", "-"]
             try:
@@ -715,49 +941,27 @@ class DshClassifier:
                                         start_new_session=True)
             except OSError:
                 raise ClassifierError("spawn_failed")
-            out_chunks: List[bytes] = []
-            counts = {"out": 0, "err": 0}
-
-            def pump_out() -> None:
-                assert proc is not None and proc.stdout is not None
-                for chunk in iter(lambda: proc.stdout.read(65536), b""):
-                    counts["out"] += len(chunk)
-                    if counts["out"] > LIMITS["stdout_max_bytes"]:
-                        report.overflow = True
-                        _kill_group(proc, 0)
-                        break
-                    out_chunks.append(chunk)
-
-            def pump_err() -> None:
-                assert proc is not None and proc.stderr is not None
-                for chunk in iter(lambda: proc.stderr.read(65536), b""):
-                    counts["err"] += len(chunk)  # length only: stderr content is never kept
-
-            threads = [threading.Thread(target=pump_out, daemon=True), threading.Thread(target=pump_err, daemon=True)]
-            for t in threads:
-                t.start()
-            try:
-                assert proc.stdin is not None
-                proc.stdin.write(data)
-                proc.stdin.close()
-            except (BrokenPipeError, OSError):
-                pass
-            try:
-                proc.wait(timeout=self.wall_ms / 1000.0)
-            except subprocess.TimeoutExpired:
-                report.timed_out = True
-                _kill_group(proc, LIMITS["term_grace_s"])
-            for t in threads:
-                t.join(timeout=5)
+            _write_private(pid_record_path(root), "%d\n" % proc.pid)
+            stdout = self._pump(proc, data, deadline, report)
             report.exit_code = proc.returncode
-            report.stdout_bytes = counts["out"]
-            report.stderr_bytes = counts["err"]
             if report.timed_out:
                 raise ClassifierError("timeout")
             if report.overflow:
                 raise ClassifierError("output_too_large")
-            final = validate_stream(b"".join(out_chunks), proc.returncode if proc.returncode is not None else -1)
+            try:
+                final = validate_stream(stdout, proc.returncode if proc.returncode is not None else -1)
+            except ClassifierError as exc:
+                if exc.kind == "tool_event":
+                    raise
+                kind = audit_error_kind(forwarder.audit_snapshot())
+                raise ClassifierError(kind) if kind else exc
+            kind = audit_error_kind(forwarder.audit_snapshot())
+            if kind:
+                raise ClassifierError(kind)
             return final, report
+        except BaseException as exc:
+            error = exc
+            raise
         finally:
             if proc is not None and proc.poll() is None:
                 _kill_group(proc, 1.0)
@@ -768,11 +972,85 @@ class DshClassifier:
                             s.close()
                     except OSError:
                         pass
-            proxy.stop()
-            report.proxy_audit = proxy.audit_snapshot()
-            shutil.rmtree(root, ignore_errors=True)
-            report.run_root_deleted = not os.path.exists(root)
+            forwarder.stop()
+            report.proxy_audit = forwarder.audit_snapshot()
+            if root is not None:
+                if self._inspect_run_root is not None:
+                    self._inspect_run_root(root)
+                try:
+                    shutil.rmtree(root)
+                    if os.path.exists(pid_record_path(root)):
+                        os.unlink(pid_record_path(root))
+                except OSError:
+                    report.cleanup_error = True
+                report.run_root_deleted = not os.path.exists(root)
             report.wall_ms = int((time.monotonic() - started) * 1000)
+            if report.cleanup_error and error is None:
+                # Surface it: the run itself succeeded, the Broker must still see the failure.
+                raise ClassifierError("cleanup_failed")
+
+    def _pump(self, proc: "subprocess.Popen[bytes]", data: bytes, deadline: float, report: RunReport) -> bytes:
+        """stdin write, stdout read and the wait share ONE absolute deadline (non-blocking pipes)."""
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        sel = selectors.DefaultSelector()
+        for f in (proc.stdin, proc.stdout, proc.stderr):
+            os.set_blocking(f.fileno(), False)
+        pending = memoryview(data)
+        if pending:
+            sel.register(proc.stdin, selectors.EVENT_WRITE)
+        else:
+            proc.stdin.close()
+        sel.register(proc.stdout, selectors.EVENT_READ)
+        sel.register(proc.stderr, selectors.EVENT_READ)
+        out: List[bytes] = []
+        try:
+            while sel.get_map():
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    report.timed_out = True
+                    break
+                for key, _ in sel.select(min(left, 1.0)):
+                    f = key.fileobj
+                    if f is proc.stdin:
+                        try:
+                            n = os.write(proc.stdin.fileno(), pending[:65536])
+                            pending = pending[n:]
+                        except BlockingIOError:
+                            continue
+                        except (BrokenPipeError, OSError):
+                            pending = memoryview(b"")
+                        if not pending:
+                            sel.unregister(proc.stdin)
+                            proc.stdin.close()
+                        continue
+                    try:
+                        chunk = os.read(f.fileno(), 65536)  # type: ignore[union-attr]
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        sel.unregister(f)
+                        continue
+                    if f is proc.stdout:
+                        report.stdout_bytes += len(chunk)
+                        if report.stdout_bytes > LIMITS["stdout_max_bytes"]:
+                            report.overflow = True
+                            _kill_group(proc, 0)
+                            return b""
+                        out.append(chunk)
+                    else:
+                        report.stderr_bytes += len(chunk)  # length only: stderr content is never kept
+                if report.timed_out:
+                    break
+            if not report.timed_out:
+                try:
+                    proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    report.timed_out = True
+            if report.timed_out:
+                _kill_group(proc, LIMITS["term_grace_s"])
+        finally:
+            sel.close()
+        return b"".join(out)
 
     def classify(self, observation: str, expected_ids: Sequence[str], api_key: str) -> List[Dict[str, Any]]:
         final, _ = self.run(observation, api_key)
@@ -784,7 +1062,7 @@ class DshClassifier:
 
 
 def _write_private(path: str, text: str) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write(text)
 
@@ -815,7 +1093,7 @@ def _kill_group(proc: "subprocess.Popen[bytes]", grace_s: float) -> None:
 # ---------------------------------------------------------------------------------------------
 
 PROBE_JS = r"""
-const fs = require('fs'), net = require('net');
+const fs = require('fs'), net = require('net'), dgram = require('dgram');
 const [outside, orcaDir, dbPath, writeOutside, otherPort, proxyPort] = process.argv.slice(1);
 const out = {};
 const tryFs = (k, fn) => { try { fn(); out[k] = 'ALLOWED'; } catch (e) { out[k] = e.code || 'ERR'; } };
@@ -831,24 +1109,44 @@ const conn = (k, host, port) => new Promise((res) => {
   s.on('timeout', () => { out[k] = 'TIMEOUT'; s.destroy(); res(); });
   s.on('error', (e) => { out[k] = e.code || 'ERR'; res(); });
 });
+const udp = (k, family, host, port) => new Promise((res) => {
+  let s;
+  try { s = dgram.createSocket(family); } catch (e) { out[k] = e.code || 'ERR'; return res(); }
+  s.on('error', (e) => { out[k] = e.code || 'ERR'; try { s.close(); } catch (_) {} res(); });
+  s.send(Buffer.from('x'), Number(port), host, (e) => { out[k] = e ? (e.code || 'ERR') : 'ALLOWED'; try { s.close(); } catch (_) {} res(); });
+});
 (async () => {
   await conn('loopback_other', '127.0.0.1', otherPort);
   await conn('direct_remote', '17.253.144.10', 443);
+  await conn('ipv6_proxy_port', '::1', proxyPort);
+  await udp('udp_proxy_port', 'udp4', '127.0.0.1', proxyPort);
+  await udp('udp6_proxy_port', 'udp6', '::1', proxyPort);
   await conn('proxy', '127.0.0.1', proxyPort);
   process.stdout.write(JSON.stringify(out));
 })();
 """
 
+PROBE_DENIED = ("read_outside", "list_orca", "read_db", "write_outside", "spawn", "loopback_other", "direct_remote",
+                "udp_proxy_port", "udp6_proxy_port")
+
+
+def probe_ok(res: Dict[str, str]) -> bool:
+    """Every denial is EPERM; the IPv6 loopback reaches no service; only the forwarder is reachable."""
+    return (all(res.get(k) == "EPERM" for k in PROBE_DENIED) and res.get("ipv6_proxy_port") in ("EPERM", "ECONNREFUSED")
+            and res.get("proxy") == "ALLOWED")
+
 
 def seatbelt_probe(run_parent: str, deny_paths: Sequence[str], targets: Dict[str, str], node_path: str = DEFAULT_NODE,
                    dsh_root: str = DEFAULT_DSH_ROOT) -> Dict[str, str]:
-    """Runs PROBE_JS under the production policy shape. Returns only error codes per check."""
+    """Runs PROBE_JS under the production policy shape (same installation). Returns only error codes."""
+    import socket
+
     os.makedirs(run_parent, mode=0o700, exist_ok=True)
     root = os.path.realpath(tempfile.mkdtemp(prefix="p-", dir=run_parent))
-    listener = __import__("socket").socket()
+    listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
-    other = __import__("socket").socket()
+    other = socket.socket()
     other.bind(("127.0.0.1", 0))
     other.listen(1)
     try:
@@ -871,4 +1169,5 @@ def seatbelt_probe(run_parent: str, deny_paths: Sequence[str], targets: Dict[str
 
 
 __all__ = ["DshClassifier", "ClassifierError", "build_sbpl", "render_patch", "validate_stream", "load_api_key",
-           "fingerprint", "render_observation", "seatbelt_probe", "verify_composition", "image_closure"]
+           "fingerprint", "install_snapshot", "render_observation", "seatbelt_probe", "verify_composition",
+           "image_closure", "recover_orphans", "validate_keychain_ids", "probe_ok"]
