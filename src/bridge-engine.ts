@@ -1326,8 +1326,8 @@ export class BridgeEngine {
           'Unknown conversation_key: no Feishu conversation is bound to it. Use the conversation_key from a Feishu webhook payload.'
       }
     }
-    // Group conversations are always notified in their original group thread, regardless of
-    // groupReplyMode (owner-dm only governs request cards and late results).
+    const refusal = this.ownerDmGroupWriteRefusal(target.thread ? 'group' : binding.chatType)
+    if (refusal) return refusal
     const decision = this.evaluateNotifyTarget(binding)
     if (!decision.allowed) {
       this.log(`notify rejected (${decision.reason}) for ${binding.targetBot} ${binding.chatType} conversation`)
@@ -1479,6 +1479,8 @@ export class BridgeEngine {
           message: 'lark_bridge_open_thread only works for group requests; answer DMs with lark_bridge_complete.'
         }
       }
+      const refusal = this.ownerDmGroupWriteRefusal(rec.chatType)
+      if (refusal) return refusal
       if (rec.ownerDm) {
         return {
           ok: false,
@@ -1575,6 +1577,8 @@ export class BridgeEngine {
     const spec = parsed.value
     const key = input.conversationKey
     if (!this.store.getThread(key)) {
+      const refusal = this.ownerDmGroupWriteRefusal(this.store.getBinding(key)?.chatType)
+      if (refusal) return refusal
       return {
         ok: false,
         code: 'not_found',
@@ -1585,6 +1589,8 @@ export class BridgeEngine {
     return this.withRequestLock(`thread:${key}`, async (): Promise<CallbackOutcome> => {
       const thread = this.store.getThread(key)
       if (!thread) return { ok: false, code: 'not_found', message: 'The thread binding no longer exists.' }
+      const refusal = this.ownerDmGroupWriteRefusal('group')
+      if (refusal) return refusal
       const decision = this.evaluateNotifyTarget({ chatId: thread.chatId, chatType: 'group', tenantAppScope: thread.tenantAppScope })
       if (!decision.allowed) {
         this.log(`item card rejected (${decision.reason}) for ${thread.targetBot} thread`)
@@ -1651,6 +1657,8 @@ export class BridgeEngine {
         message: 'Unknown conversation_key: no Feishu conversation is bound to it.'
       }
     }
+    const refusal = this.ownerDmGroupWriteRefusal(target.thread ? 'group' : target.binding.chatType)
+    if (refusal) return refusal
     const decision = this.evaluateNotifyTarget(target.binding)
     if (!decision.allowed) {
       this.log(`ask rejected (${decision.reason}) for ${target.binding.targetBot} ${target.binding.chatType} conversation`)
@@ -1973,6 +1981,19 @@ export class BridgeEngine {
       timeoutMs,
       currentNow: record.createdAt
     }).finally(() => this.preparingRequestIds.delete(record.requestId))
+  }
+
+  /** Explicit group writes use the current mode. Request callbacks use the destination saved on the request. */
+  private ownerDmGroupWriteRefusal(chatType: ConversationBinding['chatType'] | undefined): CallbackOutcome | undefined {
+    if (chatType !== 'group' || this.getSettings().groupReplyMode !== 'owner-dm') return undefined
+    return {
+      ok: false,
+      code: 'forbidden',
+      message:
+        'groupReplyMode is currently owner-dm. Group messages receive private replies in the Owner DM. Proactive writes to groups and threads are blocked. ' +
+        'For a private group request, use lark_bridge_complete within the response window, or use lark_bridge_fail within that window and keep the result in Orca. ' +
+        'Use the paired Owner DM conversation_key for lark_bridge_notify or lark_bridge_ask only if you already know it.'
+    }
   }
 
   private evaluateNotifyTarget(

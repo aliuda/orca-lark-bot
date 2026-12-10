@@ -1031,7 +1031,7 @@ export default function LarkBotPanel() {
             }}
           />
           <Text size="xs" muted>
-            私密回复时群内不加表情、不发卡片；私聊卡片附带「回到来源群聊」跳转按钮。
+            私密模式下，群聊请求的进度和结果只发到 Owner 私聊，卡片附「回到来源群聊」按钮。群内不加表情，notify、ask、open_thread 和 item_card 均不可向群聊或话题写入。
           </Text>
           <Text size="xs" muted>
             群聊「引用消息」上下文同样依赖 <Code>im:message.group_msg</Code>：仅开通 @ 消息权限时，引用内容降级为一行提示；私聊引用与合并转发不受影响。
