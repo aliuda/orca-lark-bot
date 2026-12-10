@@ -1,9 +1,10 @@
 // PR-UX2: in-panel route editor RPCs and the Owner-DM self-check card, through the real worker.
 import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import type { BotDispatchOptions, BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
+import { dmRouteRevision, ownerPairingRevision, routeFingerprint } from './bridge-engine'
 import type { LarkIncomingMessage } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
-import { STORAGE_KEYS } from './store'
+import { BridgeStore, MAX_ROUTE_VERIFICATIONS, STORAGE_KEYS, type KeyValueStorage } from './store'
 import * as main from './worker'
 import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
 
@@ -41,8 +42,20 @@ function dm(messageId: string, text: string): LarkIncomingMessage {
   }
 }
 
-async function setup(options: { botRoutes?: string; paired?: boolean; connect?: boolean } = {}) {
-  let now = 1_795_666_800_000
+const T0 = 1_795_666_800_000
+const PAIRED_OWNER = { ownerOpenId: OWNER, ownerDmChatId: OWNER_DM, pairedAt: T0 - 60_000 }
+const APP = { domain: 'https://open.feishu.cn', appId: 'cli_routes' }
+
+async function setup(
+  options: {
+    botRoutes?: string
+    paired?: boolean
+    connect?: boolean
+    settings?: Record<string, unknown>
+    storage?: Record<string, unknown>
+  } = {}
+) {
+  let now = T0
   const transport = new MockLarkTransport({ botOpenId: 'ou_bot' })
   const { dispatcher, dispatched } = makeDispatcher()
   setWorkerTestOverrides({
@@ -57,13 +70,14 @@ async function setup(options: { botRoutes?: string; paired?: boolean; connect?: 
       targetBot: 'anna',
       webhookUrl: url('anna'),
       botRoutes: options.botRoutes ?? `Rotta=${url('rotta')}`,
-      autoConnect: options.connect !== false
+      autoConnect: options.connect !== false,
+      ...options.settings
     },
     secrets: { [SECRET_APP_SECRET]: 'mock-secret' },
-    storage:
-      options.paired === false
-        ? {}
-        : { [STORAGE_KEYS.owner]: { ownerOpenId: OWNER, ownerDmChatId: OWNER_DM, pairedAt: now - 60_000 } }
+    storage: {
+      ...(options.paired === false ? {} : { [STORAGE_KEYS.owner]: PAIRED_OWNER }),
+      ...options.storage
+    }
   })
   const worker = await mountWorker(main, { host })
   const controller = getActiveBridgeController()!
@@ -213,7 +227,7 @@ test('bridge.probeDm guides the Owner when unpaired or offline instead of sendin
 
   const offline = await setup({ connect: false })
   const res2 = await offline.worker.request('bridge.probeDm')
-  assert.match(!res2.ok ? res2.error : '', /Reconnect/)
+  assert.match(!res2.ok ? res2.error : '', /重连/)
   assert.equal(offline.transport.sentCards.length, 0)
 })
 
@@ -306,4 +320,182 @@ test('a self-check card is void after revoke / re-pair, and only its own message
   const afterRepair = await transport.simulateCardAction({ operatorOpenId: OWNER, messageId: card.messageId, value })
   assert.match(afterRepair.toast?.content ?? '', /已过期/)
   assert.equal((await worker.request('bridge.getSnapshot')).selfCheck, undefined)
+})
+
+/** The DM readiness receipt a delivered Owner DM to `anna` at `url(anna)` left behind (current pairing). */
+function annaReceipt(webhookUrl = url('anna'), app = APP) {
+  return {
+    revision: dmRouteRevision('anna', webhookUrl),
+    pairingRevision: ownerPairingRevision(app, PAIRED_OWNER) ?? '',
+    verifiedAt: new Date(T0 - 3_540_000).toISOString(),
+    botName: 'anna'
+  }
+}
+
+/** A delivered request persisted before per-route fingerprints existed (no `routeRevision`). */
+const LEGACY_DELIVERED = {
+  requestId: 'req_legacy',
+  messageId: 'om_legacy',
+  chatId: OWNER_DM,
+  chatType: 'p2p',
+  conversationKey: 'conv_legacy',
+  senderOpenId: OWNER,
+  rawText: '',
+  promptText: '测试',
+  targetBot: 'anna',
+  status: 'posted',
+  outcome: 'completed',
+  progressHistory: [],
+  createdAt: T0 - 3_600_000,
+  updatedAt: T0 - 3_540_000,
+  postedAt: T0 - 3_540_000,
+  deadlineAt: T0
+}
+
+test('the default route reads the current DM receipt even when no retained request has a route fingerprint', async () => {
+  const { worker } = await setup({
+    botRoutes: `ayuta=${url('ayuta')}\nRotta=${url('rotta')}`,
+    storage: { [STORAGE_KEYS.dmProbe]: annaReceipt(), [STORAGE_KEYS.requests]: [LEGACY_DELIVERED] }
+  })
+  const snap = await worker.request('bridge.getSnapshot')
+  assert.equal(snap.dmProbeVerified, true)
+  const byName = Object.fromEntries(snap.routes.map((r) => [r.name, r]))
+  assert.equal(byName.anna.verifiedAt, snap.dmProbeVerifiedAt, 'the ★ row and the Owner-DM status share one timestamp')
+  assert.equal(byName.anna.verifiedAt, annaReceipt().verifiedAt)
+  assert.equal(byName.ayuta.verifiedAt, undefined, 'never exercised: pending, not verified')
+  assert.equal(byName.Rotta.verifiedAt, undefined)
+})
+
+test('a DM receipt never verifies another route, a group override, a changed URL or another app', async () => {
+  const groupUrl = url('alpha-group')
+  const { worker } = await setup({
+    settings: { allowedChatIds: `oc_alpha = ${groupUrl}` },
+    storage: { [STORAGE_KEYS.dmProbe]: annaReceipt() }
+  })
+  let snap = await worker.request('bridge.getSnapshot')
+  assert.ok(snap.routes.find((r) => r.name === 'anna')?.verifiedAt)
+  assert.equal(snap.routes.find((r) => r.name === 'Rotta')?.verifiedAt, undefined, 'non-default route')
+  assert.equal(snap.allowedGroups?.find((g) => g.chatId === 'oc_alpha')?.verifiedAt, undefined, 'group override URL')
+
+  snap = await worker.request('bridge.updateSettings', { webhookUrl: url('anna-moved') })
+  assert.equal(snap.dmProbeVerified, false)
+  assert.equal(snap.routes.find((r) => r.name === 'anna')?.verifiedAt, undefined, 'URL changed since the receipt')
+
+  snap = await worker.request('bridge.updateSettings', { webhookUrl: url('anna') })
+  assert.ok(snap.routes.find((r) => r.name === 'anna')?.verifiedAt, 'back on the verified URL')
+  snap = await worker.request('bridge.updateSettings', { appId: 'cli_other_app' })
+  assert.equal(snap.dmProbeVerified, false)
+  assert.equal(snap.routes.find((r) => r.name === 'anna')?.verifiedAt, undefined, 'another Feishu app')
+})
+
+test('route verification is durable: it survives a worker restart without any request history', async () => {
+  const first = await setup()
+  await first.transport.simulateIncoming(dm('om_rotta_durable', '/Rotta 测试'))
+  const requestId = first.dispatched.at(-1)!.payload.request_id
+  assert.equal((await first.controller.engine.handleBotComplete({ requestId, answer: 'ok' })).ok, true)
+  const verifiedAt = (await first.worker.request('bridge.getSnapshot')).routes.find((r) => r.name === 'Rotta')?.verifiedAt
+  assert.ok(verifiedAt)
+  const index = first.host.data().storage[STORAGE_KEYS.routeVerified] as Array<Record<string, unknown>>
+  assert.equal(index.length, 1)
+  assert.deepEqual(Object.keys(index[0]).sort(), ['botName', 'key', 'verifiedAt'])
+  assert.equal(JSON.stringify(index).includes(SECRET), false, 'the index never stores a webhook URL')
+
+  // Restart with the request history gone (evicted): the durable index still verifies Rotta.
+  const storage = { ...first.host.data().storage }
+  delete storage[STORAGE_KEYS.requests]
+  await main.deactivate()
+  const second = await setup({ storage })
+  assert.equal(second.controller.store.listAllRequests().length, 0)
+  const snap = await second.worker.request('bridge.getSnapshot')
+  assert.equal(snap.routes.find((r) => r.name === 'Rotta')?.verifiedAt, verifiedAt)
+  assert.equal(snap.routes.find((r) => r.name === 'anna')?.verifiedAt, undefined)
+})
+
+test('switching Feishu apps hides the previous app\'s route verification; switching back restores it', async () => {
+  const { worker, transport, controller, dispatched } = await setup()
+  await transport.simulateIncoming(dm('om_rotta_app', '/Rotta 测试'))
+  const requestId = dispatched.at(-1)!.payload.request_id
+  assert.equal((await controller.engine.handleBotComplete({ requestId, answer: 'ok' })).ok, true)
+  const rotta = (snap: { routes: Array<{ name: string; verifiedAt?: string }> }) => snap.routes.find((r) => r.name === 'Rotta')?.verifiedAt
+  const verifiedAt = rotta(await worker.request('bridge.getSnapshot'))
+  assert.ok(verifiedAt)
+  assert.equal(controller.store.getRequest(requestId)?.routeAppScope, 'https://open.feishu.cn|cli_routes')
+
+  assert.equal(rotta(await worker.request('bridge.updateSettings', { appId: 'cli_other_app' })), undefined)
+  assert.equal(rotta(await worker.request('bridge.updateSettings', { appId: 'cli_routes' })), verifiedAt)
+})
+
+test('the durable route index ignores malformed entries, keeps the newest time and stays bounded', async () => {
+  const data = new Map<string, unknown>([
+    [
+      STORAGE_KEYS.routeVerified,
+      [
+        { key: 'a', verifiedAt: '2026-12-10T08:00:00.000Z', botName: 'anna' },
+        { key: 'a', verifiedAt: '2026-12-10T09:00:00.000Z' },
+        { key: '', verifiedAt: '2026-12-10T08:00:00.000Z' },
+        { key: 'b', verifiedAt: 'not a date' },
+        'garbage',
+        null
+      ]
+    ]
+  ])
+  const storage: KeyValueStorage = {
+    get: async (key) => (data.has(key) ? (structuredClone(data.get(key)) as never) : null),
+    set: async (key, value) => void data.set(key, structuredClone(value)),
+    delete: async (key) => void data.delete(key)
+  }
+  const store = new BridgeStore(storage)
+  await store.load()
+  assert.deepEqual(store.listRouteVerifications(), [{ key: 'a', verifiedAt: '2026-12-10T09:00:00.000Z' }])
+
+  await store.recordRouteVerification({ key: 'a', verifiedAt: '2026-12-10T07:00:00.000Z' })
+  assert.equal(store.listRouteVerifications()[0].verifiedAt, '2026-12-10T09:00:00.000Z', 'an older reply never rolls it back')
+  for (let i = 0; i < MAX_ROUTE_VERIFICATIONS + 5; i++) {
+    await store.recordRouteVerification({ key: `k${i}`, verifiedAt: new Date(Date.UTC(2026, 11, 11, 0, i)).toISOString() })
+  }
+  const kept = store.listRouteVerifications()
+  assert.equal(kept.length, MAX_ROUTE_VERIFICATIONS)
+  assert.equal(kept[0].key, `k${MAX_ROUTE_VERIFICATIONS + 4}`, 'newest first')
+  assert.equal(kept.some((e) => e.key === 'a'), false, 'oldest evicted')
+  assert.deepEqual(data.get(STORAGE_KEYS.routeVerified), kept)
+})
+
+test('fingerprinted records without an app scope count only through a binding of the current app', async () => {
+  const fingerprinted = (requestId: string, conversationKey: string, postedAt: number) => ({
+    ...LEGACY_DELIVERED,
+    requestId,
+    messageId: `om_${requestId}`,
+    conversationKey,
+    targetBot: 'Rotta',
+    routeRevision: routeFingerprint('Rotta', url('rotta')),
+    updatedAt: postedAt,
+    postedAt
+  })
+  const { worker } = await setup({
+    botRoutes: `Rotta=${url('rotta')}\nayuta=${url('ayuta')}`,
+    storage: {
+      [STORAGE_KEYS.bindings]: [
+        {
+          conversationKey: 'conv_bound',
+          tenantAppScope: 'https://open.feishu.cn|cli_routes|rotta',
+          chatId: OWNER_DM,
+          chatType: 'p2p',
+          threadOrRootId: 'dm',
+          targetBot: 'Rotta',
+          lastRequestId: 'req_bound',
+          lastMessageId: 'om_req_bound',
+          createdAt: T0 - 7_200_000,
+          updatedAt: T0 - 7_200_000
+        }
+      ],
+      [STORAGE_KEYS.requests]: [
+        fingerprinted('req_bound', 'conv_bound', T0 - 7_200_000),
+        // No binding left to tell which app delivered it: never counts (newer, so it would win).
+        fingerprinted('req_orphan', 'conv_orphan', T0 - 60_000)
+      ]
+    }
+  })
+  const rotta = (snap: { routes: Array<{ name: string; verifiedAt?: string }> }) => snap.routes.find((r) => r.name === 'Rotta')?.verifiedAt
+  assert.equal(rotta(await worker.request('bridge.getSnapshot')), new Date(T0 - 7_200_000).toISOString())
+  assert.equal(rotta(await worker.request('bridge.updateSettings', { appId: 'cli_other_app' })), undefined)
 })

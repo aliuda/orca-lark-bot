@@ -197,9 +197,22 @@ function displaySenderName(name: string | undefined): string {
   return clean
 }
 
+/** A completed request whose Feishu reply was durably posted (not a proactive notify). */
+function isDeliveredReply(r: BridgeRequestRecord): boolean {
+  return r.kind !== 'notify' && r.outcome === 'completed' && r.status === 'posted' && !r.deliveryError
+}
+
+/** The later of two ISO times (either may be absent). */
+function latestIso(a: string | undefined, b: string | undefined): string | undefined {
+  if (!a) return b
+  if (!b) return a
+  return Date.parse(b) > Date.parse(a) ? b : a
+}
+
 type DispatchDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'dispatch' }>
 
-function dmRouteRevision(name: string, webhookUrl: string): string {
+/** Revision of the effective default route (Bot + URL) a DM readiness receipt is bound to. */
+export function dmRouteRevision(name: string, webhookUrl: string): string {
   return createHash('sha256').update(JSON.stringify([name, webhookUrl])).digest('hex')
 }
 
@@ -211,6 +224,11 @@ export function routeFingerprint(botName: string, webhookUrl: string): string {
   return createHash('sha256').update(JSON.stringify([botName.trim().toLowerCase(), webhookUrl.trim()])).digest('hex')
 }
 
+/** Key of the durable route index: a route fingerprint scoped to one Feishu app. */
+export function scopedRouteKey(appScope: string, routeRevision: string): string {
+  return createHash('sha256').update(JSON.stringify([appScope, routeRevision])).digest('hex')
+}
+
 /** The Owner-DM self-check card of this run (memory only). */
 interface SelfCheckState extends SelfCheckSnapshot {
   probeId: string
@@ -219,7 +237,11 @@ interface SelfCheckState extends SelfCheckSnapshot {
   pairingRevision: string
 }
 
-function ownerPairingRevision(settings: BridgeSettings, owner: OwnerPairingState): string | undefined {
+/** Revision of the current app + Owner pairing (a receipt or self-check from another one is void). */
+export function ownerPairingRevision(
+  settings: Pick<BridgeSettings, 'domain' | 'appId'>,
+  owner: OwnerPairingState
+): string | undefined {
   if (!owner.ownerOpenId) return undefined
   const scope = [buildAppScope(settings.domain, settings.appId), owner.ownerOpenId, owner.pairedAt]
   if (owner.pairingId) scope.push(owner.pairingId)
@@ -568,9 +590,9 @@ export class BridgeEngine {
     const settings = this.getSettings()
     const { defaultRoute, routes, defaultRouteOverriddenByBotRoutes, issues } = resolveBotRoutes(settings)
     const defaultRouteRevision = dmRouteRevision(defaultRoute.name, defaultRoute.webhookUrl)
-    const verifiedAt = this.verifiedRouteTimes()
+    const verifiedAt = this.verifiedRouteTimes(buildAppScope(settings.domain, settings.appId))
     const verifiedFor = (botName: string, webhookUrl: string | undefined) =>
-      webhookUrl ? verifiedAt.get(routeFingerprint(botName, webhookUrl)) : undefined
+      webhookUrl ? verifiedAt(routeFingerprint(botName, webhookUrl)) : undefined
     const requests = this.store.listRequests(50)
     // A P2P chat id identifies the Owner's private chat: the panel gets a masked copy (the store,
     // transport and webhook routing keep the real ids).
@@ -631,6 +653,13 @@ export class BridgeEngine {
       defaultWebhookConfigured &&
       receipt?.revision === defaultRouteRevision &&
       receipt.pairingRevision === ownerPairingRevision(settings, owner)
+    const dmProbeVerifiedAt = dmProbeVerified ? receipt?.verifiedAt : undefined
+    // The effective default row and the Owner-DM status read the same evidence: a current-scope
+    // DM receipt also verifies the default route (it already binds Bot, URL, app and Owner).
+    const routeVerifiedAt = (route: BotRouteEntry) => {
+      const own = verifiedFor(route.name, route.webhookUrl)
+      return route.isDefault ? latestIso(own, dmProbeVerifiedAt) : own
+    }
     const snapshot: BridgeSnapshot = {
       connection: { ...connection, botOpenId: maskFeishuId(connection.botOpenId) },
       targetBot: defaultRoute.name,
@@ -643,9 +672,9 @@ export class BridgeEngine {
       defaultRouteOverriddenByBotRoutes,
       defaultRouteRevision,
       dmProbeVerified,
-      dmProbeVerifiedAt: dmProbeVerified ? receipt?.verifiedAt : undefined,
+      dmProbeVerifiedAt,
       webhookUrlPreview: maskWebhookUrl(defaultRoute.webhookUrl),
-      routes: summarizeBotRoutes(routes, (route) => verifiedFor(route.name, route.webhookUrl)),
+      routes: summarizeBotRoutes(routes, routeVerifiedAt),
       routeIssues: issues,
       selfCheck: this.selfCheckSnapshot(dmPairing),
       allowedChatIds: parseAllowedChatIds(settings.allowedChatIds),
@@ -700,15 +729,44 @@ export class BridgeEngine {
     this.onSnapshotChanged?.(this.getSnapshot())
   }
 
-  /** route fingerprint -> latest delivered completed reply (ISO), from the stored request records. */
-  private verifiedRouteTimes(): Map<string, string> {
-    const latest = new Map<string, number>()
+  /**
+   * Lookup: route fingerprint -> latest delivered completed reply (ISO) under `appScope`, from the
+   * durable route index and the retained request records (records of another app are skipped).
+   */
+  private verifiedRouteTimes(appScope: string): (routeRevision: string) => string | undefined {
+    const retained = new Map<string, number>()
     for (const r of this.store.listAllRequests()) {
-      if (!r.routeRevision || r.kind === 'notify' || r.outcome !== 'completed' || r.status !== 'posted' || r.deliveryError) continue
+      if (!r.routeRevision || !isDeliveredReply(r) || this.requestAppScope(r) !== appScope) continue
       const at = r.postedAt ?? r.updatedAt
-      if (at > (latest.get(r.routeRevision) ?? -Infinity)) latest.set(r.routeRevision, at)
+      if (at > (retained.get(r.routeRevision) ?? -Infinity)) retained.set(r.routeRevision, at)
     }
-    return new Map(Array.from(latest, ([key, at]) => [key, new Date(at).toISOString()]))
+    const durable = new Map(this.store.listRouteVerifications().map((e) => [e.key, e.verifiedAt]))
+    return (routeRevision) => {
+      const at = retained.get(routeRevision)
+      return latestIso(at === undefined ? undefined : new Date(at).toISOString(), durable.get(scopedRouteKey(appScope, routeRevision)))
+    }
+  }
+
+  /**
+   * The Feishu app (`buildAppScope`) a request was accepted under. Records from before
+   * `routeAppScope` fall back to their conversation binding; unknown means "never counts".
+   */
+  private requestAppScope(record: BridgeRequestRecord): string | undefined {
+    if (record.routeAppScope) return record.routeAppScope
+    // Binding scopes are `<domain>|<appId>` plus an optional `|<bot>`; neither part contains `|`.
+    const scope = this.store.getBinding(record.conversationKey)?.tenantAppScope
+    return scope ? scope.split('|').slice(0, 2).join('|') : undefined
+  }
+
+  /** Adds a delivered reply to the durable route index (scoped to the app it was accepted under). */
+  private async recordRouteDelivery(record: BridgeRequestRecord): Promise<void> {
+    const appScope = this.requestAppScope(record)
+    if (!record.routeRevision || !appScope || !isDeliveredReply(record)) return
+    await this.store.recordRouteVerification({
+      key: scopedRouteKey(appScope, record.routeRevision),
+      verifiedAt: new Date(record.postedAt ?? record.updatedAt).toISOString(),
+      botName: record.targetBot
+    }).catch((err) => this.log(`route verification write failed for ${record.requestId}: ${errText(err)}`))
   }
 
   /** The self-check of the current Owner pairing; one from a revoked or replaced pairing is dropped. */
@@ -740,7 +798,7 @@ export class BridgeEngine {
     }
     const transport = this.getTransport()
     if (!transport || this.getConnectionSnapshot().state !== 'connected') {
-      return { ok: false, error: '飞书长连接没有连上：先点 Reconnect，连上后再发自检卡。' }
+      return { ok: false, error: '飞书长连接没有连上：先点面板右上角「重连」，连上后再发自检卡。' }
     }
     const pairingRevision = ownerPairingRevision(this.getSettings(), owner)!
     const probeId = randomUUID().replace(/-/g, '').slice(0, 16)
@@ -1418,6 +1476,7 @@ export class BridgeEngine {
       promptText: decision.promptText,
       targetBot,
       routeRevision: decision.webhookUrl ? routeFingerprint(targetBot, decision.webhookUrl) : undefined,
+      routeAppScope: decision.webhookUrl ? buildAppScope(settings.domain, settings.appId) : undefined,
       messageCreatedAt: msg.createTimeMs,
       status: 'received',
       // Group requests in `owner-dm` mode are answered privately in the Owner DM.
@@ -2682,6 +2741,7 @@ export class BridgeEngine {
       promptText: input.text,
       targetBot: input.botName,
       routeRevision: input.webhookUrl ? routeFingerprint(input.botName, input.webhookUrl) : undefined,
+      routeAppScope: input.webhookUrl ? buildAppScope(settings.domain, settings.appId) : undefined,
       status: 'received',
       ackOnly: replyHandle ? undefined : true,
       ownerDm: replyHandle && this.handleOwnerDm(replyHandle),
@@ -2963,7 +3023,10 @@ export class BridgeEngine {
         postedAt: at,
         updatedAt: at
       }))
-      if (posted && reply.messageId) await this.recordDmProbeDelivery(posted)
+      if (posted && reply.messageId) {
+        await this.recordDmProbeDelivery(posted)
+        await this.recordRouteDelivery(posted)
+      }
       // The timeout card above now points at the result instead of contradicting it.
       const timeoutCardId = existing.replyMessageId ?? existing.progressMessageId
       if (timeoutCardId && timeoutCardId !== reply.messageId) {
@@ -3275,7 +3338,10 @@ export class BridgeEngine {
       postedAt,
       updatedAt: postedAt
     }))
-    if (posted) await this.recordDmProbeDelivery(posted)
+    if (posted) {
+      await this.recordDmProbeDelivery(posted)
+      await this.recordRouteDelivery(posted)
+    }
     const placement = await this.groupReplyOutcome(staged, { repliedInThread, threadId: newThreadId })
     return { ok: true, ...placement }
   }

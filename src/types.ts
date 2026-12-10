@@ -179,7 +179,10 @@ export interface BotRouteSummary {
   isDefault: boolean
   /** Where the route comes from: `默认`, `botRoutes 第 N 行`, `botRoutes 第 N 行（覆盖默认）`. */
   provenance: string
-  /** Latest delivered completed reply through this Bot's current URL (ISO time); cleared on URL change. */
+  /**
+   * Latest delivered completed reply through this Bot's current URL under the current Feishu app
+   * (ISO time); cleared on URL or app change. The effective default also counts the Owner-DM receipt.
+   */
   verifiedAt?: string
   /** The URL is set but is not an HTTP(S) address (dispatch will fail). */
   webhookInvalid?: boolean
@@ -212,6 +215,15 @@ export interface DmProbeReceipt extends DmProbeScope {
   botName: string
 }
 
+/** One delivered Bot reply in the durable route index (`bridge:route-verified:v1`). */
+export interface RouteVerification {
+  /** SHA-256 of `[app scope, routeFingerprint(Bot, URL)]`: never shared across Feishu apps. */
+  key: string
+  /** When the reply was posted to Feishu (ISO). */
+  verifiedAt: string
+  botName?: string
+}
+
 export interface BridgeRequestRecord {
   requestId: string
   /** Absent on records persisted before proactive notify existed; treated as `request`. */
@@ -232,6 +244,8 @@ export interface BridgeRequestRecord {
   dmProbeScope?: DmProbeScope
   /** Fingerprint of the Bot name + webhook URL the request was dispatched with (`routeFingerprint`). */
   routeRevision?: string
+  /** Feishu app scope (`buildAppScope`) the request was accepted under; absent on older records. */
+  routeAppScope?: string
   status: BridgeRequestStatus
   outcome?: BridgeRequestOutcome
   progressMessageId?: string

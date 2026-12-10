@@ -178,7 +178,7 @@ export function buildSetupChecklist(snap: BridgeSnapshot): SetupStep[] {
       done: credentialsDone,
       hint: credentialsDone
         ? `App ID ${snap.appId}，Secret 已保存`
-        : '点「一键创建飞书机器人」，或在下方手动填写 App ID 与 Secret'
+        : '点「一键创建飞书机器人」，或在「配置」页手动填写 App ID 与 Secret'
     },
     {
       id: 'connection',
@@ -192,7 +192,7 @@ export function buildSetupChecklist(snap: BridgeSnapshot): SetupStep[] {
             : state === 'connecting'
               ? '正在连接…'
               : credentialsDone
-                ? '未连接，可点 Reconnect'
+                ? '未连接，可点右上角「重连」'
                 : '凭证就绪后自动连接'
     },
     {
