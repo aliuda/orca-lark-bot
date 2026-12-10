@@ -24,7 +24,8 @@ const SETTINGS: BridgeSettings = {
   allowGroupPrefixWithoutMention: true,
   groupReplyMode: 'in-place',
   groupRecentContextMessages: 40,
-  groupRecentContextOverrides: ''
+  groupRecentContextOverrides: '',
+  contextImages: 10
 }
 
 const GROUP: ConversationBinding = {

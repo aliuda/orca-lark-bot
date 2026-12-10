@@ -511,7 +511,8 @@ const SETTINGS: BridgeSettings = {
   allowGroupPrefixWithoutMention: false,
   groupReplyMode: 'in-place',
   groupRecentContextMessages: 40,
-  groupRecentContextOverrides: ''
+  groupRecentContextOverrides: '',
+  contextImages: 10
 }
 
 function dmRequest(id: string): BridgeRequestRecord {

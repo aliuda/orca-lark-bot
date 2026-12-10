@@ -509,7 +509,10 @@ test('the callback route validates lark_bridge_chat_history input and lists the 
     async onChatHistory(input) {
       seen.push(input)
       return { ok: true, count: 0 }
-    }
+    },
+    onGetImage: ok,
+    onGetImages: ok,
+    onReadFile: ok
   }
   const server = new LocalCallbackServer({ runtimeFilePath: null, token: 'tok', handlers })
   const { callbackUrl } = await server.start()

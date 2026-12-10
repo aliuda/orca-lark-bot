@@ -63,7 +63,10 @@ export function protocolDocPath(pluginDir: string | null = null): string {
  * Recommended prompt, shared by the default automation (`--runs-in new`) and the per-group ones.
  * It keeps only the rules every run needs and points group / thread / button flows at the protocol
  * reference, which holds the full rules (quick answer or item + thread, item card, decision card,
- * buttons). The payload rule follows `composePromptWithContext`: `text` carries `[Owner request]`
+ * buttons, images and files). The Owner's two image rules stay in the prompt itself, because a
+ * direct message never opens the reference: look at the latest images by default, and never answer
+ * "I cannot see it" from a bare `[图片]` when the Owner talks about a screenshot.
+ * The payload rule follows `composePromptWithContext`: `text` carries `[Owner request]`
  * only when reference context (REFERENCE_CONTEXT, e.g. `[Recent group chat]`) is attached;
  * otherwise `text` itself is the request, and a button request also carries `action`.
  * Kept short because a `--runs-in chat` automation appends it to the same chat on every run.
@@ -75,6 +78,7 @@ export function buildAutomationPrompt(pluginDir: string | null = null): string {
     '飞书看不到本轮回复，只看得到工具发的：每个 request_id 必须以 lark_bridge_complete 或 lark_bridge_fail 收尾，直接答复时 complete 带完整答复；',
     '耗时长用 lark_bridge_report_progress；私聊异步用 complete 回已开工，记住 conversation_key，结果用 lark_bridge_notify(conversation_key, 内容) 推送。',
     `群聊、话题、按钮（group、thread_bound、card_action）先读「${protocolDocPath(pluginDir)}」按协议选去向。`,
+    '有 [图片 img_xxxx] 时默认先看：回答前用 lark_bridge_get_images(request_id) 看最近几张；主人提到截图、图片、刚发的等，必须先看触发消息前最近的相关图片，不能只凭 [图片] 说看不到，细节见该文档。',
     '勿泄露密钥、token、口令、Webhook URL。'
   ].join('')
 }

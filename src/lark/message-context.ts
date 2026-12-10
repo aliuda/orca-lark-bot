@@ -1,7 +1,16 @@
 // Best-effort cross-chat context for a Bot prompt: expands `merge_forward` chat history and the
 // quoted parent message (`parent_id`) via `GET /open-apis/im/v1/messages/:message_id`.
 // Every failure degrades to a short note; dispatch to the Bot is never blocked.
-import { describeMessageContent, replaceMentionKeys, truncateRunes } from './message-content'
+import type { ImageOrigin, ResourceIssuer } from './images'
+import {
+  describeMessageContent,
+  extractImageKeys,
+  IMAGE_PLACEHOLDER,
+  isTextFileName,
+  replaceMentionKeys,
+  truncateRunes,
+  type DescribeOptions
+} from './message-content'
 import type { LarkHistoryContainer, LarkIncomingMessage, LarkMention, LarkMessageItem, LarkTransport } from './types'
 
 export const CONTEXT_LIMITS = {
@@ -122,6 +131,10 @@ interface SharedBudget {
   truncated: boolean
   labeler: SenderLabeler
   signal?: AbortSignal
+  /** Hands out image / file handles (`[图片 img_xxxx]`); unset keeps plain labels. */
+  images?: ResourceIssuer
+  /** Messages rendered across the forwards sharing this budget (default `CONTEXT_LIMITS.maxMessages`). */
+  maxMessages?: number
 }
 
 interface RenderState {
@@ -134,9 +147,40 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
   if (signal?.aborted) throw new Error('message context lookup aborted (deadline reached)')
 }
 
-export function itemText(item: LarkMessageItem, maxRunes: number): string {
+/** Rendering hooks for one message: handles for its images (and readable files), probed file sizes. */
+function describeOptionsFor(
+  item: Pick<LarkMessageItem, 'messageId' | 'createTimeMs'>,
+  issue: ResourceIssuer | undefined,
+  origin: ImageOrigin | undefined,
+  fileSizes?: ReadonlyMap<string, number>
+): DescribeOptions {
+  const base = origin ? { messageId: item.messageId, origin, createTimeMs: item.createTimeMs || undefined } : undefined
+  return {
+    imageHandle: issue && base ? (key) => issue({ kind: 'image', key, ...base }) : undefined,
+    // Only text-like files get a handle (lark_bridge_read_file reads nothing else); Feishu serves no
+    // resources of forwarded chat history, so those get none either.
+    fileHandle:
+      issue && base && origin !== 'forwarded'
+        ? (key, name) => (isTextFileName(name) ? issue({ kind: 'file', key, fileName: name, ...base }) : undefined)
+        : undefined,
+    fileSize: fileSizes ? (key) => fileSizes.get(`${item.messageId}/${key}`) : undefined
+  }
+}
+
+/**
+ * One history item as plain text. Without `images` no image or file handle is issued (the read-only
+ * @Owner watch calls it that way), so the output then only says `[图片]` / `[文件: name]`.
+ */
+export function itemText(
+  item: LarkMessageItem,
+  maxRunes: number,
+  images?: ResourceIssuer,
+  origin?: ImageOrigin,
+  fileSizes?: ReadonlyMap<string, number>
+): string {
   if (item.deleted) return '[消息已撤回]'
-  const text = replaceMentionKeys(describeMessageContent(item.msgType, item.content), item.mentions)
+  const opts = describeOptionsFor(item, images, origin, fileSizes)
+  const text = replaceMentionKeys(describeMessageContent(item.msgType, item.content, opts), item.mentions)
   return truncateRunes(text.trim() || `[${item.msgType}]`, maxRunes)
 }
 
@@ -190,14 +234,14 @@ async function renderForwardChildren(
   children = [...children].sort((a, b) => a.createTimeMs - b.createTimeMs)
   for (const child of children) shared.labeler.learn(child.mentions)
   for (const child of children) {
-    if (shared.rendered >= CONTEXT_LIMITS.maxMessages) {
+    if (shared.rendered >= (shared.maxMessages ?? CONTEXT_LIMITS.maxMessages)) {
       shared.truncated = true
       return
     }
     shared.rendered++
     const label = shared.labeler.label(child)
     if (child.msgType !== 'merge_forward' || child.deleted) {
-      pushLine(state, indent, `${label}: ${itemText(child, CONTEXT_LIMITS.maxRunesPerMessage)}`)
+      pushLine(state, indent, `${label}: ${itemText(child, CONTEXT_LIMITS.maxRunesPerMessage, shared.images, 'forwarded')}`)
       continue
     }
     pushLine(state, indent, `${label}: ${MERGE_FORWARD_LABEL}`)
@@ -217,8 +261,8 @@ function finishTranscript(header: string, state: RenderState, maxRunes: number =
   return truncateRunes([header, ...state.lines].join('\n'), maxRunes)
 }
 
-function newBudget(labeler: SenderLabeler, signal?: AbortSignal): SharedBudget {
-  return { rendered: 0, truncated: false, labeler, signal }
+function newBudget(labeler: SenderLabeler, signal?: AbortSignal, images?: ResourceIssuer): SharedBudget {
+  return { rendered: 0, truncated: false, labeler, signal, images }
 }
 
 function newState(shared: SharedBudget): RenderState {
@@ -251,6 +295,7 @@ async function renderQuotedTranscript(
   const items = await transport.getMessage(parentId, shared.signal)
   const parent = items.find((i) => i.messageId === parentId) ?? items[0]
   if (!parent) throw new Error('quoted message not found')
+  const fileSizes = await probeFileSizes(transport, [parent], shared.signal)
   for (const item of items) shared.labeler.learn(item.mentions)
   const state = newState(shared)
   const label = shared.labeler.label(parent)
@@ -265,7 +310,7 @@ async function renderQuotedTranscript(
     truncationNote(state)
     return finishTranscript(QUOTED_HEADER, state)
   }
-  pushLine(state, '', `${label}: ${itemText(parent, CONTEXT_LIMITS.maxRunesQuoted)}`)
+  pushLine(state, '', `${label}: ${itemText(parent, CONTEXT_LIMITS.maxRunesQuoted, shared.images, 'quoted', fileSizes)}`)
   return finishTranscript(QUOTED_HEADER, state)
 }
 
@@ -274,9 +319,10 @@ export async function expandMergeForward(
   transport: LarkTransport,
   messageId: string,
   labeler: SenderLabeler = new SenderLabeler(),
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  images?: ResourceIssuer
 ): Promise<string> {
-  return renderForwardTranscript(transport, messageId, newBudget(labeler, signal))
+  return renderForwardTranscript(transport, messageId, newBudget(labeler, signal, images))
 }
 
 /** Fetches the quoted parent (expanding it when it is a merge_forward). Throws on API errors. */
@@ -284,9 +330,10 @@ export async function fetchQuotedMessage(
   transport: LarkTransport,
   parentId: string,
   labeler: SenderLabeler = new SenderLabeler(),
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  images?: ResourceIssuer
 ): Promise<string> {
-  return renderQuotedTranscript(transport, parentId, newBudget(labeler, signal))
+  return renderQuotedTranscript(transport, parentId, newBudget(labeler, signal, images))
 }
 
 /**
@@ -301,6 +348,8 @@ export async function buildMessageContext(params: {
   ownerOpenId?: string
   /** Shared with the request's other blocks (real names, consistent labels); built from `ownerOpenId` otherwise. */
   labeler?: SenderLabeler
+  /** Image / file handles for quoted / forwarded content; unset keeps plain labels. */
+  images?: ResourceIssuer
   timeoutMs?: number
   log?: (msg: string) => void
 }): Promise<MessageContext> {
@@ -310,7 +359,7 @@ export async function buildMessageContext(params: {
   if (!wantQuoted && !wantForwarded) return {}
 
   const controller = new AbortController()
-  const shared = newBudget(params.labeler ?? new SenderLabeler(params.ownerOpenId), controller.signal)
+  const shared = newBudget(params.labeler ?? new SenderLabeler(params.ownerOpenId), controller.signal, params.images)
   const result: MessageContext = {}
   const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 
@@ -383,6 +432,146 @@ export function neutralizeReferenceText(text: string): string {
     .replace(/<<</g, '‹‹‹')
     .replace(/>>>/g, '›››')
     .replace(/\[(\s*owner\s+request\s*)\]/gi, '($1)')
+}
+
+/**
+ * Gives the images (and a readable file) of the Owner's own message their handles: the k-th image of
+ * an image message or post becomes `[图片 img_xxxx]` in `promptText`, a file message
+ * `[文件 file_xxxx: name, size]`. The guard only strips leading @mentions / `/<BotName>` and the bot's
+ * own mention keys, so every image marker of the message survives into the prompt in order; a
+ * `[图片]` the Owner typed as text is told apart by rendering the message once with a sentinel.
+ * When the markers cannot be matched up, the handles are listed on an extra line instead.
+ */
+export function labelRequestImages(
+  promptText: string,
+  msg: Pick<LarkIncomingMessage, 'messageId' | 'messageType' | 'rawContent'> & { createTimeMs?: number },
+  images: ResourceIssuer | undefined,
+  fileSizes?: ReadonlyMap<string, number>
+): string {
+  if (!images) return promptText
+  const item = { messageId: msg.messageId, createTimeMs: msg.createTimeMs ?? 0 }
+  if (msg.messageType === 'file') {
+    // A file sent on its own: the prompt is exactly its descriptor.
+    const plain = describeMessageContent('file', msg.rawContent)
+    if (promptText.trim() !== plain) return promptText
+    return describeMessageContent('file', msg.rawContent, describeOptionsFor(item, images, 'request', fileSizes))
+  }
+  const keys = extractImageKeys(msg.messageType, msg.rawContent)
+  if (keys.length === 0) return promptText
+  const handles = keys.map((key) =>
+    images({ kind: 'image', messageId: msg.messageId, key, origin: 'request', createTimeMs: msg.createTimeMs || undefined })
+  )
+  const SENTINEL = '\u0000IMG\u0000'
+  const marked = describeMessageContent(msg.messageType, msg.rawContent, { imageHandle: () => SENTINEL })
+  // Every `[图片]`-like token in reading order: true for the message's real images.
+  const tokens: boolean[] = []
+  const tokenPattern = /\[图片\]|\[图片 \u0000IMG\u0000\]/g
+  for (const m of marked.matchAll(tokenPattern)) tokens.push(m[0] !== IMAGE_PLACEHOLDER)
+  const occurrences = promptText.split(IMAGE_PLACEHOLDER).length - 1
+  if (occurrences !== tokens.length || tokens.filter(Boolean).length !== keys.length) {
+    const listed = handles.filter((h): h is string => Boolean(h))
+    return listed.length > 0 ? `${promptText}\n(这条消息里的图片：${listed.join('、')})` : promptText
+  }
+  let index = 0
+  let imageIndex = 0
+  return promptText.replace(/\[图片\]/g, (token) => {
+    const isImage = tokens[index++]
+    if (!isImage) return token
+    const handle = handles[imageIndex++]
+    return handle ? `[图片 ${handle}]` : token
+  })
+}
+
+/**
+ * Sizes of the newest file messages among `items` (the message content has none), read with a
+ * one-byte range request each, in parallel. Best-effort: failures and the deadline leave a file
+ * without a size. Keyed `<message_id>/<file_key>`.
+ */
+export async function probeFileSizes(
+  transport: LarkTransport,
+  items: readonly LarkMessageItem[],
+  signal?: AbortSignal,
+  max: number = HISTORY_EXTRAS.maxFileProbes
+): Promise<Map<string, number>> {
+  const sizes = new Map<string, number>()
+  if (!transport.probeMessageFileSize) return sizes
+  const files: Array<{ messageId: string; fileKey: string }> = []
+  for (const item of [...items].sort((a, b) => b.createTimeMs - a.createTimeMs)) {
+    if (item.msgType !== 'file' || item.deleted || item.upperMessageId) continue
+    try {
+      const key = (JSON.parse(item.content) as { file_key?: unknown }).file_key
+      if (typeof key === 'string' && key) files.push({ messageId: item.messageId, fileKey: key })
+    } catch {
+      // Unreadable content: no size.
+    }
+    if (files.length >= max) break
+  }
+  await Promise.all(
+    files.map(async (file) => {
+      try {
+        if (signal?.aborted) return
+        const size = await transport.probeMessageFileSize!(file, signal)
+        if (size !== undefined && Number.isFinite(size)) sizes.set(`${file.messageId}/${file.fileKey}`, size)
+      } catch {
+        // No size for this one.
+      }
+    })
+  )
+  return sizes
+}
+
+/** Bounds of what is read on top of a history page (forwards expanded, file sizes probed). */
+export const HISTORY_EXTRAS = {
+  /** Newest merge_forward messages of one block expanded (one GET each). */
+  maxForwards: 5,
+  /** Messages shown across all expanded forwards of one block. */
+  maxForwardMessages: 30,
+  /** One expanded forward in the block (header line plus its messages). */
+  maxRunesPerForward: 3000,
+  maxFileProbes: 5,
+  timeoutMs: 4000
+} as const
+
+/**
+ * Expands the newest merge_forward messages of a history page with the same rules as a forwarded
+ * request (nested levels, cycle guard, sender labels), sharing one message budget. Returns the
+ * nested lines per forward message_id; a forward that cannot be read gets one line saying so.
+ */
+export async function expandHistoryForwards(params: {
+  transport: LarkTransport
+  items: readonly LarkMessageItem[]
+  labeler: SenderLabeler
+  images?: ResourceIssuer
+  signal?: AbortSignal
+}): Promise<Map<string, string[]>> {
+  const out = new Map<string, string[]>()
+  const forwards = params.items
+    .filter((i) => i.msgType === 'merge_forward' && !i.deleted)
+    .sort((a, b) => b.createTimeMs - a.createTimeMs)
+    .slice(0, HISTORY_EXTRAS.maxForwards)
+  const shared: SharedBudget = {
+    ...newBudget(params.labeler, params.signal, params.images),
+    maxMessages: HISTORY_EXTRAS.maxForwardMessages
+  }
+  let noted = false
+  for (const forward of forwards) {
+    if (params.signal?.aborted) {
+      out.set(forward.messageId, ['(没有展开：读取超时)'])
+      continue
+    }
+    const state = newState(shared)
+    try {
+      await renderForwardChildren(params.transport, forward.messageId, [], 1, 0, state)
+    } catch {
+      state.lines.push('(无法展开该合并转发)')
+    }
+    if (shared.truncated && !noted) {
+      noted = true
+      state.lines.push(`(合并转发里的消息较多，已展开 ${HISTORY_EXTRAS.maxForwardMessages} 条，其余省略)`)
+    }
+    out.set(forward.messageId, state.lines)
+  }
+  return out
 }
 
 /**
@@ -558,6 +747,13 @@ export function renderChatHistory(
     emptyText: string
     /** Footer line pointing at older messages, given the oldest shown message id. */
     olderHint: (oldestMessageId: string) => string
+    /** Image / file handles for the messages' content; unset keeps plain labels. */
+    images?: ResourceIssuer
+    imageOrigin?: ImageOrigin
+    /** Probed file sizes (`<message_id>/<file_key>`). */
+    fileSizes?: ReadonlyMap<string, number>
+    /** Expanded merge_forward messages: nested lines per message_id (`expandHistoryForwards`). */
+    forwards?: ReadonlyMap<string, readonly string[]>
   }
 ): RenderedHistory {
   const maxRunes = opts.maxRunes ?? RECENT_LIMITS.maxRunesTotal
@@ -566,7 +762,11 @@ export function renderChatHistory(
   const lines = chronological.map((item) => {
     const time = formatMessageTime(item.createTimeMs)
     const label = labeler.label(item)
-    const line = `${time ? `[${time}] ` : ''}${label}: ${itemText(item, RECENT_LIMITS.maxRunesPerMessage)}`
+    const nested = item.msgType === 'merge_forward' && !item.deleted ? opts.forwards?.get(item.messageId) : undefined
+    const body = nested
+      ? truncateRunes([MERGE_FORWARD_LABEL, ...nested].join('\n'), HISTORY_EXTRAS.maxRunesPerForward)
+      : itemText(item, RECENT_LIMITS.maxRunesPerMessage, opts.images, opts.imageOrigin ?? 'history', opts.fileSizes)
+    const line = `${time ? `[${time}] ` : ''}${label}: ${body}`
     // Continuation lines stay indented under their sender (no third-party line at column 0).
     return normalizeLineBreaks(line).split('\n').join('\n  ')
   })
@@ -649,7 +849,15 @@ export function recentChatFailureNote(reason: HistoryFailure): string {
   return RECENT_FAILURE_NOTES[reason]
 }
 
-export const MEMBER_NAMES_UNAVAILABLE_NOTE = '(没读到群成员名字，部分发言人显示为 User N；读名字需要 im:chat:readonly 权限)'
+/** Any one of these lets the bot list group members (what Feishu's own error message names). */
+export const MEMBER_NAME_SCOPES = ['im:chat.members:read', 'im:chat:readonly', 'im:chat.group_info:readonly', 'im:chat'] as const
+
+/** Why group member names could not be read: a missing scope, or anything else (timeout, Feishu error). */
+export type MemberNamesFailure = 'permission' | 'error'
+
+export const MEMBER_NAMES_UNAVAILABLE_NOTE =
+  '(没读到群成员名字，部分发言人显示为 User N；读名字要给应用开通 im:chat.members:read（或 im:chat:readonly、im:chat.group_info:readonly、im:chat 任一）并发布新版本)'
+export const MEMBER_NAMES_FAILED_NOTE = '(这次没读到群成员名字，部分发言人显示为 User N；飞书出错或超时，稍后会重试)'
 
 /**
  * The `[Recent group chat]` block for the prompt. Rendered after the quoted / forwarded blocks with
@@ -659,7 +867,12 @@ export const MEMBER_NAMES_UNAVAILABLE_NOTE = '(没读到群成员名字，部分
 export function renderRecentChat(
   fetched: RecentChatFetch,
   labeler: SenderLabeler,
-  opts: { namesUnavailable?: boolean } = {}
+  opts: {
+    namesUnavailable?: boolean | MemberNamesFailure
+    images?: ResourceIssuer
+    fileSizes?: ReadonlyMap<string, number>
+    forwards?: ReadonlyMap<string, readonly string[]>
+  } = {}
 ): string | undefined {
   if (!fetched.ok) {
     // A transport without history support (test doubles only) adds nothing.
@@ -671,10 +884,15 @@ export function renderRecentChat(
     header: RECENT_HEADER,
     hasMore: fetched.page.hasMore,
     emptyText: '(触发消息之前没有群聊消息)',
-    olderHint: (id) => `(更早的消息没有附上；需要时用 lark_bridge_chat_history 往前翻，before_message_id=${id})`
+    olderHint: (id) => `(更早的消息没有附上；需要时用 lark_bridge_chat_history 往前翻，before_message_id=${id})`,
+    images: opts.images,
+    imageOrigin: 'recent',
+    fileSizes: opts.fileSizes,
+    forwards: opts.forwards
   })
   if (opts.namesUnavailable && labeler.usedAnonymousLabels) {
-    return truncateRunes(`${rendered.text}\n${MEMBER_NAMES_UNAVAILABLE_NOTE}`, RECENT_LIMITS.maxRunesTotal)
+    const note = opts.namesUnavailable === 'error' ? MEMBER_NAMES_FAILED_NOTE : MEMBER_NAMES_UNAVAILABLE_NOTE
+    return truncateRunes(`${rendered.text}\n${note}`, RECENT_LIMITS.maxRunesTotal)
   }
   return rendered.text
 }

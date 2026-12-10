@@ -1,3 +1,5 @@
+import type { ImageFailure } from './lark/images'
+
 /** Default seconds before an unanswered Bot request times out (10 minutes). */
 export const DEFAULT_REQUEST_TIMEOUT_SEC = 600
 export const MIN_REQUEST_TIMEOUT_SEC = 5
@@ -35,6 +37,20 @@ export function validateGroupRecentContextMessages(
       ok: false,
       error: `groupRecentContextMessages must be an integer between 0 and ${MAX_GROUP_RECENT_CONTEXT_MESSAGES} (0 turns it off)`
     }
+  }
+  return { ok: true, value: num }
+}
+
+/** Default number of context images the plugin fetches ahead and the Bot views per request. */
+export const DEFAULT_CONTEXT_IMAGES = 10
+/** Upper bound of `contextImages` (and of one `lark_bridge_get_images` call). 0 turns default viewing off. */
+export const MAX_CONTEXT_IMAGES = 20
+
+/** Validates `contextImages` (an integer in 0..20) from the panel / bridge.updateSettings. */
+export function validateContextImages(value: unknown): { ok: true; value: number } | { ok: false; error: string } {
+  const num = typeof value === 'string' && value.trim() !== '' ? Number(value.trim()) : value
+  if (typeof num !== 'number' || !Number.isInteger(num) || num < 0 || num > MAX_CONTEXT_IMAGES) {
+    return { ok: false, error: `contextImages must be an integer between 0 and ${MAX_CONTEXT_IMAGES} (0 turns it off)` }
   }
   return { ok: true, value: num }
 }
@@ -137,6 +153,8 @@ export interface BridgeSettings {
   groupRecentContextMessages: number
   /** Per-group overrides, one `oc_xxx = 20` per line. */
   groupRecentContextOverrides: string
+  /** Latest context images fetched ahead and viewed by default per request (0 = off, max 20). */
+  contextImages: number
   /**
    * Read-only @Owner watch (P0.1 shadow pilot): groups (one `oc_xxx` per line) in which other
    * people's explicit @Owner mentions are published to the Triage Broker inbox. Empty = off.
@@ -641,10 +659,15 @@ export interface FeishuSignals {
   /** Reading recent group chat failed; `recentChatError` says why. */
   recentChatErrorAt?: number
   recentChatError?: 'permission' | 'not_in_chat' | 'timeout' | 'unsupported' | 'error'
-  /** Group member names were read (`im:chat:readonly` or `im:chat.members:read`). */
+  /** Group member names were read (any of `im:chat.members:read`, `im:chat:readonly`, `im:chat.group_info:readonly`, `im:chat`). */
   memberNamesReadAt?: number
   /** Reading group member names failed (senders fall back to `User N`). */
   memberNamesErrorAt?: number
+  /** An image was downloaded for the Bot (`lark_bridge_get_image`; `im:message` covers it). */
+  imageReadAt?: number
+  /** Downloading an image for the Bot failed; `imageError` says why. */
+  imageErrorAt?: number
+  imageError?: ImageFailure
 }
 
 export interface BridgeSnapshot {
@@ -672,6 +695,7 @@ export interface BridgeSnapshot {
   groupReplyMode: GroupReplyMode
   groupRecentContextMessages: number
   groupRecentContextOverrides: string
+  contextImages: number
   ownerPairing: OwnerPairingState
   recentRequests: RequestSummary[]
   stats: BridgeStats

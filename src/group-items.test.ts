@@ -1193,14 +1193,15 @@ test('setup guide: the shipped prompt is slim, keeps the invariants and points a
   }
 
   // Size cap: the prompt used to be 2,546 characters (per-group 2,722) and is appended on every run
-  // of a --runs-in chat automation. Keep each at least 80% smaller (<= 509 / <= 544) even with a
-  // long plugin path, and the README form at 460 or less so it cannot quietly grow back.
+  // of a --runs-in chat automation. Keep each at least 75% smaller (<= 630 / <= 660) even with a
+  // long plugin path, and the README form at 580 or less so it cannot quietly grow back. The sixth
+  // sentence (122 characters) is the Owner's image rule, which must hold in direct messages too.
   const size = (prompt: string) => [...prompt].length
-  assert.equal(AUTOMATION_PROMPT.split('。').length - 1, 5)
-  assert.ok(size(AUTOMATION_PROMPT) <= 460, `prompt is ${size(AUTOMATION_PROMPT)} characters`)
-  assert.ok(size(buildAutomationPrompt(DIR)) <= 509, `prompt is ${size(buildAutomationPrompt(DIR))} characters`)
+  assert.equal(AUTOMATION_PROMPT.split('。').length - 1, 6)
+  assert.ok(size(AUTOMATION_PROMPT) <= 580, `prompt is ${size(AUTOMATION_PROMPT)} characters`)
+  assert.ok(size(buildAutomationPrompt(DIR)) <= 630, `prompt is ${size(buildAutomationPrompt(DIR))} characters`)
   const groupWithDir = buildGroupAutomationPrompt('研发群', DIR)
-  assert.ok(size(groupWithDir) <= 544, `prompt is ${size(groupWithDir)} characters`)
+  assert.ok(size(groupWithDir) <= 660, `prompt is ${size(groupWithDir)} characters`)
 
   // Per-group only: the default automation has no fixed group.
   assert.equal(AUTOMATION_PROMPT.includes('只接飞书群'), false)

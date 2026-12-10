@@ -604,6 +604,8 @@ test('a private reply handle reads only its source history and expires with the 
     { type: 'chat', chatId: 'oc_grp' }, { type: 'thread', threadId: 'omt_private' }
   ])
   const reads = transport.listMessagesCalls.length
+  // The image / file tools resolve the same private handle (no images were shown here).
+  assert.equal((await engine.handleBotGetImages({ conversationKey: group.conversation_key })).ok, true)
   await worker.request('bridge.updateSettings', { allowedChatIds: '' })
   assert.equal((await engine.handleBotChatHistory({ conversationKey: group.conversation_key })).code, 'forbidden')
   assert.equal((await engine.handleBotChatHistory({ requestId: group.request_id })).code, 'forbidden')
@@ -617,6 +619,11 @@ test('a private reply handle reads only its source history and expires with the 
     assert.equal((await engine.handleBotChatHistory({ conversationKey: group.conversation_key })).code, 'forbidden')
     assert.equal((await engine.handleBotChatHistory({ requestId: group.request_id })).code, 'forbidden')
     assert.equal((await engine.handleBotProgress({ requestId: thread.request_id, text: 'NOPE' })).code, 'forbidden')
+    // Image and file reads through the old handle (or its request) are refused the same way.
+    assert.equal((await engine.handleBotGetImages({ conversationKey: group.conversation_key })).code, 'forbidden')
+    assert.equal((await engine.handleBotGetImages({ requestId: group.request_id })).code, 'forbidden')
+    assert.equal((await engine.handleBotGetImage({ conversationKey: thread.conversation_key, image: 'img_ab12' })).code, 'forbidden')
+    assert.equal((await engine.handleBotReadFile({ conversationKey: group.conversation_key, file: 'file_ab12' })).code, 'forbidden')
     assert.equal(transport.listMessagesCalls.length, reads)
   }
   await worker.request('bridge.updateSettings', { appId: 'cli_different_app' })

@@ -50,8 +50,11 @@ import {
 } from './setup-guide'
 import {
   isGroupReplyMode,
+  DEFAULT_CONTEXT_IMAGES,
+  MAX_CONTEXT_IMAGES,
   MAX_GROUP_RECENT_CONTEXT_MESSAGES,
   parseRecentContextOverrides,
+  validateContextImages,
   validateGroupRecentContextMessages,
   validateRequestTimeoutSec,
   type AppRegistrationSnapshot,
@@ -78,6 +81,7 @@ const targetBotDraftAtom = atom('targetBotDraft', '')
 const syncedTargetBotAtom = atom<string | null>(null)
 const timeoutDraftAtom = atom('timeoutDraft', '')
 const recentDraftAtom = atom('recentContextDraft', '')
+const imagesDraftAtom = atom('contextImagesDraft', '')
 /** Per-group overrides being edited; null until the first snapshot fills it. */
 const recentOverridesDraftAtom = atom<string | null>(null)
 const wizardWebhookDraftAtom = atom('wizardWebhookDraft', '')
@@ -143,6 +147,9 @@ function syncDraftsFromSnapshot(snap: BridgeSnapshot): void {
   }
   if (!read(recentDraftAtom) && typeof snap.groupRecentContextMessages === 'number') {
     set(recentDraftAtom, String(snap.groupRecentContextMessages))
+  }
+  if (!read(imagesDraftAtom) && typeof snap.contextImages === 'number') {
+    set(imagesDraftAtom, String(snap.contextImages))
   }
   if (read(recentOverridesDraftAtom) === null && typeof snap.groupRecentContextOverrides === 'string') {
     set(recentOverridesDraftAtom, snap.groupRecentContextOverrides)
@@ -253,6 +260,14 @@ async function handleSaveRecentContext(): Promise<void> {
     })
     return
   }
+  const images = validateContextImages(read(imagesDraftAtom).trim() || String(DEFAULT_CONTEXT_IMAGES))
+  if (!images.ok) {
+    set(noticeAtom, {
+      tone: 'warning',
+      text: `默认看图张数需为 0–${MAX_CONTEXT_IMAGES} 之间的整数（0 表示不默认看图，默认 ${DEFAULT_CONTEXT_IMAGES}）。`
+    })
+    return
+  }
   const overrides = read(recentOverridesDraftAtom) ?? ''
   const { invalid } = parseRecentContextOverrides(overrides)
   if (invalid.length > 0) {
@@ -265,10 +280,12 @@ async function handleSaveRecentContext(): Promise<void> {
   await runAction('recentContext', async () => {
     const snap = await plugin.request('bridge.updateSettings', {
       groupRecentContextMessages: checked.value,
-      groupRecentContextOverrides: overrides
+      groupRecentContextOverrides: overrides,
+      contextImages: images.value
     })
     set(snapshotAtom, snap)
     set(recentDraftAtom, String(snap.groupRecentContextMessages))
+    set(imagesDraftAtom, String(snap.contextImages))
     set(recentOverridesDraftAtom, snap.groupRecentContextOverrides)
     set(noticeAtom, {
       tone: 'success',
@@ -743,6 +760,22 @@ const RECENT_CHAT_ERROR_LABELS: Record<NonNullable<FeishuSignals['recentChatErro
   error: '读取失败'
 }
 
+const IMAGE_ERROR_LABELS: Record<NonNullable<FeishuSignals['imageError']>, string> = {
+  too_large: '图片过大',
+  cannot_fit: '图片过大，缩不下',
+  permission: '缺少权限',
+  not_in_chat: '机器人不在会话里',
+  unsupported_message: '合并转发 / 卡片里的图取不到',
+  restricted: '保密会话不让下载',
+  invisible: '消息对机器人不可见',
+  external: '外部群不让下载',
+  deleted: '消息已撤回',
+  not_image: '不是可显示的图片',
+  timeout: '下载超时',
+  unsupported: '连接不支持',
+  error: '下载失败'
+}
+
 /** Latest outcome wins: a success after an earlier failure reads as working again. */
 function latestOutcomeBadge(okAt: number | undefined, errorAt: number | undefined, okText: string, errorText: string): OrcaNode {
   if (okAt && (!errorAt || okAt >= errorAt)) return signalBadge(okAt, okText, '')
@@ -818,7 +851,7 @@ function renderGroupsCard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
   const helper = read(scopeHelperAtom)
   const summary = `${allowed.length} 个白名单群 · 免@ ${snap.allowGroupPrefixWithoutMention ? '开' : '关'} · ${
     snap.groupReplyMode === 'owner-dm' ? '私密回复' : '群内回复'
-  } · 上下文 ${snap.groupRecentContextMessages} 条`
+  } · 上下文 ${snap.groupRecentContextMessages} 条 · 看图 ${snap.contextImages} 张`
   return sectionCard(
     'card-groups',
     sectionHeader(
@@ -868,6 +901,12 @@ function renderGroupsCard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
         value={read(recentOverridesDraftAtom) ?? ''}
         disabled={busy !== null}
         onChange={(val) => set(recentOverridesDraftAtom, val)}
+      />
+      <Input
+        label={`默认看图（每个请求最多看最近几张，0 表示不默认看，最多 ${MAX_CONTEXT_IMAGES}）`}
+        placeholder={String(DEFAULT_CONTEXT_IMAGES)}
+        value={read(imagesDraftAtom)}
+        onChange={(val) => set(imagesDraftAtom, val)}
       />
       <Row gap="xs" wrap>
         <Button size="sm" variant="outline" disabled={busy !== null} onPress={() => void handleSaveRecentContext()}>
@@ -966,8 +1005,12 @@ function renderGroupsCard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
         </Text>
       ) : null}
       {diagnosticRow(
-        '发言人名字（im:chat:readonly）',
+        '发言人名字（im:chat.members:read 或 im:chat:readonly）',
         latestOutcomeBadge(signals.memberNamesReadAt, signals.memberNamesErrorAt, '可读取', '读取失败，显示 User N')
+      )}
+      {diagnosticRow(
+        'Bot 看图片（lark_bridge_get_images，im:message）',
+        latestOutcomeBadge(signals.imageReadAt, signals.imageErrorAt, '可读取', IMAGE_ERROR_LABELS[signals.imageError ?? 'error'])
       )}
       <Row gap="xs">
         <Button size="sm" variant="outline" icon="link" disabled={busy !== null} onPress={() => void handleScopeHelper()}>
@@ -1242,9 +1285,15 @@ const GROUP_REFERENCE_MARKDOWN = [
   '- 群聊内容只在派发时使用，不缓存、不落盘。条数为 0 表示关闭；按群设置每行 `oc_xxx = 条数`，全局关闭时写了条数的群仍会附上。',
   '- 群聊「引用消息」上下文同样依赖 `im:message.group_msg`：仅开通 @ 消息权限时，引用内容降级为一行提示；私聊引用与合并转发不受影响。',
   '',
+  '**图片、文件和其他非文字内容**',
+  '- 需求、引用、合并转发、最近群聊和翻出来的历史里的图片显示为 `[图片 img_xxxx]`。插件在内存里先取好最近几张（「默认看图」，默认 10，0 表示不默认看；私聊请求同样适用），Bot 回答前用 `lark_bridge_get_images` 一次看完。',
+  '- 长截图切成几段，太大的 PNG 先缩小；超限的 JPEG / GIF / WebP 和合并转发里的图片取不到，Bot 会拿到一行原因。',
+  '- 文本类文件显示为 `[文件 file_xxxx: 名字, 大小]`，可用 `lark_bridge_read_file` 读；卡片显示标题和正文，语音、视频显示时长。',
+  '- 图片和文件内容不落盘，请求结束即丢弃；用的是已有的 `im:message`，不另开权限。',
+  '',
   '**飞书权限与回调**',
   '- `im:message.group_msg`（敏感权限，接收群内全部消息）：Owner 免 @、话题粘性（在 Bot 开的话题里直接回复）、最近群聊上下文与群聊引用都需要它；非 Owner 未 @ 的消息一律静默忽略。',
-  '- `im:chat:readonly`：读取群名和发言人名字，读不到时显示 User N。',
+  '- `im:chat:readonly`：读取群名和发言人名字（发言人名字也可只开 `im:chat.members:read`），读不到时显示 User N。',
   '- `card.action.trigger`：在开发者后台「事件与回调」里用长连接接收回调，事项卡和决策卡的按钮才会生效。',
   '- 改完权限或回调后要在「版本管理与发布」发布新版本（企业可能还要管理员审核），再点「重连」。「配置 → 群聊与话题事项 → 生成补配置链接」可一次补齐。'
 ].join('\n')

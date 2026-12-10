@@ -85,6 +85,13 @@ export interface LarkChatMemberPage {
   pageToken?: string
 }
 
+/** One downloaded message resource (bytes only in memory, never written anywhere). */
+export interface LarkImageResource {
+  bytes: Uint8Array
+  /** Response `Content-Type` as Feishu sent it (the format is sniffed from the bytes anyway). */
+  contentType?: string
+}
+
 /** Destination for a fresh (non-reply) message: a chat_id or a user's open_id. */
 export interface LarkReceiveTarget {
   receiveIdType: 'chat_id' | 'open_id'
@@ -220,6 +227,24 @@ export interface LarkTransport {
     params: { chatId: string; pageSize: number; pageToken?: string },
     signal?: AbortSignal
   ): Promise<LarkChatMemberPage>
+  /**
+   * One resource of a message: `GET /open-apis/im/v1/messages/:message_id/resources/:file_key?type=`
+   * `image` (an image message, or an image inside a post) or `file` (file / audio / video). Needs
+   * `im:message`, `im:message:readonly` or `im:message.history:readonly`, and the bot must be in the
+   * message's conversation; Feishu refuses merge_forward children and cards (234043) and stickers.
+   * Throws `ImageTooLargeError` beyond `maxBytes` without keeping the body, and on API errors
+   * (with `feishuCode`).
+   */
+  getMessageResource?(
+    params: { messageId: string; fileKey: string; type: 'image' | 'file'; maxBytes: number },
+    signal?: AbortSignal
+  ): Promise<LarkImageResource>
+  /**
+   * Size in bytes of a message file without downloading it (`Range: bytes=0-0` on the same API;
+   * the total comes from `Content-Range`, or `Content-Length` when the range is ignored). Undefined
+   * when Feishu does not say; throws on API errors.
+   */
+  probeMessageFileSize?(params: { messageId: string; fileKey: string }, signal?: AbortSignal): Promise<number | undefined>
   /** `POST /open-apis/im/v1/messages?receive_id_type=...` with an interactive card. */
   sendCard(params: {
     target: LarkReceiveTarget

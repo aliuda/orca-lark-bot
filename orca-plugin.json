@@ -132,11 +132,20 @@
       {
         "key": "groupRecentContextMessages",
         "title": "Recent Group Chat Context (messages)",
-        "description": "How many earlier messages of the group (or thread) are attached to each Owner request in an allowed group as [Recent group chat] reference context (fetched live, never stored; senders shown by display name). 0 turns it off. Needs the Feishu scope im:message.group_msg; member names need im:chat:readonly.",
+        "description": "How many earlier messages of the group (or thread) are attached to each Owner request in an allowed group as [Recent group chat] reference context (fetched live, never stored; senders shown by display name). 0 turns it off. Needs the Feishu scope im:message.group_msg; member names need im:chat.members:read or im:chat:readonly.",
         "type": "integer",
         "default": 40,
         "minimum": 0,
         "maximum": 100
+      },
+      {
+        "key": "contextImages",
+        "title": "Context Images Viewed per Request",
+        "description": "Images in a request's context show as [图片 img_xxxx]. The plugin fetches the latest N of them ahead (in memory only, dropped with the request) and the Bot views them with lark_bridge_get_images before answering. 0 turns default viewing off (the Bot can still ask for specific images). Uses the existing im:message scope.",
+        "type": "integer",
+        "default": 10,
+        "minimum": 0,
+        "maximum": 20
       },
       {
         "key": "groupRecentContextOverrides",
