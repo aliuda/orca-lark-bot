@@ -961,7 +961,9 @@ test('概览 status tiles: link + loopback, default Bot verification, card self-
   view = await mount(panel, { host })
   const grid = view.find({ type: 'Grid' })
   assert.ok(grid)
-  assert.equal(grid.props.minItemWidth, 'sm')
+  // Fixed columns stay flush with the section cards; minItemWidth (auto-fill) leaves empty tracks.
+  assert.equal(grid.props.columns, 2)
+  assert.equal(grid.props.minItemWidth, undefined)
   for (const id of ['tile-connection', 'tile-default-bot', 'tile-self-check', 'tile-requests']) {
     const tile = view.find({ testId: id })
     assert.ok(tile && tile.path.startsWith(grid.path), id)
@@ -1012,7 +1014,7 @@ test('概览 status tiles: link + loopback, default Bot verification, card self-
   })
   assert.match(textOf(view, 'tile-self-check'), /已确认 · 3\.2 s/)
   assert.match(textOf(view, 'tile-default-bot'), /✓ 已验证/)
-  assert.match(textOf(view, 'tile-requests'), /共 3 条 · 进行中 1/)
+  assert.match(textOf(view, 'tile-requests'), /共 3 条\s*进行中 1/)
   const rows = view.find({ type: 'Table', label: 'Bot 路由' })!.props.rows as Array<{ cells: Record<string, unknown> }>
   assert.equal(rows[0].cells.status, '✓ 已验证', 'the ★ row never contradicts the tile')
   const times = view.findAll({ type: 'RelativeTime' }).map((el) => el.props.at)
@@ -1121,6 +1123,9 @@ test('tabbed layout: header actions, 概览 / 配置 / 请求 / 使用说明 wit
   assert.ok(view.find({ type: 'List', label: '接入检查清单' }), 'a regressed step reopens it')
 
   await showTab(view, 'requests')
+  const metricGrid = view.find({ type: 'Grid' })
+  assert.equal(metricGrid?.props.columns, 4)
+  assert.equal(metricGrid?.props.minItemWidth, undefined)
   for (const [id, label] of [['metric-total', '最近请求'], ['metric-inflight', '进行中'], ['metric-notify', '主动推送'], ['metric-deduped', '已去重']]) {
     assert.match(textOf(view, id), new RegExp(`${label}\\s*0`))
   }
