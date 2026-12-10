@@ -6,6 +6,7 @@ import type { AppRegistrationClientOptions } from './lark/app-registration'
 import type { LarkIncomingMessage } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
 import { currentModuleUrl, pluginDirFromModuleUrl, resolvePluginDir } from './plugin-dir'
+import { buildSetupChecklist } from './setup-guide'
 import { STORAGE_KEYS } from './store'
 import * as main from './worker'
 import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
@@ -138,7 +139,8 @@ test('one-click creation writes App ID/domain to settings and the secret only to
       targetBot: 'MyBot',
       webhookUrl: 'https://hooks.orca.test/webhook/mybot',
       autoConnect: true
-    }
+    },
+    storage: { [STORAGE_KEYS.setup]: { mcpLastSeenAt: NOW - 1000 } }
   })
   const worker = await mountWorker(main, { host })
   const ctrl = getActiveBridgeController()
@@ -195,17 +197,30 @@ test('one-click creation writes App ID/domain to settings and the secret only to
 
   // The creator's first DM completes pairing (without waking the Bot).
   await transport.simulateIncoming(dm({ messageId: 'om_creator_1', text: '你好' }))
-  owner = (await worker.request('bridge.getSnapshot')).ownerPairing
+  const paired = await worker.request('bridge.getSnapshot')
+  owner = paired.ownerPairing
   assert.equal(owner.ownerOpenId, maskFeishuId('ou_creator'))
   assert.equal(owner.ownerDmChatId, maskFeishuId('oc_dm_creator'))
   assert.equal(owner.expectedOwnerOpenId, undefined)
-  assert.match(transport.textReplies.at(-1)?.text ?? '', /自动完成 Owner 认主/)
+  assert.match(transport.textReplies.at(-1)?.text ?? '', /本条仅用于认主.*请再发一条「测试」/)
+  assert.equal(paired.dmProbeVerified, false)
+  assert.deepEqual(buildSetupChecklist(paired).filter((step) => !step.done).map((step) => step.id), ['dmProbe'])
   assert.equal(dispatched.length, 0)
 
   // From now on the creator is the Owner; the stranger is still refused.
-  await transport.simulateIncoming(dm({ messageId: 'om_creator_2', text: '帮我看下构建' }))
+  await transport.simulateIncoming(dm({ messageId: 'om_creator_2', text: '测试' }))
   assert.equal(dispatched.length, 1)
-  assert.equal(dispatched[0].text, '帮我看下构建')
+  assert.equal(dispatched[0].text, '测试')
+  assert.equal(dispatched[0].target_bot, 'MyBot')
+  assert.equal((await worker.request('bridge.getSnapshot')).dmProbeVerified, false)
+  const result = await ctrl.engine.handleBotComplete({ requestId: dispatched[0].request_id, answer: '收到测试' })
+  assert.equal(result.ok, true)
+  assert.equal(transport.cardReplies.at(-1)?.targetMessageId, 'om_creator_2')
+  assert.match(JSON.stringify(transport.cardPatches.at(-1)?.card), /收到测试/)
+  const verified = await worker.request('bridge.getSnapshot')
+  assert.equal(verified.dmProbeVerified, true)
+  assert.equal(verified.dmProbeVerifiedAt, new Date(NOW).toISOString())
+  assert.ok(buildSetupChecklist(verified).every((step) => step.done))
   await transport.simulateIncoming(dm({ messageId: 'om_stranger_2', chatId: 'oc_dm_stranger', senderOpenId: 'ou_stranger' }))
   assert.equal(dispatched.length, 1)
 
@@ -389,6 +404,8 @@ test('setup wizard facts: verified plugin folder from the module URL and MCP bri
   assert.equal(hello.status, 200)
   snap = await worker.request('bridge.getSnapshot')
   assert.equal(snap.setup.mcpLastSeenAt, NOW)
+  assert.equal(snap.dmProbeVerified, false)
+  assert.match(buildSetupChecklist(snap).find((step) => step.id === 'mcp')?.hint ?? '', /任意 Bot 共享记录/)
   assert.deepEqual(host.data().storage[STORAGE_KEYS.setup], { mcpLastSeenAt: NOW })
   await worker.deactivate()
 })

@@ -2,6 +2,18 @@ import type { BotRouteEntry, BotRouteSummary } from './types'
 
 const VALID_BOT_NAME_RE = /^[^\s/:：]+$/
 
+export const WEBHOOK_URL_HELP = '请粘贴 Orca 自动化卡片上 Copy URL 得到的 HTTP(S) 地址。'
+
+export function isHttpWebhookUrl(raw: string): boolean {
+  const url = raw.trim()
+  if (!/^https?:\/\/[^/\s?#\\][^\s\\]*$/i.test(url)) return false
+  try {
+    return Boolean(new URL(url).hostname)
+  } catch {
+    return false
+  }
+}
+
 /** Masks a webhook URL to protocol + host only so secrets/keys are never echoed. */
 export function maskWebhookUrl(raw: string): string {
   const trimmed = raw.trim()
@@ -62,7 +74,7 @@ export function resolveBotRoutes(params: {
   targetBot: string
   webhookUrl: string
   botRoutes: string
-}): { defaultRoute: BotRouteEntry; routes: BotRouteEntry[] } {
+}): { defaultRoute: BotRouteEntry; routes: BotRouteEntry[]; defaultRouteOverriddenByBotRoutes: boolean } {
   const defaultName = params.targetBot.trim() || 'MyBot'
   const defaultUrl = params.webhookUrl.trim()
 
@@ -73,6 +85,7 @@ export function resolveBotRoutes(params: {
     isDefault: true
   }
   byLower.set(defaultName.toLowerCase(), defaultRoute)
+  let defaultRouteOverriddenByBotRoutes = false
 
   for (const extra of parseExtraRoutePairs(params.botRoutes)) {
     const key = extra.name.toLowerCase()
@@ -80,6 +93,7 @@ export function resolveBotRoutes(params: {
     if (existing) {
       // Allow botRoutes to fill in or override URL for the same bot while keeping default flag.
       existing.webhookUrl = extra.webhookUrl
+      if (existing.isDefault) defaultRouteOverriddenByBotRoutes = true
     } else {
       byLower.set(key, {
         name: extra.name,
@@ -91,6 +105,7 @@ export function resolveBotRoutes(params: {
 
   return {
     defaultRoute,
+    defaultRouteOverriddenByBotRoutes,
     routes: Array.from(byLower.values())
   }
 }

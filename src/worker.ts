@@ -26,7 +26,14 @@ import { createLarkTransport } from './lark/node-sdk-transport'
 import type { LarkTransport, LarkTransportStatus } from './lark/types'
 import { currentModuleUrl, resolvePluginDir, UNRESOLVED_PLUGIN_DIR, type PluginDirInfo } from './plugin-dir'
 import type { ScopeHelper, SettingsPatch } from './protocol'
-import { appendAllowedChatId, findBotRouteByName, parseAllowedGroups, resolveBotRoutes } from './routes'
+import {
+  appendAllowedChatId,
+  findBotRouteByName,
+  isHttpWebhookUrl,
+  parseAllowedGroups,
+  resolveBotRoutes,
+  WEBHOOK_URL_HELP
+} from './routes'
 import { BridgeStore, STORAGE_KEYS } from './store'
 import {
   DEFAULT_GROUP_RECENT_CONTEXT_MESSAGES,
@@ -306,7 +313,7 @@ export class BridgeWorkerController {
     return { ...this.pluginDirInfo, mcpLastSeenAt: this.mcpLastSeenAt }
   }
 
-  /** Any authenticated request from the Bot's MCP bridge proves the tool is wired up. */
+  /** Authenticated MCP activity is tracked once for the bridge, shared across all Bots. */
   private markMcpActivity(): void {
     const now = this.nowMs()
     const first = this.mcpLastSeenAt === undefined
@@ -643,6 +650,12 @@ export class BridgeWorkerController {
       requestTimeoutSec = checked.value
     }
     // Validate before persisting anything so a bad value never leaves a half-applied patch.
+    if (
+      patch.webhookUrl !== undefined &&
+      (typeof patch.webhookUrl !== 'string' || (patch.webhookUrl.trim() && !isHttpWebhookUrl(patch.webhookUrl)))
+    ) {
+      throw new Error(WEBHOOK_URL_HELP)
+    }
     if (patch.groupReplyMode !== undefined && !isGroupReplyMode(patch.groupReplyMode)) {
       throw new Error('groupReplyMode must be "in-place" or "owner-dm"')
     }

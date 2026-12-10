@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { CallbackOutcome } from './bot/callback-server'
 import type { BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
 import {
@@ -174,6 +174,17 @@ function displaySenderName(name: string | undefined): string {
 }
 
 type DispatchDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { action: 'dispatch' }>
+
+function dmRouteRevision(name: string, webhookUrl: string): string {
+  return createHash('sha256').update(JSON.stringify([name, webhookUrl])).digest('hex')
+}
+
+function dmPairingRevision(settings: BridgeSettings, owner: OwnerPairingState): string | undefined {
+  if (!owner.ownerOpenId) return undefined
+  return createHash('sha256')
+    .update(JSON.stringify([buildAppScope(settings.domain, settings.appId), owner.ownerOpenId, owner.pairedAt]))
+    .digest('hex')
+}
 
 export interface IncomingResult {
   handled: boolean
@@ -461,11 +472,8 @@ export class BridgeEngine {
 
   getSnapshot(): BridgeSnapshot {
     const settings = this.getSettings()
-    const { defaultRoute, routes } = resolveBotRoutes({
-      targetBot: settings.targetBot,
-      webhookUrl: settings.webhookUrl,
-      botRoutes: settings.botRoutes
-    })
+    const { defaultRoute, routes, defaultRouteOverriddenByBotRoutes } = resolveBotRoutes(settings)
+    const defaultRouteRevision = dmRouteRevision(defaultRoute.name, defaultRoute.webhookUrl)
     const requests = this.store.listRequests(50)
     // A P2P chat id identifies the Owner's private chat: the panel gets a masked copy (the store,
     // transport and webhook routing keep the real ids).
@@ -519,6 +527,12 @@ export class BridgeEngine {
     // chat_ids stay visible: the Owner needs them to manage the allowlist.
     const connection = this.getConnectionSnapshot()
     const owner = this.store.getOwnerState()
+    const receipt = this.store.getDmProbeReceipt()
+    const defaultWebhookConfigured = Boolean(defaultRoute.webhookUrl)
+    const dmProbeVerified =
+      defaultWebhookConfigured &&
+      receipt?.revision === defaultRouteRevision &&
+      receipt.pairingRevision === dmPairingRevision(settings, owner)
     const snapshot: BridgeSnapshot = {
       connection: { ...connection, botOpenId: maskFeishuId(connection.botOpenId) },
       targetBot: defaultRoute.name,
@@ -527,6 +541,11 @@ export class BridgeEngine {
       hasAppSecret: this.hasAppSecret(),
       webhookConfigured:
         routes.some((r) => r.webhookUrl.trim().length > 0) || groups.some((g) => Boolean(g.webhookUrl)),
+      defaultWebhookConfigured,
+      defaultRouteOverriddenByBotRoutes,
+      defaultRouteRevision,
+      dmProbeVerified,
+      dmProbeVerifiedAt: dmProbeVerified ? receipt?.verifiedAt : undefined,
       webhookUrlPreview: maskWebhookUrl(defaultRoute.webhookUrl),
       routes: summarizeBotRoutes(routes),
       allowedChatIds: parseAllowedChatIds(settings.allowedChatIds),
@@ -673,6 +692,15 @@ export class BridgeEngine {
         // a concurrent redelivery waits for it instead of being ACKed as a duplicate, and a
         // failed write leaves no claim behind. No intermediate claim can be orphaned by a crash.
         const accepted = this.buildRequestRecord(msg, decision, settings, ownerState, currentNow, thread)
+        if (msg.chatType === 'p2p' && decision.targetBot === defaultRoute.name && decision.webhookUrl) {
+          const pairingRevision = dmPairingRevision(settings, ownerState)
+          if (pairingRevision) {
+            accepted.record.dmProbeScope = {
+              revision: dmRouteRevision(decision.targetBot, decision.webhookUrl),
+              pairingRevision
+            }
+          }
+        }
         this.preparingRequestIds.add(accepted.record.requestId)
         try {
           await this.store.saveRequest(accepted.record)
@@ -2328,6 +2356,7 @@ export class BridgeEngine {
         postedAt: at,
         updatedAt: at
       }))
+      if (posted && reply.messageId) await this.recordDmProbeDelivery(posted)
       const placement = posted ? await this.groupReplyOutcome(posted, reply) : {}
       this.log(`late ${outcome} for ${requestId} delivered as a new Feishu message`)
       this.emitSnapshot()
@@ -2570,7 +2599,7 @@ export class BridgeEngine {
     }
 
     const postedAt = this.now()
-    await this.store.updateRequest(staged.requestId, (cur) => ({
+    const posted = await this.store.updateRequest(staged.requestId, (cur) => ({
       ...cur,
       status: 'posted',
       replyMessageId,
@@ -2579,8 +2608,29 @@ export class BridgeEngine {
       postedAt,
       updatedAt: postedAt
     }))
+    if (posted) await this.recordDmProbeDelivery(posted)
     const placement = await this.groupReplyOutcome(staged, { repliedInThread, threadId: newThreadId })
     return { ok: true, ...placement }
+  }
+
+  private async recordDmProbeDelivery(record: BridgeRequestRecord): Promise<void> {
+    const scope = record.dmProbeScope
+    if (!scope || record.outcome !== 'completed' || record.postedAt === undefined) return
+
+    // A reply that was in flight during a route change, app replacement, or re-pair cannot verify
+    // the new setup. Use the URL selected at acceptance, even when delivery was retried on reconnect.
+    const settings = this.getSettings()
+    const { defaultRoute } = resolveBotRoutes(settings)
+    if (
+      scope.revision !== dmRouteRevision(defaultRoute.name, defaultRoute.webhookUrl) ||
+      scope.pairingRevision !== dmPairingRevision(settings, this.store.getOwnerState())
+    ) return
+
+    await this.store.saveDmProbeReceipt({
+      ...scope,
+      verifiedAt: new Date(record.postedAt).toISOString(),
+      botName: record.targetBot
+    }).catch((err) => this.log(`DM readiness write failed for ${record.requestId}: ${errText(err)}`))
   }
 
   /**

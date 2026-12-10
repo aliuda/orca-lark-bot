@@ -11,6 +11,7 @@ import type {
   BridgeRequestRecord,
   ConversationBinding,
   DiscoveredGroup,
+  DmProbeReceipt,
   OwnerPairingState,
   QuestionRecord,
   ThreadBinding
@@ -25,6 +26,7 @@ export const STORAGE_KEYS = {
   owner: 'bridge:owner:v1',
   /** Setup wizard facts that survive restarts (MCP bridge last seen). */
   setup: 'bridge:setup:v1',
+  dmProbe: 'bridge:dm-probe:v1',
   /** Threads opened by the Bot (thread bindings + item card state). */
   threads: 'bridge:threads:v1',
   /** Decision cards posted with lark_bridge_ask. */
@@ -115,6 +117,7 @@ export class BridgeStore {
   private discovered: DiscoveredGroup[] = []
   private chatNames = new Map<string, ChatNameEntry>()
   private ownerState: OwnerPairingState = {}
+  private dmProbeReceipt?: DmProbeReceipt
   private writeChain: Promise<unknown> = Promise.resolve()
 
   constructor(private readonly storage: KeyValueStorage) {
@@ -142,7 +145,7 @@ export class BridgeStore {
   }
 
   private async loadState(): Promise<void> {
-    const [rawDedupe, rawBindings, rawRequests, rawOwner, rawThreads, rawQuestions, rawDiscovered, rawNames] =
+    const [rawDedupe, rawBindings, rawRequests, rawOwner, rawThreads, rawQuestions, rawDiscovered, rawNames, rawDmProbe] =
       await Promise.all([
         this.storage.get(STORAGE_KEYS.dedupe),
         this.bindings.load(),
@@ -151,7 +154,8 @@ export class BridgeStore {
         this.threads.load(),
         this.questions.load(),
         this.storage.get(STORAGE_KEYS.discoveredGroups),
-        this.storage.get(STORAGE_KEYS.chatNames)
+        this.storage.get(STORAGE_KEYS.chatNames),
+        this.storage.get(STORAGE_KEYS.dmProbe).catch(() => null)
       ])
 
     this.threadsMap.clear()
@@ -208,6 +212,21 @@ export class BridgeStore {
     } else {
       this.ownerState = {}
     }
+    if (
+      isObject(rawDmProbe) &&
+      typeof rawDmProbe.revision === 'string' &&
+      typeof rawDmProbe.pairingRevision === 'string' &&
+      typeof rawDmProbe.botName === 'string' &&
+      typeof rawDmProbe.verifiedAt === 'string' &&
+      Number.isFinite(Date.parse(rawDmProbe.verifiedAt))
+    ) {
+      this.dmProbeReceipt = {
+        revision: rawDmProbe.revision,
+        pairingRevision: rawDmProbe.pairingRevision,
+        botName: rawDmProbe.botName,
+        verifiedAt: rawDmProbe.verifiedAt
+      }
+    }
   }
 
   /**
@@ -260,6 +279,18 @@ export class BridgeStore {
 
   getOwnerState(): OwnerPairingState {
     return structuredClone(this.ownerState)
+  }
+
+  getDmProbeReceipt(): DmProbeReceipt | undefined {
+    return this.dmProbeReceipt && { ...this.dmProbeReceipt }
+  }
+
+  async saveDmProbeReceipt(receipt: DmProbeReceipt): Promise<void> {
+    await this.enqueue(async () => {
+      await this.load()
+      await writeBoundedValue(this.storage, STORAGE_KEYS.dmProbe, receipt)
+      this.dmProbeReceipt = { ...receipt }
+    })
   }
 
   async saveOwnerState(nextState: OwnerPairingState): Promise<OwnerPairingState> {

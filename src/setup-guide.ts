@@ -154,7 +154,7 @@ export function buildGroupAutomationCommand(
   ].join(' \\\n  ')
 }
 
-export type SetupStepId = 'credentials' | 'connection' | 'mcp' | 'webhook' | 'owner'
+export type SetupStepId = 'credentials' | 'connection' | 'mcp' | 'webhook' | 'owner' | 'dmProbe'
 
 export interface SetupStep {
   id: SetupStepId
@@ -167,6 +167,10 @@ export function buildSetupChecklist(snap: BridgeSnapshot): SetupStep[] {
   const credentialsDone = Boolean(snap.appId && snap.hasAppSecret)
   const state = snap.connection.state
   const owner = snap.ownerPairing
+  const mcpLastSeenAt = snap.setup.mcpLastSeenAt
+  const webhookHint = snap.defaultWebhookConfigured
+    ? `已保存（${snap.webhookUrlPreview}）`
+    : '执行第 4 步命令，再粘贴 Copy URL'
   return [
     {
       id: 'credentials',
@@ -194,16 +198,18 @@ export function buildSetupChecklist(snap: BridgeSnapshot): SetupStep[] {
     {
       id: 'mcp',
       label: 'MCP 工具',
-      done: Boolean(snap.setup.mcpLastSeenAt),
-      hint: snap.setup.mcpLastSeenAt
-        ? '已检测到 Bot 的回传工具'
-        : '执行第 2 步命令；Bot 下次运行时会自动上报'
+      done: mcpLastSeenAt !== undefined,
+      hint: mcpLastSeenAt !== undefined
+        ? `最近一次 MCP 回调：${new Date(mcpLastSeenAt).toLocaleString('zh-CN', { hour12: false })}（任意 Bot 共享记录。新接 Bot 或升级工具后，请开新会话或重启该 Bot）`
+        : '执行第 3 步命令，Bot 的 MCP 工具启动后会自动上报（任意 Bot 共享记录）'
     },
     {
       id: 'webhook',
       label: 'Webhook URL',
-      done: snap.webhookConfigured,
-      hint: snap.webhookConfigured ? `已保存（${snap.webhookUrlPreview}）` : '执行第 3 步命令，再粘贴 Copy URL'
+      done: snap.defaultWebhookConfigured,
+      hint: snap.defaultRouteOverriddenByBotRoutes
+        ? `${webhookHint}。botRoutes 中的同名路由覆盖了默认 webhookUrl。`
+        : webhookHint
     },
     {
       id: 'owner',
@@ -214,6 +220,14 @@ export function buildSetupChecklist(snap: BridgeSnapshot): SetupStep[] {
         : owner.expectedOwnerOpenId
           ? '等创建者第一次私聊机器人时核对账号'
           : '生成配对码，私聊机器人发送 /pair'
+    },
+    {
+      id: 'dmProbe',
+      label: '私聊往返验证',
+      done: snap.dmProbeVerified,
+      hint: snap.dmProbeVerified
+        ? '已收到默认 Bot 的私聊回复'
+        : '配对完成后，在飞书私聊发送「测试」，收到默认 Bot 回复即完成验证'
     }
   ]
 }
