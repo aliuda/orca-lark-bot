@@ -26,6 +26,7 @@ MAX_HEADER_BYTES = 8192
 MAX_CLIENT_HELLO_BYTES = 16384
 CONNECT_TIMEOUT_S = 10.0
 IDLE_TIMEOUT_S = 120.0
+SEND_TIMEOUT_S = 30.0
 
 
 def parse_sni(record: bytes) -> Optional[str]:
@@ -250,10 +251,11 @@ class AllowlistProxy:
                     closed = True
                     break
                 other = b if s is a else a
-                other.setblocking(True)
+                # Bounded send: a peer that stops reading cannot pin this thread forever.
+                other.settimeout(SEND_TIMEOUT_S)
                 try:
                     other.sendall(data)
-                except OSError:
+                except OSError:  # includes socket.timeout
                     closed = True
                     break
                 finally:

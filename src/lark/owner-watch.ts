@@ -665,11 +665,11 @@ export class OwnerMentionWatch {
     ).slice(0, 32)
   }
 
-  private skip(reason: WatchSkipReason | 'fenced' | 'overflow' | 'rate_wait' | 'inbox_full'): void {
+  private skip(reason: WatchSkipReason | 'fenced' | 'overflow' | 'rate_wait' | 'inbox_full' | 'publish_error'): void {
     this.status.watchSkippedCounts[reason] = (this.status.watchSkippedCounts[reason] ?? 0) + 1
   }
 
-  private drop(reason: 'fenced' | 'overflow' | 'inbox_full', n = 1): void {
+  private drop(reason: 'fenced' | 'overflow' | 'inbox_full' | 'publish_error', n = 1): void {
     this.status.watchDropped += n
     this.status.watchSkippedCounts[reason] = (this.status.watchSkippedCounts[reason] ?? 0) + n
   }
@@ -782,15 +782,19 @@ export class OwnerMentionWatch {
   /** Global caps: at most 50 keys and 200K buffered characters; the oldest entries are evicted. */
   private enforceGlobalCaps(keep: Entry): void {
     while (this.entries.size > WATCH_LIMITS.maxPendingKeys || this.pendingChars > WATCH_LIMITS.maxPendingChars) {
+      // Only buffered (pending) batches are evicted; an in-flight publish is never cancelled here.
       let victim: Entry | undefined
       for (const e of this.entries.values()) {
-        if (e === keep) continue
-        const at = e.pending?.firstAt ?? 0
-        if (!victim || at < (victim.pending?.firstAt ?? 0)) victim = e
+        if (e === keep || !e.pending) continue
+        if (!victim || e.pending.firstAt < victim.pending!.firstAt) victim = e
       }
-      if (!victim) break
-      this.drop('overflow', victim.pending?.triggers.length ?? 0)
-      this.removeEntry(victim)
+      if (!victim || !victim.pending) break
+      this.drop('overflow', victim.pending.triggers.length)
+      this.pendingChars -= victim.pending.chars
+      victim.pending = null
+      if (victim.timer !== null) this.clock.clearTimeout(victim.timer)
+      victim.timer = null
+      if (!victim.inflight) this.removeEntry(victim)
     }
   }
 
@@ -874,7 +878,11 @@ export class OwnerMentionWatch {
     entry.abort = new AbortController()
     this.detachRing.push(now)
     const run = this.publishBatch(entry, batch, entry.abort.signal)
-      .catch((err: unknown) => this.fail(err))
+      .catch((err: unknown) => {
+        // Both attempts failed: the batch is lost (its ids are deduped), so count it visibly.
+        if (!(err instanceof PublishLost)) this.drop('publish_error', batch.triggers.length)
+        this.fail(err)
+      })
       .finally(() => {
         this.running.delete(run)
         this.complete(entry, batch)
@@ -1019,7 +1027,7 @@ export class OwnerMentionWatch {
       this.fail(new Error('inbox_full'))
       return
     }
-    for (const env of envelopes) {
+    for (const [index, env] of envelopes.entries()) {
       let lastErr: unknown
       for (let attempt = 0; attempt < WATCH_LIMITS.publishAttempts; attempt++) {
         // Publish fence, rechecked before every write and every retry.
@@ -1035,11 +1043,24 @@ export class OwnerMentionWatch {
           lastErr = err
         }
       }
-      if (lastErr !== undefined) throw lastErr
+      if (lastErr !== undefined) {
+        // Envelopes already renamed into the inbox are delivered; count only what is lost.
+        const lost = envelopes.slice(index).reduce((n, e) => n + e.body.triggers.length, 0)
+        this.drop('publish_error', lost)
+        throw new PublishLost(lastErr)
+      }
       this.status.watchPublished++
       this.status.watchPublishedAt = this.clock.now()
     }
     this.onStatusChanged?.()
+  }
+}
+
+/** A publish that failed after its retries; the lost triggers are already counted. */
+class PublishLost extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : 'publish_failed')
+    this.name = 'PublishLost'
   }
 }
 

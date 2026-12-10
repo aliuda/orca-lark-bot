@@ -429,6 +429,18 @@ def _fmt_time(ms: int) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000))
 
 
+_LINE_BREAKS = re.compile(r"[\r\n\u0085\u2028\u2029]")
+
+
+def _defuse(text: str) -> str:
+    """Neutralise the observation fences regardless of what the producer did."""
+    return str(text).replace("<<<", "\u2039\u2039\u2039").replace(">>>", "\u203a\u203a\u203a")
+
+
+def _one_line(text: str) -> str:
+    return _LINE_BREAKS.sub(" ", _defuse(text))
+
+
 def render_observation(payloads: Sequence[Dict[str, Any]], expected_ids: Sequence[str]) -> str:
     expected = set(expected_ids)
     head = [
@@ -440,16 +452,16 @@ def render_observation(payloads: Sequence[Dict[str, Any]], expected_ids: Sequenc
     trig_lines: List[str] = []
     ctx_lines: List[str] = []
     for body in payloads:
-        chat = (body.get("chat_name") or "group").replace("\n", " ")[:64]
+        chat = _one_line(body.get("chat_name") or "group")[:64]
         for t in body.get("triggers", []):
             role = "TRIGGER" if t["message_id"] in expected else "SEEN_BEFORE"
             trig_lines.append("- %s message_id=%s time=%s chat=%s sender=%s all_mentioned=%s" % (
-                role, t["message_id"], _fmt_time(t["create_time_ms"]), chat, t["sender_label"][:32],
+                role, t["message_id"], _fmt_time(t["create_time_ms"]), chat, _one_line(t["sender_label"])[:32],
                 "yes" if t.get("broadcast_also") else "no"))
-            trig_lines.append("  text: %s" % t.get("text", "").replace("\n", "\n        "))
+            trig_lines.append("  text: %s" % _LINE_BREAKS.sub("\n        ", _defuse(t.get("text", ""))))
         for c in body.get("context", []):
-            ctx_lines.append("- [%s] %s: %s" % (_fmt_time(c["create_time_ms"]), c["sender_label"][:32],
-                                                c.get("text", "").replace("\n", " ")))
+            ctx_lines.append("- [%s] %s: %s" % (_fmt_time(c["create_time_ms"]), _one_line(c["sender_label"])[:32],
+                                                _one_line(c.get("text", ""))))
     tail = ["OBSERVATION>>>", "expected_message_ids: %s" % ", ".join(sorted(expected))]
 
     def assemble(ctx: List[str]) -> str:

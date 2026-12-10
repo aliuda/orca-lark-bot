@@ -432,6 +432,27 @@ test('pending key cap: the 51st conversation evicts the oldest pending batch (co
   }
 })
 
+test('pending key cap never cancels an in-flight publish; only buffered batches are evicted', async () => {
+  const h = await unit()
+  try {
+    h.transport.listMessagesDelayMs = 30
+    h.observe(msg({ messageId: 'om_live', rootId: 'om_liveroot' }))
+    h.clock.advance(8_000) // detached; history read in flight
+    for (let i = 0; i < 51; i++) {
+      h.clock.advance(10)
+      h.observe(msg({ messageId: `om_q${i}`, rootId: `om_qroot${i}` }))
+    }
+    // 52 keys vs cap 50: the two oldest *pending* batches go, the in-flight one survives.
+    assert.equal(h.watch.getStatus().watchSkippedCounts.overflow, 2)
+    await h.watch.idle()
+    const envs = await readEnvelopes(h.root)
+    assert.deepEqual(envs.map((e) => e.body.triggers.map((t) => t.message_id)).flat(), ['om_live'])
+    assert.equal(h.watch.getStatus().watchSkippedCounts.fenced ?? 0, 0)
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
 test('fences: pairingEpoch rotation during the in-flight history read drops the batch; enqueue under a new epoch replaces the entry', async () => {
   const h = await unit()
   try {
@@ -696,6 +717,7 @@ interface WorkerHarness {
   host: ReturnType<typeof mockHost>
   storageWrites(): number
   transportWrites(): number
+  mounted: Awaited<ReturnType<typeof mountWorker>>
 }
 
 async function worker(watch: boolean, owner: OwnerPairingState): Promise<WorkerHarness> {
@@ -729,7 +751,7 @@ async function worker(watch: boolean, owner: OwnerPairingState): Promise<WorkerH
     secrets: { [SECRET_APP_SECRET]: 'test-only' },
     storage: { 'bridge:owner:v1': owner as Record<string, string | number> }
   })
-  await mountWorker(main, { host })
+  const mounted = await mountWorker(main, { host })
   await new Promise((r) => setTimeout(r, 20))
   const storageWrites = () =>
     host.calls.filter((c) => c.method.startsWith('storage.') && !/get|list|keys/i.test(c.method)).length
@@ -740,7 +762,7 @@ async function worker(watch: boolean, owner: OwnerPairingState): Promise<WorkerH
     transport.textReplies.length +
     transport.reactions.length +
     transport.sentCards.length
-  return { transport, dispatched, clock, root, host, storageWrites, transportWrites }
+  return { transport, dispatched, clock, root, host, storageWrites, transportWrites, mounted }
 }
 
 afterEach(async () => {
@@ -884,6 +906,26 @@ test('cross-layer: the deterministic plugin envelope equals the committed Broker
     }
     const fixture = JSON.parse(await readFile(FIXTURE, 'utf8')) as WatchEnvelope
     assert.deepEqual(env, fixture)
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('engine: an App ID saved from the panel rebuilds the watch (no silent config_stale)', async () => {
+  const h = await worker(true, { ...LEGACY_OWNER, pairingEpoch: EPOCH_A })
+  try {
+    const ctl = getActiveBridgeController()!
+    const first = ctl.engine.getOwnerWatch()!
+    await h.mounted.request('bridge.updateSettings', { appId: 'cli_new_app' })
+    const second = ctl.engine.getOwnerWatch()!
+    assert.notEqual(second, first)
+    assert.equal(first.enabled, false)
+    await h.transport.simulateIncoming(msg({ messageId: 'om_after_appid' }))
+    assert.equal(second.getStatus().watchSkippedCounts.config_stale, undefined)
+    h.clock.advance(8_000)
+    await second.idle()
+    const [env] = await readEnvelopes(h.root)
+    assert.equal(env.recipient_binding.app_id, 'cli_new_app')
   } finally {
     await rm(h.root, { recursive: true, force: true })
   }

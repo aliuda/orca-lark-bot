@@ -436,6 +436,13 @@ class Broker:
                 self.bump("classify_" + outcome)
             except broker_db.Retry:
                 self.log("lease_lost")
+            except Exception as exc:  # never let one group crash the drain; retry with backoff
+                self.log("classify_failed", kind="internal_" + type(exc).__name__)
+                try:
+                    outcome = broker_db.release_failed(self.conn, ids, token, self.now_ms())
+                    self.bump("classify_" + outcome)
+                except broker_db.Retry:
+                    self.log("lease_lost")
 
     # -- maintenance ---------------------------------------------------------------------------
     def maintenance(self) -> None:
@@ -554,6 +561,10 @@ class Broker:
             self.set_red(exc.kind)
             self.log("health_red", reason=exc.kind)
             result = {"status": "failed", "reason": exc.kind}
+        except Exception as exc:  # any unexpected failure keeps health red; no fallback
+            self.set_red("internal_error")
+            self.log("health_red", reason="internal_" + type(exc).__name__)
+            result = {"status": "failed", "reason": "internal_error"}
         return result
 
     def close(self) -> None:

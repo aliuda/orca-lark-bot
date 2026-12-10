@@ -417,7 +417,6 @@ export class BridgeWorkerController {
     await this.reloadConfig()
     await this.loadSetupState()
     await this.engine.initialize()
-    this.applyOwnerWatch()
 
     this.registerHandlers()
     this.registerCommands()
@@ -429,7 +428,6 @@ export class BridgeWorkerController {
           const prevAppId = this.settings.appId
           const prevDomain = this.settings.domain
           await this.reloadConfig()
-          this.applyOwnerWatch()
           if (this.hasAnyWebhookConfigured() && !this.callbackServer) {
             await this.ensureCallbackServer()
           }
@@ -538,6 +536,9 @@ export class BridgeWorkerController {
     const rawSettings = await this.orca.settings.get()
     this.settings = parseSettings(rawSettings)
     this.appSecret = await this.orca.secrets.get(SECRET_APP_SECRET)
+    // Every settings path (start, Orca settings, panel save, snapshot refresh) follows the watch
+    // configuration; an unchanged configuration keeps the running instance.
+    this.applyOwnerWatch()
   }
 
   async ensureCallbackServer(): Promise<{ callbackUrl: string; token: string } | null> {
