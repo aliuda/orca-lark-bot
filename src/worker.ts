@@ -25,6 +25,7 @@ import {
 import { createLarkTransport } from './lark/node-sdk-transport'
 import {
   isWatchTextMode,
+  BindingRevoker,
   OwnerMentionWatch,
   watchIdentityValid,
   parseWatchChatIds,
@@ -485,6 +486,9 @@ export class BridgeWorkerController {
       this.coalescedSnapshotTimer = null
     }
     this.engine.dispose()
+    // Outstanding cold-path revocations stay persisted in storage and are retried on the next start.
+    this.revoker?.dispose()
+    this.revoker = null
     // A progress PATCH already on the wire must land before a replacement worker delivers results.
     await this.engine.drainProgressFlushes()
     if (this.transport) {
@@ -510,6 +514,8 @@ export class BridgeWorkerController {
       // Switched off: the old instance publishes an inactive binding, so the Broker holds its work.
       this.engine.setOwnerWatch(null, undefined, { revoke: true })
       if (current) this.watchBindingTail = current.bindingSettled()
+      // Cold path (e.g. disabled while the worker was stopped): every persisted root is revoked.
+      else this.watchBindingTail = this.reconcileWatchRoots(null)
       return
     }
     const config: WatchConfig = {
@@ -531,6 +537,10 @@ export class BridgeWorkerController {
     if (current) {
       current.dispose({ revoke: current.inboxRoot !== config.inboxRoot || !watchIdentityValid(config) })
       this.watchBindingTail = current.bindingSettled()
+    } else {
+      // Cold path (start, re-enable): any persisted root other than the one this instance will
+      // publish for is revoked first (a cleared App ID publishes for none).
+      this.watchBindingTail = this.reconcileWatchRoots(watchIdentityValid(config) ? config.inboxRoot : null)
     }
     const watch = new OwnerMentionWatch({
       config,
@@ -542,11 +552,41 @@ export class BridgeWorkerController {
       onStatusChanged: () => this.engine.emitSnapshot(),
       onEpochNeeded: () => this.syncOwnerWatchBinding(),
       log: (msg) => this.orca.log(msg),
+      beforeActivate: (root) => this.store.addWatchRoot(root),
+      afterDeactivate: (root) => void this.store.removeWatchRoot(root).catch(() => undefined),
       ...(this.overrides?.watchProtectedDirs ? { protectedDirs: this.overrides.watchProtectedDirs } : {})
     })
     this.engine.setOwnerWatch(watch, info)
     void watch.startMaintenance()
     this.syncOwnerWatchBinding()
+  }
+
+  /**
+   * Revokes (retrying until durable) every persisted watch root except `keep`. Never creates a
+   * directory: an installation that never enabled the watch has no persisted root at all.
+   */
+  private reconcileWatchRoots(keep: string | null): Promise<void> {
+    const tail = this.watchBindingTail
+    return (async () => {
+      await tail.catch(() => undefined)
+      if (this.stopped) return
+      const revoker = this.ensureRevoker()
+      const roots = await this.store.listWatchRoots().catch(() => [] as string[])
+      await Promise.all(roots.filter((r) => r !== keep).map((r) => revoker.revoke(r)))
+    })()
+  }
+
+  private revoker: BindingRevoker | null = null
+  private ensureRevoker(): BindingRevoker {
+    if (!this.revoker) {
+      this.revoker = new BindingRevoker({
+        clock: this.overrides?.watchClock,
+        log: (msg) => this.orca.log(msg),
+        onRevoked: (root) => void this.store.removeWatchRoot(root).catch(() => undefined),
+        ...(this.overrides?.watchProtectedDirs ? { protectedDirs: this.overrides.watchProtectedDirs } : {})
+      })
+    }
+    return this.revoker
   }
 
   private bindingSync: Promise<void> | null = null
@@ -582,13 +622,25 @@ export class BridgeWorkerController {
       })
   }
 
-  private async reloadConfig(): Promise<void> {
+  /** Bumped by every reload and every direct credential write; a read commits only if current. */
+  private reloadGeneration = 0
+
+  /**
+   * Reads settings and credentials into LOCALS and commits them together (settings, secret, watch)
+   * only if no newer reload or credential write started meanwhile: a slow, stale read can never
+   * restore an older privacy mode or App ID. Returns whether this read was committed.
+   */
+  private async reloadConfig(): Promise<boolean> {
+    const generation = ++this.reloadGeneration
     const rawSettings = await this.orca.settings.get()
+    const appSecret = await this.orca.secrets.get(SECRET_APP_SECRET)
+    if (generation !== this.reloadGeneration || this.stopped) return false
     this.settings = parseSettings(rawSettings)
-    this.appSecret = await this.orca.secrets.get(SECRET_APP_SECRET)
+    this.appSecret = appSecret
     // Every settings path (start, Orca settings, panel save, snapshot refresh) follows the watch
     // configuration; an unchanged configuration keeps the running instance.
     this.applyOwnerWatch()
+    return true
   }
 
   async ensureCallbackServer(): Promise<{ callbackUrl: string; token: string } | null> {
@@ -780,12 +832,15 @@ export class BridgeWorkerController {
   }
 
   async disconnectTransport(): Promise<void> {
-    this.connectGeneration++ // a connect still awaiting its factory is discarded when it returns
+    const generation = ++this.connectGeneration // a connect awaiting its factory is discarded when it returns
     const previous = this.transport
     if (previous) {
       this.transport = null
       await previous.stop().catch(() => undefined)
     }
+    // A newer reconnect that won while the old transport was stopping owns the status (and the
+    // bot identity) now: a late disconnect publishes nothing.
+    if (generation !== this.connectGeneration) return
     this.transportStatus = {
       state: this.hasCredentialsReady() ? 'offline' : 'unconfigured',
       since: (this.overrides?.now ?? Date.now)(),
@@ -872,6 +927,7 @@ export class BridgeWorkerController {
   private async writeAppSecret(appSecret: string): Promise<boolean> {
     const secretChanged = this.appSecret !== appSecret
     await this.orca.secrets.set(SECRET_APP_SECRET, appSecret)
+    this.reloadGeneration++ // an in-flight reload read the previous secret: it must not commit
     this.appSecret = appSecret
     if (this.transportStatus.state === 'unconfigured' && this.settings.appId) {
       this.transportStatus = {
@@ -1144,6 +1200,7 @@ export class BridgeWorkerController {
 
       this.orca.panels.handle('bridge.clearSecret', async () => {
         await this.orca.secrets.delete(SECRET_APP_SECRET)
+        this.reloadGeneration++
         this.appSecret = null
         await this.disconnectTransport()
         return { ok: true as const, hasAppSecret: false }

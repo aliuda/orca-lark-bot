@@ -40,8 +40,16 @@ export const STORAGE_KEYS = {
   /** Non-allowlisted groups that @-mentioned the bot (panel only). */
   discoveredGroups: 'bridge:groups:discovered:v1',
   /** Group display names read from Feishu (cache). */
-  chatNames: 'bridge:groups:names:v1'
+  chatNames: 'bridge:groups:names:v1',
+  /**
+   * Read-only watch: inbox roots whose binding descriptor may still be ACTIVE on disk. Added when
+   * an active descriptor is published, removed only once its deactivation durably succeeded, so a
+   * restart can still revoke a root the watch was switched away from while the worker was stopped.
+   */
+  watchRoots: 'bridge:watch-roots:v1'
 } as const
+
+const MAX_WATCH_ROOTS = 16
 
 export const MAX_THREAD_ENTRIES = 300
 export const MAX_QUESTION_ENTRIES = 200
@@ -364,6 +372,27 @@ export class BridgeStore {
       if (JSON.stringify(next) === JSON.stringify(this.routeVerifications)) return
       await writeBoundedValue(this.storage, STORAGE_KEYS.routeVerified, next)
       this.routeVerifications = next
+    })
+  }
+
+  /** Roots that may hold an active watch descriptor (see `STORAGE_KEYS.watchRoots`). */
+  async listWatchRoots(): Promise<string[]> {
+    return this.enqueue(async () => parseWatchRoots(await this.storage.get(STORAGE_KEYS.watchRoots)))
+  }
+
+  async addWatchRoot(root: string): Promise<void> {
+    await this.enqueue(async () => {
+      const roots = parseWatchRoots(await this.storage.get(STORAGE_KEYS.watchRoots))
+      if (roots.includes(root)) return
+      await this.storage.set(STORAGE_KEYS.watchRoots, [...roots, root].slice(-MAX_WATCH_ROOTS))
+    })
+  }
+
+  async removeWatchRoot(root: string): Promise<void> {
+    await this.enqueue(async () => {
+      const roots = parseWatchRoots(await this.storage.get(STORAGE_KEYS.watchRoots))
+      if (!roots.includes(root)) return
+      await this.storage.set(STORAGE_KEYS.watchRoots, roots.filter((r) => r !== root))
     })
   }
 
@@ -778,4 +807,8 @@ function withPairingEpoch(prev: OwnerPairingState, next: OwnerPairingState): Own
     delete next.pairingAppId
   }
   return next
+}
+
+function parseWatchRoots(raw: unknown): string[] {
+  return Array.isArray(raw) ? raw.filter((r): r is string => typeof r === 'string' && r.startsWith('/')) : []
 }

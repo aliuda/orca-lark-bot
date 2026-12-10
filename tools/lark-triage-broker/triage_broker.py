@@ -195,25 +195,46 @@ DSH_REQUIRED = ("base_url", "model", "effort", "keychain_service", "keychain_acc
 DSH_OPTIONAL = ("node", "dsh_root")
 
 
-def load_config(paths: Paths) -> Dict[str, Any]:
-    """The full effective config, validated as a whole (SystemExit when invalid). Only an absent
-    file means defaults; an unreadable, non-JSON or non-object file is invalid, never defaults."""
+BACKENDS = ("dsh", "metadata_only")
+
+
+class ConfigUnsafe(SystemExit):
+    """Not a shadow pilot configuration (or not verifiably one): never repaired or overwritten."""
+
+
+class ConfigInvalid(SystemExit):
+    """A shadow configuration whose backend / DSH settings / caps are incomplete: repairable by
+    ``configure-dsh``; the live Broker holds work until it is corrected."""
+
+
+def shadow_base(paths: Paths) -> Dict[str, Any]:
+    """The verified shadow base: a JSON object (absent = defaults) with role=shadow, notify=off.
+    Anything unreadable, non-object, non-shadow or notifying raises ``ConfigUnsafe``."""
     try:
         with open(paths.config, encoding="utf-8") as fh:
             cfg = json.load(fh)
     except FileNotFoundError:
         cfg = {}
     except (OSError, ValueError):
-        raise SystemExit("broker.json: unreadable or not JSON")
+        raise ConfigUnsafe("broker.json: unreadable or not JSON (fix or remove it; it is never overwritten)")
     if not isinstance(cfg, dict):
-        raise SystemExit("broker.json: must be a JSON object")
+        raise ConfigUnsafe("broker.json: must be a JSON object (fix or remove it; it is never overwritten)")
     merged = json.loads(json.dumps(DEFAULT_CONFIG))
     merged.update({k: v for k, v in cfg.items() if k in DEFAULT_CONFIG})
     if merged.get("role") != "shadow" or merged.get("notify") != "off":
-        raise SystemExit("broker.json: P0.1 requires role=shadow and notify=off")
+        raise ConfigUnsafe("broker.json: P0.1 requires role=shadow and notify=off")
+    return merged
+
+
+def load_config(paths: Paths) -> Dict[str, Any]:
+    """The full effective config, validated as a whole (SystemExit when invalid). Only an absent
+    file means defaults; an unreadable, non-JSON or non-object file is invalid, never defaults."""
+    merged = shadow_base(paths)
+    if merged.get("backend") not in BACKENDS:
+        raise ConfigInvalid("broker.json: backend must be one of %s" % ", ".join(BACKENDS))
     limits = merged.get("limits")
     if not isinstance(limits, dict) or not all(_positive_int(limits.get(k)) for k in ("hourly_launch_cap", "daily_launch_cap")):
-        raise SystemExit("broker.json: launch caps must be positive integers")
+        raise ConfigInvalid("broker.json: launch caps must be positive integers")
     if merged.get("dsh") is not None:
         _validate_dsh(merged["dsh"])
     return merged
@@ -222,18 +243,18 @@ def load_config(paths: Paths) -> Dict[str, Any]:
 def _validate_dsh(d: Any) -> None:
     """A complete DSH block or SystemExit: every field the classifier and fingerprint read."""
     if not isinstance(d, dict) or not set(d) <= set(DSH_REQUIRED + DSH_OPTIONAL):
-        raise SystemExit("broker.json: dsh must be an object with known fields only")
+        raise ConfigInvalid("broker.json: dsh must be an object with known fields only")
     if not all(isinstance(d.get(k), str) and d.get(k) for k in DSH_REQUIRED):
-        raise SystemExit("broker.json: dsh requires base_url, model, effort, keychain_service, keychain_account")
+        raise ConfigInvalid("broker.json: dsh requires base_url, model, effort, keychain_service, keychain_account")
     if not all(isinstance(d[k], str) and os.path.isabs(d[k]) for k in DSH_OPTIONAL if k in d):
-        raise SystemExit("broker.json: dsh node/dsh_root must be absolute paths")
+        raise ConfigInvalid("broker.json: dsh node/dsh_root must be absolute paths")
     try:
         proxy_mod.host_port_from_base_url(d["base_url"])
         proxy_mod.messages_path(d["base_url"])
         dc.render_patch(d["base_url"], d["model"], d["effort"], "placeholder rubric")
         dc.validate_keychain_ids(d["keychain_service"], d["keychain_account"])
     except (ValueError, dc.ClassifierError):
-        raise SystemExit("broker.json: invalid dsh configuration")
+        raise ConfigInvalid("broker.json: invalid dsh configuration")
 
 
 def _positive_int(v: Any) -> bool:
@@ -308,10 +329,9 @@ def configure_dsh(root: str, base_url: str, model: str, effort: str, service: st
         raise SystemExit(str(exc))
     if not (_positive_int(daily_cap) and _positive_int(hourly_cap)):
         raise SystemExit("launch caps must be positive integers (stop the LaunchAgent to pause)")
-    try:
-        cfg = load_config(paths)
-    except SystemExit:
-        cfg = json.loads(json.dumps(DEFAULT_CONFIG))  # configure-dsh is how an invalid file is corrected
+    # Repairs incomplete DSH settings, but a non-shadow, notifying, unreadable or non-object file is
+    # refused (ConfigUnsafe propagates) and left byte-for-byte untouched.
+    cfg = shadow_base(paths)
     cfg["backend"] = "dsh"
     cfg["dsh"] = {"base_url": base_url, "model": model, "effort": effort, "keychain_service": service,
                   "keychain_account": account, "node": dc.DEFAULT_NODE, "dsh_root": dc.DEFAULT_DSH_ROOT}
@@ -466,6 +486,10 @@ class Broker:
         with open(self.paths.rubric, encoding="utf-8") as fh:
             return fh.read()
 
+    def run_id(self) -> Optional[Tuple[int, int]]:
+        """The verified identity of ``run/``: scratch is only ever allocated beneath exactly it."""
+        return self.tree.get(self.paths.run) if self.tree is not None else None
+
     def deny_paths(self) -> List[str]:
         return dc.default_deny_paths(os.path.expanduser("~"), self.paths.root, self.paths.db)
 
@@ -473,7 +497,7 @@ class Broker:
         return dc.DshClassifier(
             cfg["base_url"], model=cfg["model"], effort=cfg["effort"], rubric=rubric, run_parent=self.paths.run,
             deny_paths=self.deny_paths(), node_path=cfg.get("node", dc.DEFAULT_NODE),
-            dsh_root=cfg.get("dsh_root", dc.DEFAULT_DSH_ROOT))
+            dsh_root=cfg.get("dsh_root", dc.DEFAULT_DSH_ROOT), run_parent_id=self.run_id())
 
     @staticmethod
     def _default_key(cfg: Dict[str, Any]) -> str:
@@ -501,6 +525,8 @@ class Broker:
             cfg = load_config(self.paths)
         except SystemExit:
             self.bump("config_invalid")
+            if self.config_ok:
+                self.log("config_invalid")  # content-free; the operator fixes broker.json
             self.config_ok = False
             return None
         self.config = cfg
@@ -719,6 +745,11 @@ class Broker:
         if not self.tree_intact():
             # A leaf was swapped (link / different directory): touch nothing, back off drain-wide.
             self.tree_failed()
+            return 0
+        if self.reload_config() is None:
+            # Admission depends on the live config (backend, model): with an invalid config the
+            # inbox files stay pending and nothing is admitted, decided or charged an attempt.
+            self.bump("admission_held_config")
             return 0
         for leaf in LEAVES:
             key = "leaf:" + leaf
@@ -1046,7 +1077,9 @@ class Broker:
             self.classify_ready()
             if once:
                 break
-            wait = 0.05 if self.unstuck_entries() else self.next_wake_s()
+            # Invalid config: pending inbox work waits for the fix (launchd's QueueDirectories
+            # relaunches, throttled), never a 50 ms spin.
+            wait = 0.05 if self.config_ok and self.unstuck_entries() else self.next_wake_s()
             if wait is None:
                 break
             self.sleeps.append(wait)
@@ -1088,7 +1121,7 @@ class Broker:
             probe = dc.seatbelt_probe(self.paths.run, self.deny_paths(), {
                 "outside": self.paths.config, "orca_dir": os.path.join(os.path.expanduser("~"), ".orca"),
                 "db": self.paths.db, "write_outside": os.path.join(self.paths.root, "probe-should-not-exist")},
-                node_path=node, dsh_root=dsh_root)
+                node_path=node, dsh_root=dsh_root, parent_id=self.run_id())
             if not dc.probe_ok(probe):
                 raise dc.ClassifierError("policy_denied", "seatbelt probe did not match the expected denials")
             classifier = self.classifier_factory(cfg, rubric)

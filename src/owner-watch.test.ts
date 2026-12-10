@@ -1,7 +1,7 @@
 // Read-only @Owner watch (Item 232 P0.1): wire metadata, matching, broadcast tagging, batch
 // lifecycle on a fake clock, fences, byte cap / split, metadata_only, atomic publish, the
 // reply-chain context window, and zero side effects on the command paths.
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -776,6 +776,8 @@ async function worker(watch: boolean, owner: OwnerPairingState, extra: Record<st
   })
   const mounted = await mountWorker(main, { host })
   await new Promise((r) => setTimeout(r, 20))
+  // The first binding descriptor is published after the persisted-root reconciliation.
+  await getActiveBridgeController()?.engine.getOwnerWatch()?.idle()
   const storageWrites = () =>
     host.calls.filter((c) => c.method.startsWith('storage.') && !/get|list|keys/i.test(c.method)).length
   const transportWrites = () =>
@@ -816,6 +818,8 @@ test('engine: legacy owner gets a pairingEpoch once only when the watch is enabl
     await ctl.store.saveOwnerState({ ownerOpenId: OWNER_ID, ownerDmChatId: 'oc_dm', pairedAt: T0 + 5 })
     const next = ctl.store.getOwnerState().pairingEpoch
     assert.ok(next && next !== epoch)
+    await new Promise((r) => setTimeout(r, 20))
+    await ctl.engine.getOwnerWatch()?.idle()
   } finally {
     await rm(on.root, { recursive: true, force: true })
   }
@@ -1552,6 +1556,174 @@ test('transport generations: a losing (older) reconnect that resumes late never 
     assert.equal(live(), winner, 'the winning transport stays installed')
     assert.equal(winner.getStatus().state, 'connected', 'and running')
     await winner.simulateIncoming(msg({ messageId: 'om_after_race', chatId: 'oc_other' }))
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------------------------
+// Review R4: stale reloads, persisted revocation across restart, late disconnect
+// ---------------------------------------------------------------------------------------------
+
+const WATCH_ROOTS_KEY = 'bridge:watch-roots:v1'
+
+/** Boots the worker on a host whose storage (and clock) carry over from a previous run. */
+async function boot(settings: Record<string, string>, storage: Record<string, unknown>, clock: FakeClock) {
+  const transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+  setWorkerTestOverrides({
+    createTransport: async () => transport,
+    createDispatcher: () => ({ async dispatch() { return { accepted: true, statusCode: 200, attempts: 1 } } }),
+    startCallbackServer: false,
+    now: () => clock.now(),
+    watchClock: clock,
+    watchProtectedDirs: []
+  })
+  const host = mockHost({
+    settings: {
+      appId: 'cli_team_app',
+      domain: 'https://open.feishu.cn',
+      targetBot: 'Rotta',
+      webhookUrl: `injected-dispatcher:${randomUUID()}`,
+      allowedChatIds: WATCHED,
+      autoConnect: true,
+      ...settings
+    },
+    secrets: { [SECRET_APP_SECRET]: 'test-only' },
+    storage: storage as Record<string, Record<string, string | number>>
+  })
+  const mounted = await mountWorker(main, { host })
+  await new Promise((r) => setTimeout(r, 20))
+  return { host, mounted, transport }
+}
+
+async function until(check: () => Promise<boolean> | boolean, what: string): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    if (await check()) return
+    await new Promise((r) => setTimeout(r, 5))
+  }
+  assert.fail(`timed out waiting for: ${what}`)
+}
+
+test('reload generations: an older reconnect that finishes reading `full` never overrides a newer `metadata_only`', async () => {
+  const h = await worker(true, { ...LEGACY_OWNER, pairingEpoch: EPOCH_A })
+  try {
+    const ctl = getActiveBridgeController()!
+    type SettingsApi = { get(): Promise<unknown>; set(k: string, v: unknown): Promise<void> }
+    const handle = ctl as unknown as { orca: { settings: SettingsApi } }
+    const realOrca = handle.orca
+    const settingsApi = realOrca.settings
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    let gated = 0
+    // The host API object is frozen: the controller gets a delegating handle whose first settings
+    // read is taken NOW (full) but completes only after a newer reload committed.
+    const slowSettings = Object.create(settingsApi, {
+      get: {
+        value: async () => {
+          const value = structuredClone(await settingsApi.get())
+          if (gated++ === 0) await gate
+          return value
+        }
+      }
+    }) as SettingsApi
+    handle.orca = Object.create(realOrca, { settings: { value: slowSettings } }) as typeof realOrca
+    const older = h.mounted.request('bridge.reconnect', undefined) as Promise<{ ok: boolean }>
+    await until(() => gated === 1, 'the older reload has read `full`')
+    await settingsApi.set('watchTextMode', 'metadata_only') // Orca settings change -> newer reload commits
+    await new Promise((r) => setTimeout(r, 20))
+    await h.mounted.request('bridge.reconnect', undefined)
+    assert.equal(ctl.engine.getOwnerWatch()!.getStatus().textMode, 'metadata_only')
+    release()
+    await older
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(ctl.engine.getOwnerWatch()!.getStatus().textMode, 'metadata_only', 'the stale read never committed')
+    await ctl.engine.getOwnerWatch()!.idle()
+    assert.equal((await bindingAt(h.root))?.watch_text_mode, 'metadata_only')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('restart: a watch disabled while the worker was stopped is revoked on the next start; a never-enabled install creates nothing', async () => {
+  const h = await worker(true, { ...LEGACY_OWNER, pairingEpoch: EPOCH_A })
+  try {
+    await getActiveBridgeController()!.engine.getOwnerWatch()!.idle()
+    assert.equal((await bindingAt(h.root))?.active, true)
+    assert.deepEqual(h.host.data().storage[WATCH_ROOTS_KEY], [h.root], 'the active root is persisted')
+    const storage = structuredClone(h.host.data().storage) as Record<string, unknown>
+    await main.deactivate() // stopped; the operator then clears watchChatIds in Orca settings
+    const next = await boot({ watchInboxDir: h.root }, storage, h.clock)
+    await until(async () => (await bindingAt(h.root))?.active === false, 'the old binding is deactivated')
+    assert.equal((await bindingAt(h.root))?.app_id, 'cli_team_app', 'under its last valid identity')
+    await until(() => JSON.stringify(next.host.data().storage[WATCH_ROOTS_KEY]) === '[]', 'the root is cleared')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+  const fresh = await tempRoot()
+  try {
+    await main.deactivate()
+    const clock = new FakeClock(T0)
+    const never = await boot({ watchInboxDir: join(fresh, 'never') }, { 'bridge:owner:v1': LEGACY_OWNER }, clock)
+    assert.equal(never.host.data().storage[WATCH_ROOTS_KEY], undefined)
+    assert.deepEqual(await readdir(fresh), [], 'no spool directory for an installation that never enabled the watch')
+  } finally {
+    await rm(fresh, { recursive: true, force: true })
+  }
+})
+
+test('restart: a failed cold-start deactivation is retried until it lands (App ID cleared, chats still watched)', async () => {
+  const root = await tempRoot()
+  const clock = new FakeClock(T0)
+  try {
+    await writeBindingDescriptor(root, {
+      schema_version: 1, kind: 'watch_binding', active: true, app_id: 'cli_team_app', paired: true,
+      pairing_epoch: EPOCH_A, watch_text_mode: 'full', updated_at_ms: T0
+    })
+    await chmod(root, 0o500) // the deactivation write fails
+    const storage = { 'bridge:owner:v1': { ...LEGACY_OWNER, pairingEpoch: EPOCH_A }, [WATCH_ROOTS_KEY]: [root] }
+    const run = await boot({ appId: '', watchChatIds: WATCHED, watchInboxDir: root }, storage, clock)
+    await new Promise((r) => setTimeout(r, 30))
+    assert.equal((await bindingAt(root))?.active, true, 'not yet deactivated')
+    assert.ok(clock.pending() > 0, 'the failed deactivation is retained for retry')
+    assert.deepEqual(run.host.data().storage[WATCH_ROOTS_KEY], [root], 'still persisted')
+    await chmod(root, 0o700)
+    clock.advance(1_000)
+    await until(async () => (await bindingAt(root))?.active === false, 'deactivated on retry')
+    assert.equal((await bindingAt(root))?.app_id, 'cli_team_app')
+    await until(() => JSON.stringify(run.host.data().storage[WATCH_ROOTS_KEY]) === '[]', 'the root is cleared')
+  } finally {
+    await chmod(root, 0o700).catch(() => undefined)
+    await main.deactivate()
+    await new Promise((r) => setTimeout(r, 20))
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('transport generations: a late disconnect never overwrites the status or bot identity of a newer winning reconnect', async () => {
+  const h = await worker(false, LEGACY_OWNER)
+  try {
+    const ctl = getActiveBridgeController()!
+    let releaseStop!: () => void
+    const stopGate = new Promise<void>((r) => (releaseStop = r))
+    let stopCalled = false
+    const realStop = h.transport.stop.bind(h.transport)
+    h.transport.stop = async () => {
+      stopCalled = true
+      await stopGate
+      return realStop()
+    }
+    const winner = new MockLarkTransport({ botOpenId: 'ou_bot_winner', botName: 'Winner' })
+    const overrides = (ctl as unknown as { overrides: { createTransport: () => Promise<MockLarkTransport> } }).overrides
+    overrides.createTransport = async () => winner
+    const late = h.mounted.request('bridge.disconnect', undefined)
+    await until(() => stopCalled, 'the disconnect is stopping the old transport')
+    assert.equal(((await h.mounted.request('bridge.reconnect', undefined)) as { ok: boolean }).ok, true)
+    releaseStop()
+    await late
+    const status = (ctl as unknown as { transportStatus: { state: string; botName?: string } }).transportStatus
+    assert.equal(status.state, 'connected', 'the winner status is not overwritten with offline')
+    assert.equal(status.botName, 'Winner', 'and keeps its bot identity')
+    assert.equal(ctl.engine.getSnapshot().connection.state, 'connected')
   } finally {
     await rm(h.root, { recursive: true, force: true })
   }

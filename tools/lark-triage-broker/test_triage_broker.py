@@ -806,6 +806,29 @@ class OrphanLookupTests(unittest.TestCase):
         self.assertEqual(self.recover(lambda pid: None), {"killed": 0, "removed": 1, "errors": 0, "kept": 0})
         self.assertEqual(os.listdir(self.run), [])
 
+
+    def test_an_unreadable_or_undecodable_record_keeps_the_record_and_its_run_root(self) -> None:
+        cases = {"r-bad001": b"{not json", "r-bad002": b"\xff\xfe\x00", "r-bad003": b"[1, 2]",
+                 "r-bad004": b'{"state": "exploded"}', "r-bad005": b'{"state": "running", "pid": "4242"}'}
+        for name, raw in cases.items():
+            os.makedirs(os.path.join(self.run, name, "cwd"))
+            with open(os.path.join(self.run, name + ".pid"), "wb") as fh:
+                fh.write(raw)
+        os.makedirs(os.path.join(self.run, "r-bad006", "cwd"))
+        unreadable = os.path.join(self.run, "r-bad006.pid")
+        with open(unreadable, "w") as fh:
+            fh.write("{}")
+        os.chmod(unreadable, 0)
+        self.addCleanup(os.chmod, unreadable, 0o600)
+        seen: List[int] = []
+        counts = self.recover(lambda pid: seen.append(pid) or None)
+        self.assertEqual(counts["kept"], len(cases) + 1, "every inconclusive record is reported as kept")
+        self.assertEqual(counts["removed"], 1, "only the confirmed-gone child (r-live01) is cleared")
+        self.assertEqual(self.kills, [])
+        for name in list(cases) + ["r-bad006"]:
+            self.assertTrue(os.path.isdir(os.path.join(self.run, name)), name)
+            self.assertTrue(os.path.exists(os.path.join(self.run, name + ".pid")), name)
+
     def test_the_process_group_is_verified_before_signalling(self) -> None:
         moved = {"start": self.rec["start"], "cwd": self.rec["cwd"], "pgid": 777}
         self.assertEqual(self.recover(lambda pid: dict(moved))["kept"], 1)
@@ -832,6 +855,58 @@ class OrphanLookupTests(unittest.TestCase):
         # A reused pid (other identity) is not ours: never signalled, the stale record is cleared.
         self.assertEqual(self.recover(lambda pid: {"start": "other", "cwd": "/", "pgid": 4242})["removed"], 1)
         self.assertEqual(self.kills, [4242])
+
+
+class ScratchAllocationTests(unittest.TestCase):
+    """Every probe / classifier scratch root is created through a verified no-follow run descriptor."""
+
+    def setUp(self) -> None:
+        self.work = real_tmp("scratch-")
+        self.addCleanup(shutil.rmtree, self.work, True)
+        self.run = os.path.join(self.work, "run")
+        os.mkdir(self.run, 0o700)
+        st = os.lstat(self.run)
+        self.run_id = (st.st_dev, st.st_ino)
+        self.elsewhere = real_tmp("scratch-elsewhere-")
+        self.addCleanup(shutil.rmtree, self.elsewhere, True)
+
+    def swap_for_link(self) -> None:
+        os.rename(self.run, self.run + "-old")
+        os.symlink(self.elsewhere, self.run)
+
+    def test_allocation_is_beneath_the_verified_descriptor_and_refuses_a_swapped_leaf(self) -> None:
+        path, fd = dc.allocate_scratch(self.run, "r-", ("cwd", "dsh/profiles/triage"), parent_id=self.run_id)
+        dc._write_private_at(fd, "dsh/profiles/triage/package.json", "{}")
+        self.assertTrue(os.path.isfile(os.path.join(path, "dsh", "profiles", "triage", "package.json")))
+        self.assertTrue(dc.release_scratch(path, fd))
+        self.assertEqual(os.listdir(self.run), [])
+        # Leaf replaced by a symlink, then by another real directory: both refused, nothing written.
+        self.swap_for_link()
+        with self.assertRaises(dc.ClassifierError) as cm:
+            dc.allocate_scratch(self.run, "r-", ("cwd",), parent_id=self.run_id)
+        self.assertEqual(cm.exception.kind, "scratch_unsafe")
+        with self.assertRaises(dc.ClassifierError):
+            dc.allocate_scratch(self.run, "r-", ("cwd",))  # even without an expected identity
+        os.unlink(self.run)
+        os.mkdir(self.run, 0o700)
+        with self.assertRaises(dc.ClassifierError):
+            dc.allocate_scratch(self.run, "r-", ("cwd",), parent_id=self.run_id)
+        self.assertEqual(os.listdir(self.elsewhere), [])
+        self.assertEqual(os.listdir(self.run), [])
+
+    def test_a_root_swapped_after_allocation_is_never_cleaned_through_the_new_path(self) -> None:
+        path, fd = dc.allocate_scratch(self.run, "p-", parent_id=self.run_id)
+        self.swap_for_link()
+        self.assertFalse(dc.same_dir(path, fd))
+        self.assertFalse(dc.release_scratch(path, fd), "the path no longer names the scratch root")
+        self.assertEqual(os.listdir(self.elsewhere), [])
+
+    def test_the_seatbelt_probe_refuses_a_swapped_run_leaf_without_writes(self) -> None:
+        self.swap_for_link()
+        with self.assertRaises(dc.ClassifierError):
+            dc.seatbelt_probe(self.run, [], {"outside": "/x", "orca_dir": "/x", "db": "/x", "write_outside": "/x"},
+                              parent_id=self.run_id)
+        self.assertEqual(os.listdir(self.elsewhere), [])
 
 
 # =============================================================================================
@@ -1424,22 +1499,29 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(self.clock.sleeps, [1.0, 2.0])
         self.assertEqual(os.listdir(elsewhere), [])
 
-    def _invalid_live_config(self, write: Callable[[], None]) -> None:
+    def _invalid_live_config(self, write: Callable[[], None], admitted_first: bool = False) -> None:
         self.configure()
+        good = read_json(os.path.join(self.root, "broker.json"))
         b = self.broker()
         self.make_green(b)
         write_inbox(self.root, make_envelope(["om_a"]))
+        if admitted_first:
+            b.scan()  # admitted under the valid config, then the config breaks before the lease
         write()
         for _ in range(5):
             b.drain()
         self.assertEqual(self.fake.calls, [], "no launch on an invalid live config")
         self.assertFalse(b.config_ok)
-        self.assertEqual(status_of(b.conn), ["admitted"], "held, not leased")
-        self.assertEqual([r[0] for r in b.conn.execute("SELECT attempts FROM observation")], [0], "attempts preserved")
+        if admitted_first:
+            self.assertEqual(status_of(b.conn), ["admitted"], "held, not leased")
+            self.assertEqual([r[0] for r in b.conn.execute("SELECT attempts FROM observation")], [0], "attempts preserved")
+        else:
+            self.assertEqual(status_of(b.conn), [], "nothing admitted, decided or charged")
+            self.assertEqual(len(self.inbox()), 1, "the envelope stays pending in the inbox")
         self.assertEqual(broker_db.health(b.conn)["status"], "green", "the approval itself is untouched")
-        self.configure()  # corrected: the same work proceeds
+        tb.atomic_write(os.path.join(self.root, "broker.json"), json.dumps(good))  # corrected
         b.drain()
-        self.assertEqual(len(self.fake.calls), 1)
+        self.assertEqual(len(self.fake.calls), 1, "the same work proceeds to the model")
         self.assertEqual(status_of(b.conn), ["decided"])
 
     def test_live_config_missing_a_dsh_field_holds_work_without_consuming_attempts(self) -> None:
@@ -1448,6 +1530,42 @@ class BrokerTests(unittest.TestCase):
             del cfg["dsh"]["model"]
             tb.atomic_write(os.path.join(self.root, "broker.json"), json.dumps(cfg))
         self._invalid_live_config(drop_model)
+
+    def test_live_config_breaking_after_admission_holds_the_lease(self) -> None:
+        def drop_model() -> None:
+            cfg = read_json(os.path.join(self.root, "broker.json"))
+            del cfg["dsh"]["model"]
+            tb.atomic_write(os.path.join(self.root, "broker.json"), json.dumps(cfg))
+        self._invalid_live_config(drop_model, admitted_first=True)
+
+    def test_an_unknown_backend_is_invalid_config_not_no_model_mode(self) -> None:
+        def typo() -> None:
+            cfg = read_json(os.path.join(self.root, "broker.json"))
+            cfg["backend"] = "dssh"
+            tb.atomic_write(os.path.join(self.root, "broker.json"), json.dumps(cfg))
+        self._invalid_live_config(typo)
+        typo()
+        with self.assertRaises(tb.ConfigInvalid):
+            tb.load_config(tb.Paths(self.root))
+        for ok in tb.BACKENDS:
+            cfg = read_json(os.path.join(self.root, "broker.json"))
+            cfg["backend"] = ok
+            tb.atomic_write(os.path.join(self.root, "broker.json"), json.dumps(cfg))
+            self.assertEqual(tb.load_config(tb.Paths(self.root))["backend"], ok)
+
+    def test_configure_dsh_repairs_settings_but_never_overwrites_a_non_shadow_config(self) -> None:
+        path = os.path.join(self.root, "broker.json")
+        cfg = read_json(path)
+        cfg["dsh"] = {"base_url": "https://%s/anthropic" % HOST}  # incomplete: repairable
+        tb.atomic_write(path, json.dumps(cfg))
+        self.configure()
+        self.assertEqual(read_json(path)["dsh"]["model"], dc.DEFAULT_MODEL)
+        for bad in ('{"role": "primary", "notify": "off"}', '{"role": "shadow", "notify": "on"}', "[1, 2]", "{broken"):
+            tb.atomic_write(path, bad)
+            with self.assertRaises(tb.ConfigUnsafe):
+                self.configure()
+            with open(path, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), bad, "left byte-for-byte untouched")
 
     def test_live_config_that_is_a_json_array_holds_work_without_raising(self) -> None:
         self._invalid_live_config(lambda: tb.atomic_write(os.path.join(self.root, "broker.json"), "[1, 2]"))
@@ -1529,7 +1647,8 @@ class BrokerTests(unittest.TestCase):
         write_inbox(self.root, make_envelope(["om_a"]))
         b.drain()
         self.assertEqual(self.fake.calls, [])
-        self.assertEqual(tuple(b.conn.execute("SELECT status, attempts FROM observation").fetchone()), ("admitted", 0))
+        self.assertIsNone(b.conn.execute("SELECT status FROM observation").fetchone(), "not admitted on invalid caps")
+        self.assertEqual(len(self.inbox()), 1, "the envelope stays pending")
         self.assertGreater(b.stats.get("config_invalid", 0), 0)
         with self.assertRaises(SystemExit):
             tb.Broker(self.root)
@@ -2088,10 +2207,13 @@ class BrokerTests(unittest.TestCase):
     def test_broker_start_recovers_orphaned_run_roots(self) -> None:
         run = os.path.join(self.root, "run")
         os.mkdir(os.path.join(run, "r-dead01"), 0o700)
+        dead = subprocess.Popen(["/usr/bin/true"])
+        dead.wait()
         with open(os.path.join(run, "r-dead01.pid"), "w") as fh:
-            fh.write("999999\n")
+            json.dump({"state": "running", "pid": dead.pid, "pgid": dead.pid, "start": "x",
+                       "cwd": os.path.join(run, "r-dead01", "cwd")}, fh)
         self.broker()
-        self.assertEqual(os.listdir(run), [])
+        self.assertEqual(os.listdir(run), [], "a confirmed-gone child: record and run root removed")
 
     def test_daemon_exits_when_leaves_are_empty(self) -> None:
         b = self.broker()
@@ -2308,6 +2430,26 @@ class RealSeatbeltDshTests(unittest.TestCase):
         self.assertIsNotNone(cl.last_report.exit_code)
         self.assertTrue(cl.last_report.run_root_deleted)
         self.assertEqual([n for n in os.listdir(os.path.join(self.work, "run")) if n.endswith(".pid")], [])
+
+    def test_h_a_run_leaf_swapped_between_two_launches_is_refused_with_zero_writes_outside(self) -> None:
+        answer = {"decisions": [{"message_id": "om_s1", "class": "ignore", "reason": "chatter", "confidence": 0.9}]}
+        m = self.mock("answer", answer)
+        cl = self.classifier(m.start())
+        run = os.path.join(self.work, "run")
+        os.makedirs(run, 0o700, exist_ok=True)
+        st = os.lstat(run)
+        cl.run_parent_id = (st.st_dev, st.st_ino)  # what the Broker passes from its verified tree
+        observation = dc.render_observation([make_envelope(["om_s1"], text="中午吃什么")["body"]], ["om_s1"])
+        self.assertEqual(cl.classify(observation, ["om_s1"], self.KEY)[0]["class"], "ignore")  # launch 1
+        elsewhere = real_tmp("real-elsewhere-")
+        self.addCleanup(shutil.rmtree, elsewhere, True)
+        os.rename(run, run + "-old")
+        os.symlink(elsewhere, run)  # replaced between launch 1 and launch 2
+        with self.assertRaises(dc.ClassifierError) as cm:
+            cl.classify(observation, ["om_s1"], self.KEY)
+        self.assertEqual(cm.exception.kind, "scratch_unsafe")
+        self.assertEqual(os.listdir(elsewhere), [], "zero writes outside the verified tree")
+        self.assertEqual(len(m.requests), 1, "launch 2 never started")
 
     def test_g_selftest_mock_wire_and_seatbelt(self) -> None:
         self.assertTrue(selftest.mock_wire())

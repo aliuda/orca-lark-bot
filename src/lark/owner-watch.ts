@@ -733,6 +733,97 @@ export function watchIdentityValid(config: Pick<WatchConfig, 'appId'>): boolean 
 /** Revocation retry backoff: 1 s, 2 s, 4 s ... capped at 60 s, until the write lands. */
 const REVOKE_RETRY_MAX_MS = 60_000
 
+function revokeBackoffMs(attempt: number): number {
+  return Math.min(REVOKE_RETRY_MAX_MS, 1_000 * 2 ** Math.min(Math.max(attempt - 1, 0), 6))
+}
+
+/**
+ * One deactivation of whatever descriptor is on a configured root, WITHOUT creating anything: a
+ * root (or descriptor) that does not exist has nothing to revoke. An active descriptor is
+ * rewritten inactive under its own (last valid) identity. Throws when it could not be done.
+ */
+export async function deactivateRoot(configured: string, protectedDirs: readonly string[], now: number): Promise<void> {
+  const physical = await resolvePhysicalRoot(configured, protectedDirs)
+  let st: Awaited<ReturnType<typeof lstat>>
+  try {
+    st = await lstat(physical)
+  } catch (err) {
+    if (errCode(err) === 'ENOENT') return
+    throw err
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) throw new WatchPathError('not_a_real_directory')
+  const d = await readBindingDescriptor(physical)
+  if (!d || !d.active) return
+  await writeBindingDescriptor(physical, { ...d, active: false, updated_at_ms: now })
+}
+
+/**
+ * Cold-path revocations (restart, watch disabled while stopped, App ID cleared): each root is
+ * retried with backoff until its deactivation durably succeeds; `revoke()` resolves only then
+ * (or when the worker stops, leaving the persisted root for the next start).
+ */
+export class BindingRevoker {
+  private readonly pending = new Map<string, { promise: Promise<void>; resolve: () => void }>()
+  private readonly timers = new Set<unknown>()
+  private stopped = false
+
+  constructor(
+    private readonly options: {
+      clock?: WatchClock
+      protectedDirs?: readonly string[]
+      log?: (msg: string) => void
+      onRevoked?: (root: string) => void
+    } = {}
+  ) {}
+
+  revoke(root: string): Promise<void> {
+    const existing = this.pending.get(root)
+    if (existing) return existing.promise
+    const clock = this.options.clock ?? realClock
+    const protectedDirs = this.options.protectedDirs ?? defaultProtectedDirs()
+    let resolve!: () => void
+    const promise = new Promise<void>((r) => (resolve = r))
+    this.pending.set(root, { promise, resolve })
+    let attempt = 0
+    const tryOnce = (): void => {
+      if (this.stopped) return
+      deactivateRoot(root, protectedDirs, clock.now()).then(
+        () => {
+          this.pending.delete(root)
+          this.options.onRevoked?.(root)
+          resolve()
+        },
+        (err: unknown) => {
+          attempt++
+          const message = err instanceof Error ? err.message : String(err)
+          this.options.log?.(`owner watch: revocation of a previous inbox root failed (retrying): ${truncateRunes(message, 120)}`)
+          const timer = clock.setTimeout(() => {
+            this.timers.delete(timer)
+            tryOnce()
+          }, revokeBackoffMs(attempt))
+          this.timers.add(timer)
+        }
+      )
+    }
+    tryOnce()
+    return promise
+  }
+
+  /** Roots whose revocation has not landed yet. */
+  outstanding(): string[] {
+    return [...this.pending.keys()]
+  }
+
+  dispose(): void {
+    this.stopped = true
+    const clock = this.options.clock ?? realClock
+    for (const t of this.timers) clock.clearTimeout(t)
+    this.timers.clear()
+    for (const p of this.pending.values()) p.resolve()
+    this.pending.clear()
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------------------------
@@ -875,6 +966,13 @@ export interface OwnerMentionWatchOptions {
    * previous inbox root). This instance publishes nothing before they have settled.
    */
   predecessor?: Promise<void>
+  /**
+   * Durable bookkeeping of roots that may hold an ACTIVE descriptor: awaited BEFORE an active
+   * descriptor is written (a failure means nothing is activated), and told after a deactivation
+   * durably landed. Lets a restart revoke a root this instance was switched away from.
+   */
+  beforeActivate?: (root: string) => Promise<void>
+  afterDeactivate?: (root: string) => void
   /** Test seams only. */
   testHooks?: { afterStage?: () => Promise<void>; afterPrepare?: () => Promise<void> }
 }
@@ -933,6 +1031,8 @@ export class OwnerMentionWatch {
   private retainedBytes = 0
   private compactTimer: unknown = null
   private revokeTimer: unknown = null
+  private readonly beforeActivate?: (root: string) => Promise<void>
+  private readonly afterDeactivate?: (root: string) => void
   private disposed = false
   private readonly status: WatchStatus
   private readonly running = new Set<Promise<void>>()
@@ -961,6 +1061,8 @@ export class OwnerMentionWatch {
     this.log = options.log ?? (() => undefined)
     this.protectedDirs = options.protectedDirs ?? defaultProtectedDirs()
     this.testHooks = options.testHooks ?? {}
+    this.beforeActivate = options.beforeActivate
+    this.afterDeactivate = options.afterDeactivate
     if (options.predecessor) this.bindingChain = options.predecessor.catch(() => undefined)
     this.status = {
       enabled: this.watchSet.size > 0 && !this.configError,
@@ -1082,7 +1184,9 @@ export class OwnerMentionWatch {
   private async writeDescriptor(d: WatchBindingDescriptor): Promise<void> {
     const paths = this.prepared && (await pathsIntact(this.prepared)) ? this.prepared : await this.preparedPaths()
     if (!(await pathsIntact(paths))) throw new WatchPathError('root_changed')
+    if (d.active) await this.beforeActivate?.(this.config.inboxRoot)
     await writeBindingDescriptor(paths.root, d)
+    if (!d.active) this.afterDeactivate?.(this.config.inboxRoot)
   }
 
   /**
@@ -1110,8 +1214,7 @@ export class OwnerMentionWatch {
               (err: unknown) => {
                 this.fail(err)
                 attempt++
-                const wait = Math.min(REVOKE_RETRY_MAX_MS, 1_000 * 2 ** Math.min(attempt - 1, 6))
-                this.revokeTimer = this.clock.setTimeout(tryOnce, wait)
+                this.revokeTimer = this.clock.setTimeout(tryOnce, revokeBackoffMs(attempt))
               }
             )
           }

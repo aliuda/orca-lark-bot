@@ -27,9 +27,9 @@ import secrets
 import selectors
 import shutil
 import signal
+import stat
 import struct
 import subprocess
-import tempfile
 import time
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
@@ -988,14 +988,21 @@ def recover_orphans(run_parent: str, kill: Callable[[int], None] = lambda pgid: 
             continue
         record = os.path.join(run_parent, name)
         try:
-            with open(record, encoding="utf-8") as fh:
-                rec = json.loads(fh.read(4096))
-            if not isinstance(rec, dict):
-                rec = {}
+            fd = os.open(record, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as fh:
+                rec = json.loads(fh.read(4096).decode("utf-8"))
         except (OSError, ValueError):
-            rec = {}
+            rec = None
+        if not isinstance(rec, dict) or rec.get("state") not in ("pending", "running"):
+            # Unreadable, undecodable or unknown: whether its child lives cannot be established, so
+            # the record AND its run root are kept for a later recovery (reported, never deleted).
+            keep(name)
+            continue
         pid = rec.get("pid")
-        if rec.get("state") == "running" and isinstance(pid, int) and pid > 1:
+        if rec.get("state") == "running" and not (isinstance(pid, int) and pid > 1):
+            keep(name)
+            continue
+        if rec.get("state") == "running":
             try:
                 ident = identity(pid)
             except IdentityUnknown:
@@ -1057,7 +1064,8 @@ class DshClassifier:
                  # can inspect the run root before it is deleted.
                  _resolve_override: Optional[Dict[Tuple[str, int], Tuple[str, int]]] = None,
                  _allow_private: bool = False, _cafile: Optional[str] = None,
-                 _inspect_run_root: Optional[Callable[[str], None]] = None) -> None:
+                 _inspect_run_root: Optional[Callable[[str], None]] = None,
+                 run_parent_id: Optional[Tuple[int, int]] = None) -> None:
         # Set by the Broker per launch: re-evaluated by the forwarder immediately before the body is
         # sent upstream (binding still active, full text still permitted, configuration unchanged).
         self.preflight: Optional[Callable[[], bool]] = None
@@ -1068,6 +1076,9 @@ class DshClassifier:
         self.rubric = rubric
         validate_rubric(rubric)
         self.run_parent = run_parent
+        # The Broker's verified identity of ``run/``: every scratch root is allocated through a
+        # descriptor of exactly that directory.
+        self.run_parent_id = run_parent_id
         self.deny_paths = list(deny_paths)
         self.node_path = node_path
         self.dsh_root = dsh_root
@@ -1088,20 +1099,10 @@ class DshClassifier:
     def policy_template(self) -> str:
         return build_sbpl(POLICY_TEMPLATE_ROOT, 1, self.node_path, self.dsh_root, self.deny_paths, check_root=False)
 
-    def _make_run_root(self) -> str:
-        os.makedirs(self.run_parent, mode=0o700, exist_ok=True)
-        old = os.umask(0o077)
-        root = os.path.realpath(tempfile.mkdtemp(prefix="r-", dir=self.run_parent))
-        try:
-            for d in ("cwd", "home", "dsh", "agents", "tmp"):
-                os.mkdir(os.path.join(root, d), 0o700)
-            os.makedirs(os.path.join(root, "dsh", "profiles", "triage"), 0o700)
-        except BaseException:
-            shutil.rmtree(root, ignore_errors=True)
-            raise
-        finally:
-            os.umask(old)
-        return root
+    def _make_run_root(self) -> Tuple[str, int]:
+        """Allocated through a verified run-parent descriptor (see ``allocate_scratch``)."""
+        return allocate_scratch(self.run_parent, "r-", ("cwd", "home", "dsh/profiles/triage", "agents", "tmp"),
+                                parent_id=self.run_parent_id)
 
     def run(self, observation: str, api_key: str) -> Tuple[Dict[str, Any], RunReport]:
         """One sandboxed DSH run. Returns the validated ``final`` event and a content-free report."""
@@ -1121,18 +1122,20 @@ class DshClassifier:
                                                _resolve_override=self._resolve_override,
                                                _allow_private=self._allow_private, _cafile=self._cafile)
         root: Optional[str] = None
+        root_fd = -1
         proc: Optional["subprocess.Popen[bytes]"] = None
         error: Optional[BaseException] = None
         try:
-            root = self._make_run_root()
+            root, root_fd = self._make_run_root()
             report.run_root = root
             _, port = forwarder.start()
-            prof = os.path.join(root, "dsh", "profiles", "triage")
-            _write_private(os.path.join(prof, "package.json"), json.dumps(PROFILE_PACKAGE))
-            _write_private(os.path.join(prof, "cordis.patch.yml"), patch)
+            _write_private_at(root_fd, "dsh/profiles/triage/package.json", json.dumps(PROFILE_PACKAGE))
+            _write_private_at(root_fd, "dsh/profiles/triage/cordis.patch.yml", patch)
             sbpl = build_sbpl(root, port, self.node_path, self.dsh_root, self.deny_paths)
             sbpl_path = os.path.join(root, "triage.sbpl")
-            _write_private(sbpl_path, sbpl)
+            _write_private_at(root_fd, "triage.sbpl", sbpl)
+            if not same_dir(root, root_fd):
+                raise ClassifierError("scratch_unsafe", "the run root changed before launch")
             proxy_url = "http://127.0.0.1:%d" % port
             env = {
                 "PATH": "/usr/bin:/bin",
@@ -1188,13 +1191,18 @@ class DshClassifier:
             if root is not None:
                 if self._inspect_run_root is not None:
                     self._inspect_run_root(root)
+                # Removed through its descriptor, and only while the path still names it.
+                removed = release_scratch(root, root_fd)
+                root_fd = -1
                 try:
-                    shutil.rmtree(root)
-                    if os.path.exists(pid_record_path(root)):
+                    if removed and os.path.exists(pid_record_path(root)):
                         os.unlink(pid_record_path(root))
                 except OSError:
-                    report.cleanup_error = True
-                report.run_root_deleted = not os.path.exists(root)
+                    removed = False
+                report.cleanup_error = not removed
+                report.run_root_deleted = removed and not os.path.exists(root)
+            if root_fd >= 0:
+                os.close(root_fd)
             report.wall_ms = int((time.monotonic() - started) * 1000)
             if report.cleanup_error and error is None:
                 # Surface it: the run itself succeeded, the Broker must still see the failure.
@@ -1270,6 +1278,148 @@ class DshClassifier:
             return schema.validate_decisions(value, expected_ids)
         except schema.DecisionError as exc:
             raise ClassifierError("schema_invalid", str(exc))
+
+
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _open_beneath(dir_fd: int, rel: str) -> int:
+    """A directory below ``dir_fd``, one no-follow component at a time."""
+    fd = os.dup(dir_fd)
+    try:
+        for part in [p for p in rel.split("/") if p]:
+            nxt = os.open(part, DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _write_private_at(dir_fd: int, rel: str, text: str) -> None:
+    """``_write_private`` relative to a verified scratch descriptor (never through a path string)."""
+    head, name = os.path.split(rel)
+    d = _open_beneath(dir_fd, head)
+    try:
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=d)
+    finally:
+        os.close(d)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def _remove_beneath(dir_fd: int, name: str) -> None:
+    """Descriptor-relative recursive removal (no path string, never follows a link)."""
+    try:
+        st = os.lstat(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode):
+        fd = os.open(name, DIR_FLAGS, dir_fd=dir_fd)
+        try:
+            for child in os.listdir(fd):
+                _remove_beneath(fd, child)
+        finally:
+            os.close(fd)
+        os.rmdir(name, dir_fd=dir_fd)
+    else:
+        os.unlink(name, dir_fd=dir_fd)
+
+
+def same_dir(path: str, fd: int) -> bool:
+    """``path`` (not followed at its leaf) still names the directory open as ``fd``."""
+    try:
+        a, b = os.lstat(path), os.fstat(fd)
+    except OSError:
+        return False
+    return stat.S_ISDIR(a.st_mode) and (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def allocate_scratch(run_parent: str, prefix: str, subdirs: Sequence[str] = (),
+                     parent_id: Optional[Tuple[int, int]] = None) -> Tuple[str, int]:
+    """A fresh private scratch directory created RELATIVE to a verified ``O_NOFOLLOW|O_DIRECTORY``
+    descriptor of the run parent (never ``mkdtemp`` on a mutable path resolved afterwards).
+
+    The run parent's leaf must be a real directory owned by this user and, when ``parent_id`` is
+    given (the Broker's verified tree), exactly that directory. Every subdirectory is created
+    through descriptors. Returns ``(path, fd)``; the caller writes through ``fd`` and re-checks
+    ``same_dir(path, fd)`` before handing ``path`` to a child. Raises ``scratch_unsafe``."""
+    absolute = os.path.abspath(run_parent)
+    parent_path = os.path.join(os.path.realpath(os.path.dirname(absolute)), os.path.basename(absolute))
+    if parent_id is None and not os.path.lexists(parent_path):
+        os.makedirs(parent_path, mode=0o700, exist_ok=True)  # standalone use (no Broker tree)
+    try:
+        pfd = os.open(parent_path, DIR_FLAGS)
+    except OSError:
+        raise ClassifierError("scratch_unsafe", "the run directory is not a real directory")
+    try:
+        st = os.fstat(pfd)
+        if st.st_uid != os.getuid() or (parent_id is not None and (st.st_dev, st.st_ino) != tuple(parent_id)):
+            raise ClassifierError("scratch_unsafe", "the run directory is not the verified one")
+        name = ""
+        for _ in range(16):
+            candidate = prefix + secrets.token_hex(6)
+            try:
+                os.mkdir(candidate, 0o700, dir_fd=pfd)
+                name = candidate
+                break
+            except FileExistsError:
+                continue
+        if not name:
+            raise ClassifierError("scratch_unsafe", "no free scratch name")
+        try:
+            rfd = os.open(name, DIR_FLAGS, dir_fd=pfd)
+            try:
+                for sub in subdirs:
+                    d = rfd
+                    for part in [p for p in sub.split("/") if p]:
+                        try:
+                            os.mkdir(part, 0o700, dir_fd=d)
+                        except FileExistsError:
+                            pass
+                        nxt = os.open(part, DIR_FLAGS, dir_fd=d)
+                        if d != rfd:
+                            os.close(d)
+                        d = nxt
+                    if d != rfd:
+                        os.close(d)
+                path = os.path.join(parent_path, name)
+                if not same_dir(parent_path, pfd) or not same_dir(path, rfd):
+                    raise ClassifierError("scratch_unsafe", "the run directory changed during allocation")
+                return path, rfd
+            except BaseException:
+                os.close(rfd)
+                raise
+        except BaseException:
+            try:
+                _remove_beneath(pfd, name)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(pfd)
+
+
+def release_scratch(path: str, fd: int) -> bool:
+    """Removes a scratch directory only while ``path`` still names it; True when removed."""
+    try:
+        if not same_dir(path, fd):
+            return False
+        pfd = os.open(os.path.dirname(path), DIR_FLAGS)
+        try:
+            for child in os.listdir(fd):
+                _remove_beneath(fd, child)
+            if (os.lstat(os.path.basename(path), dir_fd=pfd).st_ino, ) != (os.fstat(fd).st_ino, ):
+                return False
+            os.rmdir(os.path.basename(path), dir_fd=pfd)
+            return True
+        finally:
+            os.close(pfd)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 
 def _write_private(path: str, text: str) -> None:
@@ -1388,12 +1538,12 @@ def _occupied_port_pair() -> Tuple[Any, Any, int]:
 
 
 def seatbelt_probe(run_parent: str, deny_paths: Sequence[str], targets: Dict[str, str], node_path: str = DEFAULT_NODE,
-                   dsh_root: str = DEFAULT_DSH_ROOT) -> Dict[str, str]:
-    """Runs PROBE_JS under the production policy shape (same installation). Returns only error codes."""
+                   dsh_root: str = DEFAULT_DSH_ROOT, parent_id: Optional[Tuple[int, int]] = None) -> Dict[str, str]:
+    """Runs PROBE_JS under the production policy shape (same installation). Returns only error codes.
+    Its scratch root is allocated through a verified run-parent descriptor (``allocate_scratch``)."""
     import socket
 
-    os.makedirs(run_parent, mode=0o700, exist_ok=True)
-    root = os.path.realpath(tempfile.mkdtemp(prefix="p-", dir=run_parent))
+    root, root_fd = allocate_scratch(run_parent, "p-", parent_id=parent_id)
     listener, v6_listener, _port = _occupied_port_pair()
     other = socket.socket()
     other.bind(("127.0.0.1", 0))
@@ -1401,7 +1551,9 @@ def seatbelt_probe(run_parent: str, deny_paths: Sequence[str], targets: Dict[str
     try:
         sbpl = build_sbpl(root, listener.getsockname()[1], node_path, dsh_root, deny_paths)
         path = os.path.join(root, "probe.sbpl")
-        _write_private(path, sbpl)
+        _write_private_at(root_fd, "probe.sbpl", sbpl)
+        if not same_dir(root, root_fd):
+            raise ClassifierError("scratch_unsafe", "the probe root changed before launch")
         res = subprocess.run(
             ["/usr/bin/sandbox-exec", "-f", path, os.path.realpath(node_path), "-e", PROBE_JS,
              targets["outside"], targets["orca_dir"], targets["db"], targets["write_outside"],
@@ -1417,7 +1569,7 @@ def seatbelt_probe(run_parent: str, deny_paths: Sequence[str], targets: Dict[str
         v6_listener.close()
         listener.close()
         other.close()
-        shutil.rmtree(root, ignore_errors=True)
+        release_scratch(root, root_fd)
 
 
 __all__ = ["DshClassifier", "ClassifierError", "build_sbpl", "render_patch", "validate_stream", "load_api_key",
