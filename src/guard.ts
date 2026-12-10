@@ -97,13 +97,14 @@ export const BOT_TYPO_MAX_DISTANCE = 2
 
 /**
  * Closest configured Bot for a `/<token>` that matched no route, when it looks like a typo: edit
- * distance ≤ 2 and below half the name length (so `/ls` never "means" a 2-letter Bot). Ties keep
- * the routing-table order (default Bot first).
+ * distance ≤ 2 and strictly below half the name length (distance 1 needs a 3+ letter name,
+ * distance 2 a 5+ letter one, so `/ls` never "means" a 2-letter Bot like `OS`). Ties keep the
+ * routing-table order (default Bot first).
  */
 export function suggestBotRoute(token: string, routes: readonly BotRouteEntry[]): BotRouteEntry | undefined {
   let best: { route: BotRouteEntry; distance: number } | undefined
   for (const route of routes) {
-    const limit = Math.min(BOT_TYPO_MAX_DISTANCE, Math.floor(Array.from(route.name).length / 2))
+    const limit = Math.min(BOT_TYPO_MAX_DISTANCE, Math.ceil(Array.from(route.name).length / 2) - 1)
     const distance = editDistance(token, route.name, limit)
     if (distance === 0 || distance > limit) continue
     if (!best || distance < best.distance) best = { route, distance }

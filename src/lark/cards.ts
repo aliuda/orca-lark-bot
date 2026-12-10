@@ -77,8 +77,30 @@ function fitCard(text: string, render: (body: string) => Record<string, unknown>
     const over = jsonByteLength(card) - MAX_CARD_BYTES
     if (over <= 0) break
     // Each removed source byte removes at least one serialized byte (JSON never shrinks text).
-    body = truncateUtf8(body, Math.max(0, encoder.encode(body).length - over - 16))
+    // A cut inside a fenced block is closed again so the folded rest still renders as code.
+    body = closeOpenFence(truncateUtf8(body, Math.max(0, encoder.encode(body).length - over - 16)))
     card = render(body)
+  }
+  return card
+}
+
+/**
+ * Renders a card from several variable texts and, while it is over `MAX_CARD_BYTES`, shortens them
+ * in the given priority order (each by the remaining overflow). Everything else (buttons, links,
+ * callback values) is rendered unchanged.
+ */
+export function fitCardTexts(texts: readonly string[], render: (texts: string[]) => Record<string, unknown>): Record<string, unknown> {
+  const current = [...texts]
+  let card = render(current)
+  for (let i = 0; i < current.length; i++) {
+    for (let pass = 0; pass < 4; pass++) {
+      const over = jsonByteLength(card) - MAX_CARD_BYTES
+      if (over <= 0) return card
+      const bytes = encoder.encode(current[i]).length
+      if (bytes <= 3) break
+      current[i] = closeOpenFence(truncateUtf8(current[i], Math.max(0, bytes - over - 16)))
+      card = render(current)
+    }
   }
   return card
 }
@@ -90,6 +112,11 @@ function runeCount(text: string): number {
 /** Code-point safe (never splits a surrogate pair). */
 function truncate(text: string, maxRunes: number): string {
   return truncateRunes(text.trim(), maxRunes)
+}
+
+/** `truncate` for a markdown body: a code block cut open by the limit is closed again. */
+function truncateMarkdown(text: string, maxRunes: number): string {
+  return closeOpenFence(truncate(text, maxRunes))
 }
 
 // ---- Summary / headline helpers --------------------------------------------------------------
@@ -116,8 +143,12 @@ export function plainInline(text: string): string {
  * blocks, markup, URLs and Feishu / request ids removed), at most `maxRunes`.
  */
 export function headline(text: string, maxRunes: number): string {
-  const withoutCode = text.replace(/(^|\n)\s*(```|~~~)[\s\S]*?(?:\n\s*\2[^\n]*|$)/g, '\n')
-  for (const rawLine of withoutCode.split(/\r?\n/)) {
+  let open: Fence = null
+  for (const rawLine of text.split(/\r?\n/)) {
+    // Code blocks are never a headline.
+    const wasOpen = open
+    open = nextFence(open, rawLine)
+    if (wasOpen || open) continue
     let line = plainInline(rawLine.replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/, ''))
     const end = line.search(/[。！？!?]|\.(?:\s|$)/)
     if (end > 0) line = line.slice(0, end)
@@ -128,13 +159,22 @@ export function headline(text: string, maxRunes: number): string {
 }
 
 /**
- * `config.summary.content`: `<head><body>` capped at `SUMMARY_MAX_RUNES`, never carrying a request
- * id, URL or open_id. `head` is e.g. `[已完成] Rotta：`; `fallback` is used when `body` has no prose.
+ * `config.summary.content`: `<head><headline>` capped at `SUMMARY_MAX_RUNES`, never carrying a
+ * request id, URL or open_id. `head` is e.g. `[已完成] Rotta：`; the headline is the first
+ * candidate with prose left after sanitizing, else the constant `label`.
  */
-export function cardSummary(head: string, body: string, fallback: string): string {
+export function cardSummary(head: string, candidates: readonly string[], label: string): string {
   const cleanHead = plainInline(head).replace(/：\s+$/, '：')
   const room = Math.max(4, SUMMARY_MAX_RUNES - runeCount(cleanHead))
-  const text = headline(body, room) || headline(fallback, room) || fallback
+  // A constant label when no candidate has prose left: raw text could carry a URL or id.
+  let text = label
+  for (const candidate of candidates) {
+    const line = headline(candidate, room)
+    if (line) {
+      text = line
+      break
+    }
+  }
   return truncateRunes(`${cleanHead}${text}`, SUMMARY_MAX_RUNES)
 }
 
@@ -191,9 +231,40 @@ export function formatDuration(ms: number): string {
   return restMin ? `${hours} 小时 ${restMin} 分` : `${hours} 小时`
 }
 
-const FENCE_RE = /^\s*(```|~~~)/
+type Fence = { char: string; len: number } | null
 
-/** Prefix of `text` with at most `maxRunes`, preferring a sentence end; `cut` = a mid-sentence cut. */
+/**
+ * Fence state after `line` (CommonMark-lite): a run of 3+ backticks / tildes opens a block; only
+ * the same character, at least as long and without an info string, closes it.
+ */
+function nextFence(open: Fence, line: string): Fence {
+  const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+  if (!m) return open
+  if (!open) return { char: m[1][0], len: m[1].length }
+  return m[1][0] === open.char && m[1].length >= open.len && !m[2].trim() ? null : open
+}
+
+/** Closes a fenced code block left open at the end of `text` (e.g. after byte truncation). */
+export function closeOpenFence(text: string): string {
+  let open: Fence = null
+  for (const line of text.split('\n')) open = nextFence(open, line)
+  return open ? `${text}\n${open.char.repeat(open.len)}` : text
+}
+
+const LINK_RE = /!?\[[^\]\n]*\]\([^)\n]*\)/g
+
+/** Moves a cut position out of a `[label](url)` link (to the link start) so links never split. */
+function linkSafeCut(text: string, cut: number): number {
+  for (const m of text.matchAll(LINK_RE)) {
+    if (m.index < cut && cut < m.index + m[0].length) return m.index
+  }
+  return cut
+}
+
+/**
+ * Prefix of `text` with at most `maxRunes`, preferring a sentence end and never inside a link;
+ * `cut` = a mid-sentence cut. An empty lead means no safe break fits (the text folds intact).
+ */
 function cutProse(text: string, maxRunes: number): { lead: string; cut: boolean } {
   const runes = Array.from(text)
   if (runes.length <= maxRunes) return { lead: text, cut: false }
@@ -201,58 +272,66 @@ function cutProse(text: string, maxRunes: number): { lead: string; cut: boolean 
   let best = -1
   const re = /[。！？!?\n]|\.(?=\s)/g
   for (let m = re.exec(candidate); m; m = re.exec(candidate)) best = m.index + m[0].length
-  if (best >= Math.floor(candidate.length / 3)) return { lead: candidate.slice(0, best), cut: false }
-  return { lead: candidate, cut: true }
+  const sentence = best >= Math.floor(candidate.length / 3)
+  const end = linkSafeCut(text, sentence ? best : candidate.length)
+  return { lead: text.slice(0, end), cut: !(sentence && end === best) }
 }
 
 /**
- * Splits a long body into a first-screen lead and the folded rest. Returns null when the body fits
- * one screen. The lead is the first paragraph (blank-line separated, ≤ `leadRunes`) and is never
- * cut inside a fenced code block; a code block longer than `codeBlockLines` never stays in the lead.
+ * First-screen lead of a markdown text: the first paragraph (blank-line separated, at most
+ * `leadLines` lines when given, ≤ `leadRunes`). It never ends inside a fenced code block or a link;
+ * a code block that is open, longer than `codeBlockLines`, or over the cap keeps only the prose
+ * before it. The lead is always a prefix of `text`.
+ */
+export function markdownLead(text: string, limits: { leadRunes: number; leadLines?: number }): { lead: string; cut: boolean } {
+  let offset = 0
+  let open: Fence = null
+  let firstFenceAt = -1
+  let fenceLines = 0
+  let longFence = false
+  let end = text.length
+  let count = 0
+  for (const line of text.split('\n')) {
+    const wasOpen = open
+    open = nextFence(open, line)
+    if (!wasOpen && open) {
+      if (firstFenceAt < 0) firstFenceAt = offset
+      fenceLines = 0
+    } else if (wasOpen && open) {
+      if (++fenceLines > FOLD_LIMITS.codeBlockLines) longFence = true
+    } else if (!wasOpen && !line.trim() && text.slice(0, offset).trim()) {
+      end = offset
+      break
+    }
+    offset += line.length + 1
+    if (limits.leadLines && ++count >= limits.leadLines) {
+      end = Math.min(text.length, offset - 1)
+      break
+    }
+  }
+  let lead = text.slice(0, end)
+  if (firstFenceAt >= 0 && firstFenceAt < lead.length && (open || longFence || runeCount(lead) > limits.leadRunes)) {
+    // Keep only the prose before the code block; the block itself is folded whole.
+    lead = text.slice(0, firstFenceAt)
+  }
+  let cut = false
+  if (runeCount(lead) > limits.leadRunes) ({ lead, cut } = cutProse(lead, limits.leadRunes))
+  return { lead: lead.trimEnd(), cut: cut && lead.trim().length > 0 }
+}
+
+/**
+ * Splits a long body into a first-screen lead and the folded rest (see `markdownLead`). Returns
+ * null when the body fits one screen.
  */
 export function splitLead(
   text: string,
   limits: { bodyRunes: number; bodyLines: number; leadRunes: number } = FOLD_LIMITS
 ): { lead: string; rest: string; cut: boolean } | null {
-  const lines = text.split('\n')
-  if (runeCount(text) <= limits.bodyRunes && lines.length <= limits.bodyLines) return null
-
-  let offset = 0
-  let inFence = false
-  let firstFenceAt = -1
-  let fenceLines = 0
-  let longFenceInLead = false
-  let paraEnd = -1
-  for (const line of lines) {
-    if (FENCE_RE.test(line)) {
-      if (!inFence && firstFenceAt < 0) firstFenceAt = offset
-      if (!inFence) fenceLines = 0
-      inFence = !inFence
-    } else if (inFence) {
-      fenceLines++
-      if (fenceLines > FOLD_LIMITS.codeBlockLines) longFenceInLead = true
-    } else if (!line.trim() && text.slice(0, offset).trim()) {
-      paraEnd = offset
-      break
-    }
-    offset += line.length + 1
-  }
-
-  let lead = paraEnd >= 0 ? text.slice(0, paraEnd) : text
-  let cut = false
-  const fenceInLead = firstFenceAt >= 0 && firstFenceAt < lead.length
-  if (fenceInLead && (longFenceInLead || inFence || runeCount(lead) > limits.leadRunes)) {
-    // Keep only the prose before the code block; the block itself is folded whole.
-    lead = text.slice(0, firstFenceAt)
-  }
-  if (runeCount(lead) > limits.leadRunes) {
-    const prose = cutProse(lead, limits.leadRunes)
-    lead = prose.lead
-    cut = prose.cut
-  }
+  if (runeCount(text) <= limits.bodyRunes && text.split('\n').length <= limits.bodyLines) return null
+  const { lead, cut } = markdownLead(text, limits)
   const rest = text.slice(lead.length).trim()
   if (!rest) return null
-  return { lead: lead.trimEnd(), rest, cut }
+  return { lead, rest, cut }
 }
 
 /** Markdown body with the one-screen fold applied (`展开全文（约 N 字）`). */
@@ -340,7 +419,7 @@ function sourceElements(source: { chatId: string; domain: string }): Record<stri
 /** Minimal card for a private guard notice (e.g. empty prompt) sent to the Owner DM. */
 export function buildNoticeCard(text: string, source: { chatId: string; domain: string }): Record<string, unknown> {
   // Plugin system notices never impersonate a Bot: no Bot tag, summary attributed to the assistant.
-  const summary = cardSummary('Orca 助手：', text, '提示')
+  const summary = cardSummary('Orca 助手：', [text], '提示')
   return fitCard(truncate(text, 2000), (content) => ({
     schema: '2.0',
     config: { update_multi: true, summary: { content: summary } },
@@ -396,12 +475,12 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
   if (params.stage === 'completed') {
     const answer = params.finalAnswer ?? ''
     summary = params.compact
-      ? cardSummary(`${bot}：`, answer, params.promptPreview || '处理完成')
-      : cardSummary(`${meta.summaryTag} ${bot}：`, answer, params.promptPreview || '处理完成')
+      ? cardSummary(`${bot}：`, [answer, params.promptPreview], '处理完成')
+      : cardSummary(`${meta.summaryTag} ${bot}：`, [answer, params.promptPreview], '处理完成')
   } else if (params.stage === 'timeout') {
-    summary = cardSummary(`${meta.summaryTag} ${bot} 还没回复：`, params.promptPreview, '你的请求')
+    summary = cardSummary(`${meta.summaryTag} ${bot} 还没回复：`, [params.promptPreview], '你的请求')
   } else {
-    summary = cardSummary(`${meta.summaryTag} ${bot}：`, params.promptPreview, meta.label)
+    summary = cardSummary(`${meta.summaryTag} ${bot}：`, [params.promptPreview], meta.label)
   }
 
   // The one variable-size text that `fitCard` may shrink, plus how to render it.
@@ -434,17 +513,17 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
       return elements
     }
   } else if (params.stage === 'completed') {
-    mainText = truncate(params.finalAnswer?.trim() || '（Bot 已完成处理，但未返回正文）', CARD_TEXT_LIMITS.answer)
+    mainText = truncateMarkdown(params.finalAnswer?.trim() || '（Bot 已完成处理，但未返回正文）', CARD_TEXT_LIMITS.answer)
     renderMain = (text) => foldedMarkdown(text)
   } else if (params.stage === 'timeout') {
-    mainText = truncate(
+    mainText = truncateMarkdown(
       params.errorMessage?.trim() ||
         `等待 **${params.botName}** 回传结果超时。可在 Orca 中检查对应自动化运行记录，或重新发送消息重试。`,
       CARD_TEXT_LIMITS.error
     )
     renderMain = (text) => foldedMarkdown(text, (n) => `完整说明（约 ${formatCount(n)} 字）`)
   } else {
-    mainText = `**执行出错**：${truncate(params.errorMessage?.trim() || '未知错误', CARD_TEXT_LIMITS.error)}`
+    mainText = `**执行出错**：${truncateMarkdown(params.errorMessage?.trim() || '未知错误', CARD_TEXT_LIMITS.error)}`
     renderMain = (text) => foldedMarkdown(text, (n) => `完整错误（约 ${formatCount(n)} 字）`)
   }
 
@@ -501,9 +580,9 @@ export function buildNotifyCard(params: {
   botColor?: BotTagColor
 }): Record<string, unknown> {
   const botName = truncate(params.botName, MAX_BOT_NAME_RUNES)
-  const summary = cardSummary(`${summaryBotName(botName)}：`, params.text, '新消息')
+  const summary = cardSummary(`${summaryBotName(botName)}：`, [params.text], '新消息')
   const config = { update_multi: true, summary: { content: summary } }
-  const text = truncate(params.text, CARD_TEXT_LIMITS.answer)
+  const text = truncateMarkdown(params.text, CARD_TEXT_LIMITS.answer)
   if (params.compact) {
     return fitCard(text, (body) => ({
       schema: '2.0',

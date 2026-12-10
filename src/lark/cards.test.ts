@@ -537,9 +537,13 @@ function dmRequest(id: string): BridgeRequestRecord {
 
 function engineHarness(progressPatchIntervalMs?: number) {
   const data = new Map<string, JsonValue>([[STORAGE_KEYS.requests, JSON.parse(JSON.stringify([dmRequest('req_a')])) as JsonValue]])
+  const io = { writeDelayMs: 0 }
   const storage = {
     get: async (key: string) => structuredClone(data.get(key) ?? null),
-    set: async (key: string, value: JsonValue) => void data.set(key, structuredClone(value)),
+    set: async (key: string, value: JsonValue) => {
+      if (io.writeDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, io.writeDelayMs))
+      data.set(key, structuredClone(value))
+    },
     delete: async (key: string) => void data.delete(key),
     keys: async () => Array.from(data.keys())
   }
@@ -558,7 +562,7 @@ function engineHarness(progressPatchIntervalMs?: number) {
   })
   const pendingThrottles = () => (engine as unknown as { progressThrottles: Map<string, unknown> }).progressThrottles.size
   const patchTexts = () => transport.cardPatches.map((p) => JSON.stringify(p.card))
-  return { engine, transport, clock, store, pendingThrottles, patchTexts }
+  return { engine, transport, clock, store, io, pendingThrottles, patchTexts }
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -700,4 +704,173 @@ test('group @bot /unknown refusal suggests the closest Bot only for near misses'
   assert.match(near.action === 'reply_only' ? near.replyText : '', /^没有名为 `\/Rota` 的 Orca Bot。你是不是想找 `\/Rotta`？可用：/)
   const far = evaluateIncomingMessage(at('/Deploy 上线'), GUARD_CTX)
   assert.equal(far.action === 'reply_only' && far.replyText.includes('你是不是想找'), false)
+})
+
+// ---- Round 1 review regressions ------------------------------------------------------------
+
+test('R1-1: a disposed engine neither PATCHes progress nor arms progress timers', async () => {
+  const h = engineHarness(40)
+  h.engine.dispose()
+  assert.equal((await h.engine.handleBotProgress({ requestId: 'req_a', text: 'after-dispose' })).ok, true)
+  assert.equal(h.transport.cardPatches.length, 0)
+  assert.equal(h.pendingThrottles(), 0)
+  await sleep(80)
+  assert.equal(h.transport.cardPatches.length, 0)
+})
+
+test('R1-1: a storage write straddling the window end never PATCHes the same latest frame twice', async () => {
+  const h = engineHarness(40)
+  await h.engine.handleBotProgress({ requestId: 'req_a', text: 'step-1' })
+  h.clock.now += 5
+  await h.engine.handleBotProgress({ requestId: 'req_a', text: 'step-2' }) // coalesced, timer armed
+  h.io.writeDelayMs = 80 // step-3's write outlives the timer: the flush queues behind it
+  h.clock.now += 5
+  await h.engine.handleBotProgress({ requestId: 'req_a', text: 'step-3' })
+  h.io.writeDelayMs = 0
+  await sleep(150)
+  assert.equal(h.transport.cardPatches.length, 2, 'first frame + one flush of the latest frame')
+  assert.match(h.patchTexts()[1], /step-3/)
+  h.engine.dispose()
+})
+
+test('R1-2: oversized item and decision cards fit 28 KB and keep links, buttons and callback values', () => {
+  const links = Array.from({ length: 10 }, (_, i) => ({ label: `链接${i}😀`, url: `https://x.y/${i}/${'a'.repeat(960)}` }))
+  const item = buildItemCard({
+    spec: {
+      title: '界'.repeat(100),
+      status: 'needs_you',
+      description: '界😀"'.repeat(8000),
+      question: '😀\u0000'.repeat(8000),
+      doneMeans: '\u0000'.repeat(5000),
+      links
+    },
+    botName: 'Rotta'
+  })
+  assert.ok(jsonByteLength(item) <= MAX_CARD_BYTES, `item card ${jsonByteLength(item)} bytes`)
+  const itemJson = JSON.stringify(item)
+  for (const link of links) assert.ok(itemJson.includes(link.url), 'every link URL is intact')
+  assert.deepEqual(buttonsOf(item).map((b) => (b.text as Node).content), ['完成', '暂缓', '取消'])
+
+  // Links that cannot fit even alone: the first 3 stay, the folded extra links are left out.
+  const hugeLinks = Array.from({ length: 10 }, (_, i) => ({ label: `L${i}`, url: `https://x.y/${i}/${'\u0000'.repeat(990)}` }))
+  const crowded = buildItemCard({ spec: { title: 't', status: 'in_progress', links: hugeLinks }, botName: 'R' })
+  assert.ok(jsonByteLength(crowded) <= MAX_CARD_BYTES, `crowded item card ${jsonByteLength(crowded)} bytes`)
+  assert.ok(hugeLinks.slice(0, 3).every((l) => JSON.stringify(crowded).includes(JSON.stringify(l.url).slice(1, -1))))
+  assert.match(JSON.stringify(crowded), /其余 7 个链接过长/)
+
+  const options = Array.from({ length: 10 }, (_, i) => ({ label: `选项${i}😀`, detail: '\u0000界'.repeat(3000) }))
+  for (const multi of [false, true]) {
+    const card = buildQuestionCard({
+      record: question({ question: `😀"\u0000\n${'界'.repeat(20000)}`, options, recommendedIndex: 2, multi }),
+      botName: 'Rotta'
+    })
+    assert.ok(jsonByteLength(card) <= MAX_CARD_BYTES, `decision card (multi=${multi}) ${jsonByteLength(card)} bytes`)
+    if (multi) {
+      const checkers = nodes(card).map((n) => n.node).filter((n) => n.tag === 'checker')
+      assert.deepEqual(checkers.map((c) => c.name), options.map((_, i) => `lbb_opt_${i}`))
+    } else {
+      const optionButtons = buttonsOf(card)
+      assert.deepEqual(
+        optionButtons.map((b) => (b.text as Node).content),
+        options.map((o, i) => (i === 2 ? `${o.label}（推荐）` : o.label))
+      )
+      assert.deepEqual(
+        optionButtons.map((b) => (b.behaviors as Array<{ value: Node }>)[0].value),
+        options.map((_, i) => ({ lbb: 1, kind: 'ask', q: 'q_1', i }))
+      )
+    }
+  }
+})
+
+test('R1-3: summaries fall back to a constant label, never to a raw URL / open_id prompt', () => {
+  const codeOnly = '```sh\nrm -rf build\n```'
+  for (const prompt of ['https://example.com/a?b=1', 'ou_8f3a2c9d', '<at user_id="ou_1"></at>']) {
+    const full = buildStageCard({ stage: 'completed', botName: 'Rotta', requestId: 'r', promptPreview: prompt, finalAnswer: codeOnly })
+    assert.equal(summaryOf(full), '[已完成] Rotta：处理完成', prompt)
+    const compact = buildStageCard({ stage: 'completed', compact: true, botName: 'Rotta', requestId: 'r', promptPreview: prompt, finalAnswer: codeOnly })
+    assert.equal(summaryOf(compact), 'Rotta：处理完成', prompt)
+    const timeout = buildStageCard({ stage: 'timeout', botName: 'Rotta', requestId: 'r', promptPreview: prompt })
+    assert.equal(summaryOf(timeout), '[超时] Rotta 还没回复：你的请求', prompt)
+  }
+  assert.equal(summaryOf(buildNotifyCard({ botName: 'Rotta', notifyId: 'n', text: codeOnly })), 'Rotta：新消息')
+  assert.equal(summaryOf(buildNoticeCard('https://x.y', SOURCE)), 'Orca 助手：提示')
+})
+
+test('R1-4: folding tracks fence length, never splits a link, folds intact without a safe break, and closes a truncated fence', () => {
+  const rest = '后续说明。'.repeat(150)
+  // A 4-backtick fence: an inner ``` and a blank line do not end it.
+  const longFence = `示例：\n\`\`\`\`md\n\`\`\`\n\nstill code\n\`\`\`\`\n\n${rest}`
+  const fenced = firstScreen(buildStageCard({ stage: 'completed', botName: 'B', requestId: 'r', promptPreview: 'p', finalAnswer: longFence }))
+  assert.ok(fenced.includes('still code') && fenced.endsWith('````'), fenced)
+
+  // A link straddling the 300-rune cap moves the cut before the link.
+  const prose = '字'.repeat(290)
+  const link = '[很长的链接标签](https://example.com/very/long/path)'
+  const linked = buildStageCard({ stage: 'completed', botName: 'B', requestId: 'r', promptPreview: 'p', finalAnswer: `${prose}${link}${'尾'.repeat(400)}` })
+  assert.equal(firstScreen(linked), `${prose}…`)
+  assert.match(JSON.stringify(panels(linked)[0].elements), /\[很长的链接标签\]\(https:\/\/example\.com\/very\/long\/path\)/)
+
+  // No safe break inside the cap: nothing on the first screen, the whole text folds intact.
+  const unbreakable = `[${'标'.repeat(400)}](https://x.y)${'尾'.repeat(400)}`
+  const intact = buildStageCard({ stage: 'completed', botName: 'B', requestId: 'r', promptPreview: 'p', finalAnswer: unbreakable })
+  assert.equal(firstScreen(intact), '')
+  assert.equal((panels(intact)[0].elements as Node[])[0].content, unbreakable)
+
+  // fitCard cutting into a huge code block closes the fence and keeps the conclusion lead.
+  const huge = `结论：已修复。\n\n\`\`\`ts\n${'const x = "界界界界";\n'.repeat(3000)}\`\`\``
+  const fit = buildStageCard({ stage: 'completed', botName: 'B', requestId: 'r', promptPreview: 'p', finalAnswer: huge })
+  assert.ok(jsonByteLength(fit) <= MAX_CARD_BYTES)
+  assert.equal(firstScreen(fit), '结论：已修复。')
+  const folded = String((panels(fit)[0].elements as Node[])[0].content)
+  assert.equal(folded.split('\n').filter((l) => l.startsWith('```')).length % 2, 0, 'fence closed after truncation')
+  assert.ok(folded.endsWith('\n```'))
+
+  // The decision-card context preview uses the same rules.
+  const code = buildQuestionCard({ record: question({ question: '先看代码：\n```\na\nb\nc\nd\n```' }), botName: 'B' })
+  assert.equal(String(body(code)[0].content), '先看代码：')
+  assert.match(JSON.stringify(panels(code)[0].elements), /```\\na\\nb\\nc\\nd\\n```/)
+})
+
+test('R1-5: quoting an item card keeps its description (inline and folded); only generated footers are dropped', () => {
+  const inline = buildItemCard({ spec: { title: '迁移', status: 'in_progress', description: '保留历史账单' }, botName: 'Rotta' })
+  assert.match(describeMessageContent('interactive', JSON.stringify(inline)), /保留历史账单/)
+  const longDescription = '把 billing_v1 迁到 pg-17，保留历史账单。'.repeat(4)
+  const folded = buildItemCard({ spec: { title: '迁移', status: 'in_progress', description: longDescription }, botName: 'Rotta' })
+  assert.ok(panels(folded).length > 0, 'description is folded')
+  assert.ok(describeMessageContent('interactive', JSON.stringify(folded)).includes(longDescription))
+
+  const legacy = {
+    elements: [
+      { tag: 'markdown', content: '正文' },
+      { tag: 'markdown', content: '<font color="grey">事项卡 · Rotta · 进行中</font>' },
+      { tag: 'markdown', content: '<font color="grey">Rotta · 点一个选项；也可以直接回复文字 · q_8f3a2c</font>' },
+      { tag: 'markdown', content: '<font color="grey">Rotta · 正在处理中 · `req_7c1`</font>' },
+      { tag: 'markdown', content: '<font color="grey">Bot: Rotta · Notify: `ntf_1` · Status: NOTIFY</font>' },
+      { tag: 'markdown', content: '<font color="grey">该请求此前已等待超时，以下是稍后送达的结果</font>' }
+    ]
+  }
+  assert.equal(describeMessageContent('interactive', JSON.stringify(legacy)), '[卡片]\n正文\n<font color="grey">该请求此前已等待超时，以下是稍后送达的结果</font>')
+  const long = buildStageCard({ stage: 'completed', botName: 'B', requestId: 'req_9', promptPreview: 'p', finalAnswer: `结论。\n\n${'细节'.repeat(400)}` })
+  const quoted = describeMessageContent('interactive', JSON.stringify(long))
+  assert.equal(quoted.includes('展开全文'), false, 'panel header chrome is skipped')
+  assert.ok(quoted.includes('细节细节'), 'folded content is kept')
+})
+
+test('R1-6: typo hints need distance < half the Bot name (2-letter names never catch /ls)', () => {
+  const route = (name: string, isDefault = false) => ({ name, webhookUrl: `https://w/${name}`, isDefault })
+  const ctx: GuardContext = {
+    ...GUARD_CTX,
+    defaultRoute: route('OS', true),
+    routes: [route('OS', true), route('abc'), route('anna'), route('Rotta')]
+  }
+  const reply = (text: string) => {
+    const d = evaluateIncomingMessage(dm(text), ctx)
+    return d.action === 'reply_only' ? d.replyText : `dispatch:${d.action === 'dispatch' ? d.targetBot : ''}`
+  }
+  assert.equal(reply('/ls -la'), 'dispatch:OS', '2-letter name: no distance-1 hint')
+  assert.equal(reply('/OX hi'), 'dispatch:OS')
+  assert.match(reply('/abd hi'), /想找 \/abc/, '3 letters: distance 1')
+  assert.equal(reply('/an hi'), 'dispatch:OS', '4 letters: distance 2 is too far')
+  assert.match(reply('/ana hi'), /想找 \/anna/)
+  assert.match(reply('/Rot hi'), /想找 \/Rotta/, '5 letters: distance 2')
 })

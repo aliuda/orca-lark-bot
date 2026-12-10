@@ -11,7 +11,18 @@ import {
   type QuestionRecord
 } from '../types'
 import type { BotTagColor } from '../routes'
-import { botHeaderTag, cardSummary, collapsiblePanel, headline, plainInline, SUMMARY_MAX_RUNES } from './cards'
+import {
+  botHeaderTag,
+  cardSummary,
+  collapsiblePanel,
+  fitCardTexts,
+  headline,
+  jsonByteLength,
+  markdownLead,
+  MAX_CARD_BYTES,
+  plainInline,
+  SUMMARY_MAX_RUNES
+} from './cards'
 import { truncateRunes } from './message-content'
 
 /** Marker + version on every callback value this plugin puts on a card. */
@@ -249,6 +260,21 @@ export interface BuildItemCardParams {
  */
 export function buildItemCard(params: BuildItemCardParams): Record<string, unknown> {
   const { spec } = params
+  // 28 KB budget: free text gives way first (description, question, done-means); links, buttons and
+  // callback values are never edited. Only if the links alone still overflow are the folded extra
+  // links (beyond the first 3) left out.
+  const texts = [spec.description ?? '', spec.question ?? '', spec.doneMeans ?? '']
+  const render = (dropExtraLinks: boolean) => (t: string[]) =>
+    renderItemCard(
+      { ...params, spec: { ...spec, description: t[0] || undefined, question: t[1] || undefined, doneMeans: t[2] || undefined } },
+      dropExtraLinks
+    )
+  const card = fitCardTexts(texts, render(false))
+  return jsonByteLength(card) <= MAX_CARD_BYTES ? card : fitCardTexts(texts, render(true))
+}
+
+function renderItemCard(params: BuildItemCardParams, dropExtraLinks: boolean): Record<string, unknown> {
+  const { spec } = params
   const botName = truncateRunes(params.botName, 64)
   const meta = ITEM_STATUS_META[spec.status]
   const closed = isClosedStatus(spec.status)
@@ -258,13 +284,16 @@ export function buildItemCard(params: BuildItemCardParams): Record<string, unkno
   if (spec.doneMeans && !doneMeansInSubtitle) elements.push({ tag: 'markdown', content: `**完成标准**：${spec.doneMeans}` })
   const links = spec.links ?? []
   const topLinks = links.slice(0, ITEM_VISIBLE_LINKS)
-  const moreLinks = links.slice(ITEM_VISIBLE_LINKS)
+  const moreLinks = dropExtraLinks ? [] : links.slice(ITEM_VISIBLE_LINKS)
   if (topLinks.length > 0) {
     elements.push({ tag: 'markdown', content: `**链接**\n${topLinks.map(linkLine).join('\n')}` })
   }
   const longDescription =
     spec.description && (Array.from(spec.description).length > ITEM_INLINE_DESCRIPTION_RUNES || spec.description.includes('\n'))
   if (spec.description && !longDescription) elements.push(grey(spec.description))
+  if (dropExtraLinks && links.length > ITEM_VISIBLE_LINKS) {
+    elements.push(grey(`其余 ${links.length - ITEM_VISIBLE_LINKS} 个链接过长，卡片放不下`))
+  }
   if (params.pendingAction) {
     elements.push(
       grey(
@@ -344,14 +373,35 @@ export function buildQuestionCard(params: {
   botColor?: BotTagColor
 }): Record<string, unknown> {
   const { record } = params
+  // 28 KB budget: the question text, then option details give way; labels, buttons and callback
+  // values are never edited.
+  const texts = [record.question, ...record.options.map((opt) => opt.detail ?? '')]
+  return fitCardTexts(texts, ([question, ...details]) =>
+    renderQuestionCard({
+      ...params,
+      record: {
+        ...record,
+        question,
+        options: record.options.map((opt, i) => (details[i] ? { ...opt, detail: details[i] } : { label: opt.label }))
+      }
+    })
+  )
+}
+
+function renderQuestionCard(params: { record: QuestionRecord; botName: string; botColor?: BotTagColor }): Record<string, unknown> {
+  const { record } = params
   const botName = truncateRunes(params.botName, 64)
   const elements: Record<string, unknown>[] = []
-  const questionLines = record.question.split('\n')
   const foldQuestion =
-    questionLines.length > ASK_VISIBLE_QUESTION_LINES || Array.from(record.question).length > ASK_VISIBLE_QUESTION_RUNES
+    record.question.split('\n').length > ASK_VISIBLE_QUESTION_LINES ||
+    Array.from(record.question).length > ASK_VISIBLE_QUESTION_RUNES
   if (foldQuestion) {
-    const visible = truncateRunes(questionLines.slice(0, ASK_VISIBLE_QUESTION_LINES).join('\n'), ASK_VISIBLE_QUESTION_RUNES)
-    elements.push({ tag: 'markdown', content: visible })
+    // Same Markdown-safe preview as long answers: never inside a code block or a link.
+    const { lead, cut } = markdownLead(record.question, {
+      leadRunes: ASK_VISIBLE_QUESTION_RUNES,
+      leadLines: ASK_VISIBLE_QUESTION_LINES
+    })
+    if (lead.trim()) elements.push({ tag: 'markdown', content: cut ? `${lead}…` : lead })
     elements.push(
       collapsiblePanel(`完整问题与背景（约 ${Array.from(record.question).length} 字）`, [
         { tag: 'markdown', content: record.question }
@@ -422,7 +472,7 @@ export function buildQuestionCard(params: {
     config: {
       update_multi: true,
       summary: {
-        content: cardSummary(`${answered ? '[已回答]' : '[需要你决定]'} ${truncateRunes(botName, 12)}：`, record.question, '需要你决定')
+        content: cardSummary(`${answered ? '[已回答]' : '[需要你决定]'} ${truncateRunes(botName, 12)}：`, [record.question], '需要你决定')
       }
     },
     header: {

@@ -153,6 +153,13 @@ export interface BridgeEngineOptions {
  */
 export const PROGRESS_PATCH_INTERVAL_MS = 2000
 
+/** `dirty`: a coalesced frame is waiting for the window's flush (cleared by every PATCH sent). */
+interface ProgressThrottle {
+  lastAt: number
+  dirty: boolean
+  timer?: ReturnType<typeof setTimeout>
+}
+
 function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err)
 }
@@ -255,7 +262,9 @@ export class BridgeEngine {
    * flush of the latest coalesced frame. Cleared on every terminal transition and on dispose, so a
    * delayed frame can never overwrite a terminal card.
    */
-  private readonly progressThrottles = new Map<string, { lastAt: number; timer?: ReturnType<typeof setTimeout> }>()
+  private readonly progressThrottles = new Map<string, ProgressThrottle>()
+  /** Set first thing in `dispose()`: no timer may be armed or fire, and no progress PATCH sent, after it. */
+  private disposed = false
   private guardChain: Promise<unknown> = Promise.resolve()
   /** Per-request mutation queues: state transitions + card updates of one request never interleave. */
   private readonly requestChains = new Map<string, Promise<unknown>>()
@@ -309,6 +318,7 @@ export class BridgeEngine {
   }
 
   dispose(): void {
+    this.disposed = true
     for (const timer of this.timers.values()) {
       clearTimeout(timer)
     }
@@ -330,9 +340,10 @@ export class BridgeEngine {
    * the end of the window; it renders whatever progress is latest by then.
    */
   private reserveProgressPatch(requestId: string, at: number): boolean {
+    if (this.disposed) return false
     const state = this.progressThrottles.get(requestId)
     if (!state) {
-      this.progressThrottles.set(requestId, { lastAt: at })
+      this.progressThrottles.set(requestId, { lastAt: at, dirty: false })
       return true
     }
     const wait = state.lastAt + this.progressPatchIntervalMs - at
@@ -340,11 +351,14 @@ export class BridgeEngine {
       if (state.timer) clearTimeout(state.timer)
       state.timer = undefined
       state.lastAt = at
+      state.dirty = false
       return true
     }
+    state.dirty = true
     if (!state.timer) {
       const timer = setTimeout(() => {
         if (state.timer === timer) state.timer = undefined
+        if (this.disposed) return
         void this.flushProgressFrame(requestId, state).catch((err) => {
           this.log(`progress flush failed for ${requestId}: ${errText(err)}`)
         })
@@ -357,15 +371,19 @@ export class BridgeEngine {
   }
 
   /** PATCHes the latest coalesced progress frame, unless the request settled meanwhile. */
-  private async flushProgressFrame(requestId: string, state: { lastAt: number }): Promise<void> {
+  private async flushProgressFrame(requestId: string, state: ProgressThrottle): Promise<void> {
     await this.withRequestLock(requestId, async () => {
       // A terminal transition (or dispose) removed this throttle: its card must stay untouched.
-      if (this.progressThrottles.get(requestId) !== state) return
+      if (this.disposed || this.progressThrottles.get(requestId) !== state) return
+      // Already sent by an earlier flush of this window (a second timer armed while a slow write
+      // straddled expiry): never PATCH the same latest frame twice.
+      if (!state.dirty) return
       const current = this.store.getRequest(requestId)
       if (!current || current.outcome || current.status === 'posted' || !current.progressMessageId) return
       const transport = this.getTransport()
       if (!transport) return
       state.lastAt = this.now()
+      state.dirty = false
       const card = this.buildCard(current, { stage: 'processing', progressHistory: current.progressHistory })
       await transport.patchCard(current.progressMessageId, card).catch((err) => {
         this.log(`patch progress card failed for ${requestId}: ${errText(err)}`)
@@ -383,6 +401,7 @@ export class BridgeEngine {
 
   private scheduleTimeout(requestId: string, delayMs: number): void {
     this.clearTimer(requestId)
+    if (this.disposed) return
     const bounded = Math.max(10, delayMs)
     const timer = setTimeout(() => {
       this.timers.delete(requestId)

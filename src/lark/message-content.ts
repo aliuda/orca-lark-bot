@@ -81,13 +81,21 @@ function extractPostText(parsed: Record<string, unknown>): string {
  */
 export const CARD_MSG_CONTENT_TYPE = 'user_card_content'
 
-/** A whole-string grey footer / meta line (`<font color="grey">…</font>`): metadata, not prose. */
-const GREY_ONLY_RE = /^<font\s+color\s*=\s*["']?gr[ae]y["']?\s*>[\s\S]*<\/font>$/i
+/** Inner text of a whole-string grey line (`<font color="grey">…</font>`), else null. */
+const GREY_ONLY_RE = /^<font\s+color\s*=\s*["']?gr[ae]y["']?\s*>([\s\S]*)<\/font>$/i
+/**
+ * Metadata this plugin writes in grey (current and older card versions): run details / footers
+ * (`Bot: … · Request:` / `Notify:`), `事项卡 · …`, `运行详情`, the Owner-DM source note, and any
+ * line ending in a request / notify / question id. Other grey text (an item description, a late
+ * delivery note) is prose and is kept.
+ */
+const META_FOOTER_RE = /^(?:Bot: [^\n]*·\s*(?:Request|Notify):|事项卡 · |运行详情|来源：白名单群聊)|·\s*`?(?:req|ntf|q)_[\w-]+`?\s*$/
 
 /**
  * Collects human-readable strings (`title` / `text` / `content`) from a card payload, bounded.
- * Buttons (`完成 / 暂缓 / 取消`, option labels), grey meta footers and the `config` block (whose
- * `summary` repeats the header) are skipped; inline `<text_tag>` markup becomes `[Name]`.
+ * Buttons (`完成 / 暂缓 / 取消`, option labels), generated grey metadata footers, panel header chrome
+ * and the `config` block (whose `summary` repeats the header) are skipped; inline `<text_tag>`
+ * markup becomes `[Name]`.
  */
 function extractCardText(parsed: unknown): string {
   const parts: string[] = []
@@ -99,6 +107,11 @@ function extractCardText(parsed: unknown): string {
     }
     if (!isRecord(node)) return
     if (node.tag === 'button') return
+    // Panel headers are chrome (`展开全文（约 N 字）`); their folded elements are content.
+    if (node.tag === 'collapsible_panel') {
+      walk(node.elements, depth + 1)
+      return
+    }
     if (node.tag === 'at') {
       parts.push(atNodeText(node))
       return
@@ -108,7 +121,9 @@ function extractCardText(parsed: unknown): string {
       if (depth === 0 && key === 'config') continue
       if (typeof val === 'string') {
         const text = val.trim()
-        if ((key === 'title' || key === 'text' || key === 'content') && text && !GREY_ONLY_RE.test(text)) {
+        const grey = GREY_ONLY_RE.exec(text)?.[1].trim()
+        const isMeta = grey !== undefined && (!grey || META_FOOTER_RE.test(grey))
+        if ((key === 'title' || key === 'text' || key === 'content') && text && !isMeta) {
           parts.push(text.replace(/<text_tag[^>]*>([\s\S]*?)<\/text_tag>/gi, '[$1]'))
         }
       } else {
