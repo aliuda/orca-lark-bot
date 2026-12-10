@@ -12,14 +12,23 @@ enforces everything a compromised client could otherwise skip:
 * request content: one strict JSON object (no duplicate keys, no NaN), no ``tools`` or
   ``tool_choice``, the exact model, ``system`` equal to the approved rubric, the approved effort and
   exactly one user turn of text blocks;
+* caller authentication: the child is given a fresh random single-use capability per launch (as
+  its ``x-api-key``). It is compared in constant time BEFORE the body is read, and the request is
+  bound to the exact rendered observation and output-token limit of that launch. The capability
+  is consumed atomically before anything is sent upstream, so a second request (a replay, another
+  local process, or a retry) is refused and never spends the provider credential;
+* live authorization: an optional ``authorize`` callback (binding, privacy mode, configuration) is
+  re-evaluated immediately before the body is transmitted;
 * credentials: inbound credential headers are dropped. The Broker injects the Keychain key here,
   so the key never enters the sandbox;
 * upstream identity: the approved name is resolved here, and every non-public address (loopback,
   private, link-local, unspecified, multicast, reserved, IPv4-mapped) is refused, which defeats DNS
   rebinding to local services. TLS uses ``ssl.create_default_context()`` with hostname checking,
   CERT_REQUIRED and TLS 1.2 or later. A sandboxed client cannot weaken any of it;
-* resources: bounded concurrent connections, absolute per-connection deadlines, bounded bodies,
-  an audit ring buffer, and every active socket closed on ``stop()``.
+* resources: capacity is taken BEFORE a worker thread exists (excess connections are refused and
+  closed at once), absolute per-connection deadlines, bounded DNS resolution, bounded bodies, an
+  audit ring buffer, every active socket closed and worker threads joined (bounded) on ``stop()``.
+  Parse errors become fixed denial codes; no traceback with caller-controlled text is ever printed.
 
 The audit keeps only ``(decision, label, upstream_status, bytes_up, bytes_down)``. The label is a
 fixed word (``approved`` / ``other``), never a caller-controlled hostname. No headers, bodies or
@@ -27,6 +36,7 @@ credentials are ever recorded.
 """
 
 import collections
+import hmac
 import http.client
 import ipaddress
 import json
@@ -51,6 +61,8 @@ AUDIT_MAX = 256
 HEADER_DEADLINE_S = 10.0
 CONNECTION_DEADLINE_S = 120.0
 CONNECT_TIMEOUT_S = 10.0
+DNS_TIMEOUT_S = 5.0
+STOP_JOIN_S = 2.0
 
 # Request headers passed upstream (everything else is dropped; credentials are injected).
 FORWARD_REQUEST_HEADERS = {"content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent"}
@@ -125,12 +137,20 @@ def _strict_json(raw: bytes) -> Any:
 class Policy:
     """What one approved run may send (all checked in the trusted process)."""
 
-    def __init__(self, base_url: str, model: str, effort: str, rubric: str) -> None:
+    def __init__(self, base_url: str, model: str, effort: str, rubric: str, expected_text: Optional[str] = None,
+                 max_tokens: Optional[int] = None) -> None:
+        self.base_url = base_url
         self.host, self.port = host_port_from_base_url(base_url)
         self.path = messages_path(base_url)
         self.model = model
         self.effort = effort
         self.rubric = rubric
+        self.expected_text = expected_text
+        self.max_tokens = max_tokens
+
+    def bound(self, expected_text: str, max_tokens: int) -> "Policy":
+        """The policy of ONE launch: the exact rendered observation and output-token limit."""
+        return Policy(self.base_url, self.model, self.effort, self.rubric, expected_text, max_tokens)
 
     def check_body(self, body: Any) -> None:
         if not isinstance(body, dict):
@@ -151,8 +171,15 @@ class Policy:
         content = msgs[0].get("content")
         blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
         if not isinstance(blocks, list) or not blocks or any(
-                not isinstance(b, dict) or b.get("type") != "text" or not isinstance(b.get("text"), str) for b in blocks):
+                not isinstance(b, dict) or b.get("type") != "text" or not isinstance(b.get("text"), str)
+                or not set(b) <= {"type", "text", "cache_control"} for b in blocks):
             raise ForwarderError("body_content")
+        if self.expected_text is not None and (len(blocks) != 1 or blocks[0]["text"] != self.expected_text):
+            raise ForwarderError("body_observation")
+        if self.max_tokens is not None:
+            mt = body.get("max_tokens")
+            if not isinstance(mt, int) or isinstance(mt, bool) or mt != self.max_tokens:
+                raise ForwarderError("body_max_tokens")
 
 
 class _Deadline:
@@ -169,14 +196,21 @@ class _Deadline:
 class TrustedForwarder:
     """Loopback TCP listener; one approved upstream; injected credentials; content-free audit."""
 
-    def __init__(self, policy: Policy, api_key: Callable[[], str], listen_port: int = 0,
+    def __init__(self, policy: Policy, api_key: Callable[[], str], capability: str, listen_port: int = 0,
                  max_connections: int = MAX_CONNECTIONS, connection_deadline_s: float = CONNECTION_DEADLINE_S,
+                 authorize: Optional[Callable[[], bool]] = None,
                  # Test-only (never from broker.json): a resolve map, permission for non-public
                  # test addresses, and a CA file for a local mock TLS endpoint.
                  _resolve_override: Optional[Dict[Tuple[str, int], Tuple[str, int]]] = None,
                  _allow_private: bool = False, _cafile: Optional[str] = None) -> None:
+        if not isinstance(capability, str) or len(capability) < 32:
+            raise ValueError("a per-launch capability of at least 32 characters is required")
         self.policy = policy
         self._api_key = api_key
+        self._capability = capability.encode("ascii")
+        self._spent = False
+        self._authorize = authorize
+        self._threads: Set[threading.Thread] = set()
         self.listen_port = int(listen_port)
         self.connection_deadline_s = connection_deadline_s
         self._slots = threading.BoundedSemaphore(max_connections)
@@ -206,13 +240,45 @@ class TrustedForwarder:
             def handle(self) -> None:  # noqa: D401
                 fwd._handle(self.request)
 
-        class Server(socketserver.ThreadingTCPServer):
+        class Server(socketserver.TCPServer):
             allow_reuse_address = True
-            daemon_threads = True
-            block_on_close = False
+
+            def process_request(self, request: Any, client_address: Any) -> None:
+                # Capacity is taken BEFORE any worker thread exists: excess clients are refused
+                # and closed on the accept thread at once.
+                if fwd._stopped or not fwd._slots.acquire(blocking=False):
+                    fwd._record("deny_busy", "other", 503)
+                    fwd._respond(request, 503)
+                    self.shutdown_request(request)
+                    return
+                t = threading.Thread(target=self._work, args=(request, client_address), daemon=True)
+                with fwd._lock:
+                    fwd._threads.add(t)
+                try:
+                    t.start()
+                except RuntimeError:
+                    with fwd._lock:
+                        fwd._threads.discard(t)
+                    fwd._slots.release()
+                    self.shutdown_request(request)
+
+            def _work(self, request: Any, client_address: Any) -> None:
+                try:
+                    self.finish_request(request, client_address)
+                except Exception:  # noqa: BLE001 - never print a traceback with caller-controlled text
+                    fwd._record("deny_internal", "other", 500)
+                finally:
+                    fwd._slots.release()
+                    self.shutdown_request(request)
+                    with fwd._lock:
+                        fwd._threads.discard(threading.current_thread())
+
+            def handle_error(self, request: Any, client_address: Any) -> None:
+                return  # the default prints a traceback to stderr (LaunchAgent log): suppressed
 
         self._server = Server(("127.0.0.1", self.listen_port), Handler)
-        threading.Thread(target=self._server.serve_forever, name="triage-forwarder", daemon=True).start()
+        threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.1}, name="triage-forwarder",
+                         daemon=True).start()
         return self._server.server_address  # type: ignore[return-value]
 
     @property
@@ -221,6 +287,7 @@ class TrustedForwarder:
         return self._server.server_address  # type: ignore[return-value]
 
     def stop(self) -> None:
+        """Bounded: stops accepting, closes every live socket, joins workers for at most STOP_JOIN_S."""
         self._stopped = True
         if self._server is not None:
             self._server.shutdown()
@@ -229,6 +296,7 @@ class TrustedForwarder:
         with self._lock:
             active = list(self._active)
             self._active.clear()
+            threads = list(self._threads)
         for s in active:
             try:
                 s.shutdown(socket.SHUT_RDWR)
@@ -238,6 +306,9 @@ class TrustedForwarder:
                 s.close()
             except OSError:
                 pass
+        until = time.monotonic() + STOP_JOIN_S
+        for t in threads:
+            t.join(max(0.0, until - time.monotonic()))
 
     def __enter__(self) -> "TrustedForwarder":
         self.start()
@@ -258,31 +329,43 @@ class TrustedForwarder:
 
     # -- request handling ----------------------------------------------------------------------
     def _respond(self, client: socket.socket, status: int) -> None:
-        reason = {403: "Forbidden", 400: "Bad Request", 502: "Bad Gateway", 503: "Service Unavailable",
-                  504: "Gateway Timeout", 413: "Payload Too Large"}.get(status, "Error")
+        reason = {401: "Unauthorized", 403: "Forbidden", 400: "Bad Request", 502: "Bad Gateway", 503: "Service Unavailable",
+                  504: "Gateway Timeout", 413: "Payload Too Large", 500: "Internal Error"}.get(status, "Error")
         try:
             client.settimeout(2.0)
             client.sendall(b"HTTP/1.1 %d %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" % (status, reason.encode()))
         except OSError:
             pass
 
+    def _check_capability(self, headers: Dict[str, str]) -> None:
+        given = headers.get("x-api-key", "").encode("ascii", "replace")
+        if not hmac.compare_digest(given, self._capability):
+            raise ForwarderError("capability", 401)
+
+    def _consume(self) -> None:
+        """Single use, atomically, BEFORE the credential is injected or anything is sent."""
+        with self._lock:
+            if self._spent:
+                raise ForwarderError("capability_spent")
+            self._spent = True
+
     def _handle(self, client: socket.socket) -> None:
-        if not self._slots.acquire(blocking=False):
-            self._record("deny_busy", "other")
-            self._respond(client, 503)
-            return
         try:
             self._track(client)
             deadline = _Deadline(self.connection_deadline_s)
             try:
                 head, rest = self._read_head(client, deadline)
                 headers, length = self._parse_request(head)
+                self._check_capability(headers)  # unauthenticated callers never get their body read
                 body_raw = self._read_body(client, rest, length, deadline)
                 try:
                     body = _strict_json(body_raw)
                 except (ValueError, UnicodeDecodeError, RecursionError):
                     raise ForwarderError("body_json")
                 self.policy.check_body(body)
+                self._consume()
+                if self._authorize is not None and not self._authorize():
+                    raise ForwarderError("withdrawn")
                 self._forward(client, headers, body_raw, deadline)
             except ForwarderError as exc:
                 self._record("deny_" + exc.kind, "approved" if exc.kind.startswith(("body_", "upstream_", "deadline")) else "other",
@@ -294,9 +377,11 @@ class TrustedForwarder:
                 self._respond(client, 408)
             except OSError:
                 self._record("client_error", "other")
+            except Exception:  # noqa: BLE001 - fixed denial, never a traceback with request text
+                self._record("deny_internal", "other", 500)
+                self._respond(client, 500)
         finally:
             self._untrack(client)
-            self._slots.release()
 
     def _read_head(self, client: socket.socket, deadline: _Deadline) -> Tuple[bytes, bytes]:
         buf = b""
@@ -321,10 +406,15 @@ class TrustedForwarder:
         if len(parts) != 3 or parts[0] != b"POST" or parts[2] != b"HTTP/1.1":
             raise ForwarderError("method")
         target = parts[1].decode("ascii", "strict") if parts[1].isascii() else ""
-        u = urlsplit(target)
-        if (u.scheme != "http" or (u.hostname or "") != self.policy.host or u.port not in (None, 80)
+        try:
+            u = urlsplit(target)
+            port = u.port  # raises ValueError on a malformed authority (caller text): fixed denial
+            hostname = u.hostname or ""
+        except ValueError:
+            raise ForwarderError("target")
+        if (u.scheme != "http" or hostname != self.policy.host or port not in (None, 80)
                 or u.username or u.password or u.query or u.fragment or u.path != self.policy.path
-                or target != "http://%s%s%s" % (self.policy.host, ":80" if u.port == 80 else "", self.policy.path)):
+                or target != "http://%s%s%s" % (self.policy.host, ":80" if port == 80 else "", self.policy.path)):
             raise ForwarderError("target")
         headers: Dict[str, str] = {}
         if len(lines) - 1 > MAX_HEADERS:
@@ -363,15 +453,29 @@ class TrustedForwarder:
             body += chunk
         return body
 
-    def _resolve(self) -> Tuple[str, int]:
+    def _getaddrinfo(self, deadline: _Deadline) -> List[Any]:
+        """Name resolution bounded by DNS_TIMEOUT_S and the connection deadline (getaddrinfo itself
+        has no timeout, so it runs on a daemon thread that is abandoned on expiry)."""
+        box: Dict[str, Any] = {}
+
+        def work() -> None:
+            try:
+                box["infos"] = socket.getaddrinfo(self.policy.host, self.policy.port, type=socket.SOCK_STREAM)
+            except Exception:  # noqa: BLE001 - OSError, UnicodeError (IDNA): never a thread traceback
+                box["error"] = True
+        t = threading.Thread(target=work, name="triage-forwarder-dns", daemon=True)
+        t.start()
+        t.join(min(DNS_TIMEOUT_S, deadline.left()))
+        if t.is_alive() or "infos" not in box:
+            raise ForwarderError("upstream_dns", 502)
+        return box["infos"]
+
+    def _resolve(self, deadline: _Deadline) -> Tuple[str, int]:
         target = self._resolve_override.get((self.policy.host, self.policy.port))
         if target is not None:
             addr, port = target
         else:
-            try:
-                infos = socket.getaddrinfo(self.policy.host, self.policy.port, type=socket.SOCK_STREAM)
-            except OSError:
-                raise ForwarderError("upstream_dns", 502)
+            infos = self._getaddrinfo(deadline)
             addrs = [i[4][0] for i in infos]
             if not addrs:
                 raise ForwarderError("upstream_dns", 502)
@@ -391,7 +495,7 @@ class TrustedForwarder:
         return ctx
 
     def _forward(self, client: socket.socket, headers: Dict[str, str], body: bytes, deadline: _Deadline) -> None:
-        addr, port = self._resolve()
+        addr, port = self._resolve(deadline)
         try:
             raw = socket.create_connection((addr, port), timeout=min(CONNECT_TIMEOUT_S, deadline.left()))
         except OSError:

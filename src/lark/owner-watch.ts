@@ -22,7 +22,7 @@ import type { OwnerPairingState, WatchStatusSnapshot, WatchTextMode } from '../t
 export type { WatchTextMode }
 import { describeMessageContent, replaceMentionKeys, truncateRunes } from './message-content'
 import { fetchWatchWindow, itemText, type WatchContextScope } from './message-context'
-import type { LarkHistoryContainer, LarkIncomingMessage, LarkMessageItem, LarkTransport } from './types'
+import type { LarkHistoryContainer, LarkIncomingMessage, LarkMention, LarkMessageItem, LarkTransport } from './types'
 
 // ---------------------------------------------------------------------------------------------
 // Limits
@@ -738,11 +738,48 @@ export interface WatchEventOrigin {
 
 export type WatchStatus = WatchStatusSnapshot
 
-/** A bounded reference retained before the ACK. Expansion and sanitization happen after it. */
+/** The message fields a trigger needs after the ACK (never the whole incoming message). */
+interface TriggerBody {
+  /** Normalized text; always '' in metadata_only (never retained there). */
+  readonly text: string
+  readonly rawContent: string
+  readonly mentions: LarkMention[]
+}
+
+/**
+ * A bounded projection retained before the ACK. Expansion and sanitization happen after it.
+ * `bytes` charges every retained field conservatively (3 bytes per UTF-16 unit, computed from
+ * `.length` only). In metadata_only the body is dropped by deferred compaction, keeping only
+ * `broadcast`, and `bytes` shrinks to the remaining fields.
+ */
 interface BufferedTrigger {
-  readonly msg: LarkIncomingMessage
-  readonly bytes: number
+  readonly messageId: string
+  readonly createTimeMs: number
+  readonly senderOpenId: string
+  readonly messageType: string
+  body: TriggerBody | null
+  broadcast: boolean | null
+  bytes: number
   readonly chars: number
+}
+
+/** Fixed per-record overhead charged for a trigger and for each retained mention. */
+const TRIGGER_BASE_BYTES = 256
+const MENTION_BASE_BYTES = 64
+
+/** Conservative UTF-8 upper bound in O(1): a UTF-16 unit never encodes to more than 3 bytes. */
+function bound(s: string | undefined): number {
+  return (s?.length ?? 0) * 3
+}
+
+function headBytes(t: Pick<BufferedTrigger, 'messageId' | 'senderOpenId' | 'messageType'>): number {
+  return TRIGGER_BASE_BYTES + bound(t.messageId) + bound(t.senderOpenId) + bound(t.messageType)
+}
+
+function bodyBytes(body: TriggerBody): number {
+  let n = bound(body.text) + bound(body.rawContent)
+  for (const m of body.mentions) n += MENTION_BASE_BYTES + bound(m.key) + bound(m.openId) + bound(m.name)
+  return n
 }
 
 interface Batch {
@@ -793,8 +830,13 @@ export interface OwnerMentionWatchOptions {
   log?: (msg: string) => void
   /** Defaults to {@link defaultProtectedDirs}; tests pass temporary stand-ins. */
   protectedDirs?: readonly string[]
+  /**
+   * Binding-descriptor writes of the instance this one replaces (including its deactivation of a
+   * previous inbox root). This instance publishes nothing before they have settled.
+   */
+  predecessor?: Promise<void>
   /** Test seams only. */
-  testHooks?: { afterStage?: () => Promise<void> }
+  testHooks?: { afterStage?: () => Promise<void>; afterPrepare?: () => Promise<void> }
 }
 
 /** `(chat_id, thread_id | root_id | main)`. */
@@ -838,7 +880,7 @@ export class OwnerMentionWatch {
   private readonly onEpochNeeded?: () => void
   private readonly log: (msg: string) => void
   private readonly protectedDirs: readonly string[]
-  private readonly testHooks: { afterStage?: () => Promise<void> }
+  private readonly testHooks: { afterStage?: () => Promise<void>; afterPrepare?: () => Promise<void> }
   /** Plugin start generation of this instance (part of `gen`). */
   private readonly instanceId = randomUUID()
 
@@ -849,6 +891,7 @@ export class OwnerMentionWatch {
   private readonly dedupe = new Map<string, number>()
   /** UTF-8 bytes retained by pending AND in-flight batches. */
   private retainedBytes = 0
+  private compactTimer: unknown = null
   private disposed = false
   private readonly status: WatchStatus
   private readonly running = new Set<Promise<void>>()
@@ -877,6 +920,7 @@ export class OwnerMentionWatch {
     this.log = options.log ?? (() => undefined)
     this.protectedDirs = options.protectedDirs ?? defaultProtectedDirs()
     this.testHooks = options.testHooks ?? {}
+    if (options.predecessor) this.bindingChain = options.predecessor.catch(() => undefined)
     this.status = {
       enabled: this.watchSet.size > 0 && !this.configError,
       watchedChats: this.watchSet.size,
@@ -900,6 +944,15 @@ export class OwnerMentionWatch {
       config.inboxRoot === this.config.inboxRoot &&
       config.watchChatIdsRaw === this.config.watchChatIdsRaw
     )
+  }
+
+  get inboxRoot(): string {
+    return this.config.inboxRoot
+  }
+
+  /** Resolves once every binding-descriptor write queued so far (incl. a revocation) settled. */
+  bindingSettled(): Promise<void> {
+    return this.bindingChain
   }
 
   getStatus(): WatchStatus {
@@ -964,7 +1017,6 @@ export class OwnerMentionWatch {
   syncBinding(options: { active?: boolean } = {}): void {
     if (this.configError) return
     const active = options.active ?? !this.disposed
-    if (!active && !this.prepared) return
     if (active && this.disposed) return
     const d = this.bindingDescriptor(active)
     const key = JSON.stringify({ ...d, updated_at_ms: 0 })
@@ -972,8 +1024,10 @@ export class OwnerMentionWatch {
     this.lastBindingKey = key
     this.bindingChain = this.bindingChain
       .then(async () => {
-        const paths = active ? await this.preparedPaths() : this.prepared
-        if (!paths || !(await pathsIntact(paths))) throw new WatchPathError('root_changed')
+        // A revocation also reaches a root this instance never prepared (an earlier run may have
+        // left an active descriptor there); the same physical-root checks apply before any write.
+        const paths = this.prepared && (await pathsIntact(this.prepared)) ? this.prepared : await this.preparedPaths()
+        if (!(await pathsIntact(paths))) throw new WatchPathError('root_changed')
         await writeBindingDescriptor(paths.root, d)
       })
       .catch((err: unknown) => {
@@ -992,6 +1046,8 @@ export class OwnerMentionWatch {
     for (const entry of this.entries.values()) this.abortEntry(entry)
     this.entries.clear()
     this.retainedBytes = 0
+    if (this.compactTimer !== null) this.clock.clearTimeout(this.compactTimer)
+    this.compactTimer = null
     this.status.enabled = false
     if (options.revoke) this.syncBinding({ active: false })
   }
@@ -1093,6 +1149,23 @@ export class OwnerMentionWatch {
 
   private enqueue(msg: LarkIncomingMessage, gen: string, now: number): void {
     const key = watchKey(msg)
+    // Bounded projection, charged in O(1) per field; metadata_only never retains message text.
+    const full = this.config.textMode === 'full'
+    const body: TriggerBody = { text: full ? msg.text : '', rawContent: msg.rawContent, mentions: msg.mentions }
+    const head = { messageId: msg.messageId, senderOpenId: msg.senderOpenId, messageType: msg.messageType }
+    const trigger: BufferedTrigger = {
+      ...head,
+      createTimeMs: msg.createTimeMs,
+      body,
+      broadcast: null,
+      bytes: headBytes(head) + bodyBytes(body),
+      chars: full ? (msg.text || msg.rawContent).length : 0
+    }
+    // A single item larger than the whole budget is rejected BEFORE anything else is evicted.
+    if (trigger.bytes > WATCH_LIMITS.maxPendingBytes) {
+      this.drop('oversize')
+      return
+    }
     let entry = this.entries.get(key)
     // Enqueue fence: an entry from another generation is aborted and replaced (new entryId).
     if (entry && entry.gen !== gen) {
@@ -1102,13 +1175,6 @@ export class OwnerMentionWatch {
     if (!entry) {
       entry = { entryId: randomUUID(), gen, key, pending: null, inflight: null, abort: null, timer: null, timerAt: 0 }
       this.entries.set(key, entry)
-    }
-    // Native byte counts, no allocation; metadata_only never retains message text.
-    const full = this.config.textMode === 'full'
-    const trigger: BufferedTrigger = {
-      msg,
-      bytes: 256 + (full ? Buffer.byteLength(msg.text, 'utf8') : 0) + Buffer.byteLength(msg.rawContent, 'utf8'),
-      chars: full ? (msg.text || msg.rawContent).length : 0
     }
     if (!entry.pending) {
       entry.pending = {
@@ -1139,8 +1205,34 @@ export class OwnerMentionWatch {
       p.overflow++
       this.drop('overflow')
     }
-    this.enforceGlobalCaps(entry)
-    if (this.entries.get(key) === entry) this.schedule(entry, now)
+    this.enforceGlobalCaps()
+    if (this.entries.get(key) === entry) {
+      this.schedule(entry, now)
+      if (!full) this.scheduleCompaction()
+    }
+  }
+
+  /** Post-ACK (deferred) metadata_only compaction: keep `broadcast`, drop the body. */
+  private scheduleCompaction(): void {
+    if (this.compactTimer !== null) return
+    this.compactTimer = this.clock.setTimeout(() => {
+      this.compactTimer = null
+      if (this.disposed) return
+      for (const entry of this.entries.values()) if (entry.pending) this.compact(entry.pending)
+    }, 0)
+  }
+
+  private compact(p: PendingBatch): void {
+    if (this.config.textMode === 'full') return
+    for (const t of p.triggers) {
+      if (!t.body) continue
+      t.broadcast = detectBroadcast({ mentions: t.body.mentions, messageType: t.messageType, rawContent: t.body.rawContent })
+      t.body = null
+      const bytes = headBytes(t)
+      p.bytes -= t.bytes - bytes
+      this.retainedBytes -= t.bytes - bytes
+      t.bytes = bytes
+    }
   }
 
   private entryAge(e: Entry): number {
@@ -1148,19 +1240,16 @@ export class OwnerMentionWatch {
   }
 
   /**
-   * Design §1.1 global caps: at most 50 keys and 200 KB (UTF-8) retained. The OLDEST entry is
-   * evicted: aborted first (its in-flight publish is fenced), then cleared; counted as overflow.
+   * Design §1.1 global caps: at most 50 keys and 200 KB retained. The OLDEST entry (the one just
+   * appended to included) is evicted: aborted first (its in-flight publish is fenced), then
+   * cleared; counted as overflow. A single over-budget item never gets here (rejected earlier).
    */
-  private enforceGlobalCaps(keep: Entry): void {
+  private enforceGlobalCaps(): void {
     while (this.entries.size > WATCH_LIMITS.maxPendingKeys || this.retainedBytes > WATCH_LIMITS.maxPendingBytes) {
       let victim: Entry | undefined
-      for (const e of this.entries.values()) {
-        if (e === keep) continue
-        if (!victim || this.entryAge(e) < this.entryAge(victim)) victim = e
-      }
-      // Nothing else to evict: the new entry alone exceeds the budget.
-      this.evict(victim ?? keep, 'overflow')
+      for (const e of this.entries.values()) if (!victim || this.entryAge(e) < this.entryAge(victim)) victim = e
       if (!victim) break
+      this.evict(victim, 'overflow')
     }
   }
 
@@ -1235,7 +1324,8 @@ export class OwnerMentionWatch {
       this.skip('rate_wait')
       return this.setTimer(entry, this.detachRing[0] + WATCH_LIMITS.rollingWindowMs, now)
     }
-    // Synchronous immutable detach (the retained bytes move with it).
+    // Synchronous immutable detach (the retained bytes move with it); this runs post-ACK.
+    this.compact(p)
     const batch: Batch = Object.freeze({
       gen: p.gen,
       key: entry.key,
@@ -1318,6 +1408,7 @@ export class OwnerMentionWatch {
     // A batch revoked before its timer fired never starts a history read.
     if (!this.fenceOk(entry, batch, signal)) return this.lose(batch, 'fenced')
     const paths = await this.preparedPaths()
+    if (this.testHooks.afterPrepare) await this.testHooks.afterPrepare()
     const owner = this.getOwnerState()
     const ownerOpenId = owner.ownerOpenId ?? ''
     const container: LarkHistoryContainer = batch.threadId
@@ -1338,10 +1429,13 @@ export class OwnerMentionWatch {
         degraded = 'no_transport'
         contextGap = true
       } else {
+        // Re-checked IMMEDIATELY before history I/O: an unpair or epoch change during the
+        // asynchronous path preparation must not start a Feishu history read.
+        if (!this.fenceOk(entry, batch, signal)) return this.lose(batch, 'fenced')
         const window = await fetchWatchWindow({
           transport,
           container,
-          triggers: batch.triggers.map((t) => t.msg.messageId),
+          triggers: batch.triggers.map((t) => t.messageId),
           rootId: batch.rootId,
           limit: WATCH_LIMITS.contextLimit,
           timeoutMs: WATCH_LIMITS.historyTimeoutMs,
@@ -1359,18 +1453,20 @@ export class OwnerMentionWatch {
     }
     if (!this.fenceOk(entry, batch, signal)) return this.lose(batch, 'fenced')
     const timeCounts = new Map<number, number>()
-    for (const t of batch.triggers) timeCounts.set(t.msg.createTimeMs, (timeCounts.get(t.msg.createTimeMs) ?? 0) + 1)
+    for (const t of batch.triggers) timeCounts.set(t.createTimeMs, (timeCounts.get(t.createTimeMs) ?? 0) + 1)
     for (const c of contextItems) timeCounts.set(c.createTimeMs, (timeCounts.get(c.createTimeMs) ?? 0) + 1)
     const tie = (ms: number): { tie?: true } => ((timeCounts.get(ms) ?? 0) > 1 ? { tie: true } : {})
     // Post-ACK: mention expansion, rich-post traversal and sanitization happen only here.
-    const triggers: WatchTriggerRecord[] = batch.triggers.map(({ msg }) => ({
-      message_id: msg.messageId,
-      create_time_ms: msg.createTimeMs,
-      sender_label: labels.label(msg.senderOpenId, 'user'),
-      msg_type: msg.messageType,
-      text: full ? sanitizeWatchText(truncateRunes(triggerText(msg), WATCH_LIMITS.maxCharsPerKey)) : '',
-      broadcast_also: detectBroadcast(msg),
-      ...tie(msg.createTimeMs)
+    const triggers: WatchTriggerRecord[] = batch.triggers.map((t) => ({
+      message_id: t.messageId,
+      create_time_ms: t.createTimeMs,
+      sender_label: labels.label(t.senderOpenId, 'user'),
+      msg_type: t.messageType,
+      text: full && t.body ? sanitizeWatchText(truncateRunes(triggerText(t.messageType, t.body), WATCH_LIMITS.maxCharsPerKey)) : '',
+      broadcast_also:
+        t.broadcast ??
+        (t.body ? detectBroadcast({ mentions: t.body.mentions, messageType: t.messageType, rawContent: t.body.rawContent }) : false),
+      ...tie(t.createTimeMs)
     }))
     const context: WatchContextRecord[] = contextItems.map((item) => ({
       message_id: item.messageId,
@@ -1457,9 +1553,9 @@ export class OwnerMentionWatch {
   }
 }
 
-function triggerText(msg: LarkIncomingMessage): string {
-  const text = msg.text || describeMessageContent(msg.messageType, msg.rawContent)
-  return replaceMentionKeys(text, msg.mentions)
+function triggerText(messageType: string, body: TriggerBody): string {
+  const text = body.text || describeMessageContent(messageType, body.rawContent)
+  return replaceMentionKeys(text, body.mentions)
 }
 
 /** Display labels without any open_id: Owner, Bot, cached member names, else stable `User N`. */

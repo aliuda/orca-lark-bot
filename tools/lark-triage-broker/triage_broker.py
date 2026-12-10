@@ -15,9 +15,11 @@ classification time and handed only to the Broker's own trusted forwarder (never
 import argparse
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import random
+import re
 import shlex
 import shutil
 import sqlite3
@@ -199,7 +201,14 @@ def load_config(paths: Paths) -> Dict[str, Any]:
     merged.update({k: v for k, v in cfg.items() if k in DEFAULT_CONFIG})
     if merged.get("role") != "shadow" or merged.get("notify") != "off":
         raise SystemExit("broker.json: P0.1 requires role=shadow and notify=off")
+    limits = merged.get("limits")
+    if not isinstance(limits, dict) or not all(_positive_int(limits.get(k)) for k in ("hourly_launch_cap", "daily_launch_cap")):
+        raise SystemExit("broker.json: launch caps must be positive integers")
     return merged
+
+
+def _positive_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
 
 
 class Log:
@@ -216,6 +225,8 @@ class Log:
                 rec[k] = v
         line = json.dumps(rec, sort_keys=True)
         try:
+            if not stat.S_ISDIR(os.lstat(os.path.dirname(self.path)).st_mode):
+                raise OSError(errno.ENOTDIR, "logs is not a real directory")  # never log through a link
             if os.path.exists(self.path) and os.path.getsize(self.path) > LOG_MAX_BYTES:
                 for i in range(LOG_KEEP - 1, 0, -1):
                     src = "%s.%d" % (self.path, i)
@@ -266,6 +277,8 @@ def configure_dsh(root: str, base_url: str, model: str, effort: str, service: st
         dc.validate_keychain_ids(service, account)
     except ValueError as exc:
         raise SystemExit(str(exc))
+    if not (_positive_int(daily_cap) and _positive_int(hourly_cap)):
+        raise SystemExit("launch caps must be positive integers (stop the LaunchAgent to pause)")
     cfg = load_config(paths)
     cfg["backend"] = "dsh"
     cfg["dsh"] = {"base_url": base_url, "model": model, "effort": effort, "keychain_service": service,
@@ -319,6 +332,28 @@ def read_binding(path: str) -> Optional[Dict[str, Any]]:
 # The Broker
 # ---------------------------------------------------------------------------------------------
 
+QUARANTINE_NAME_RE = re.compile(r"^[0-9]{1,16}-[0-9a-f]{8}-[^/\x00]{1,80}$")
+
+
+def _remove_at(dir_fd: int, name: str, st: os.stat_result, depth: int = 0) -> None:
+    """Descriptor-relative, no-follow removal of one quarantine entry (directories recursively)."""
+    if not stat.S_ISDIR(st.st_mode):
+        os.unlink(name, dir_fd=dir_fd)  # a link is removed itself, never followed
+        return
+    if depth > 32:
+        raise OSError(errno.ELOOP, "quarantine tree too deep")
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        cst = os.fstat(fd)
+        if (cst.st_dev, cst.st_ino) != (st.st_dev, st.st_ino):
+            raise OSError(errno.EXDEV, "entry changed during removal")
+        for child in os.listdir(fd):
+            _remove_at(fd, child, os.stat(child, dir_fd=fd, follow_symlinks=False), depth + 1)
+    finally:
+        os.close(fd)
+    os.rmdir(name, dir_fd=dir_fd)
+
+
 class Stuck:
     def __init__(self, since: float) -> None:
         self.attempts = 0
@@ -344,7 +379,13 @@ class Broker:
                  unlink: Callable[[str], None] = os.unlink, rename: Callable[[str, str], None] = os.rename,
                  echo: bool = False, auto_probe: bool = True) -> None:
         self.paths = Paths(root)
-        self.tree = tree_ids(self.paths)
+        # A bad tree at startup is NOT fatal: the drain backs off drain-wide until it verifies.
+        self.tree: Optional[Dict[str, Tuple[int, int]]] = None
+        self.tree_backoff: Optional[Stuck] = None
+        try:
+            self.tree = tree_ids(self.paths)
+        except (OSError, SystemExit):
+            self.tree = None
         self.auto_probe = auto_probe
         self.now = now
         self.sleep = sleep
@@ -352,6 +393,7 @@ class Broker:
         self.rename = rename
         self.log = Log(self.paths, echo)
         self.config = load_config(self.paths)
+        self.config_ok = True
         self.conn = broker_db.connect(self.paths.db)
         self.context = launch_context()
         self.stuck: Dict[str, Stuck] = {}
@@ -360,8 +402,15 @@ class Broker:
         self.stats: Dict[str, int] = {}
         self.sleeps: List[float] = []
         self.blocked_until_ms: Optional[int] = None
-        # Callers hold the instance lock (main): reap anything a dead Broker left behind.
+        self.recovered = False
+        if self.tree is not None:
+            self.recover()
+
+    def recover(self) -> None:
+        """Callers hold the instance lock (main): reap anything a dead Broker left behind. Runs
+        only on a verified tree (never through a swapped run directory)."""
         recovered = dc.recover_orphans(self.paths.run)
+        self.recovered = True
         if any(recovered.values()):
             self.log("run_root_recovery", **recovered)
 
@@ -399,10 +448,12 @@ class Broker:
     def model_enabled(self) -> bool:
         return self.config.get("backend") == "dsh"
 
-    def approval_identity(self, rubric: Optional[str] = None) -> Tuple[str, Dict[str, Any]]:
+    def approval_identity(self, rubric: Optional[str] = None, config: Optional[Dict[str, Any]] = None
+                          ) -> Tuple[str, Dict[str, Any]]:
         """FRESH fingerprint (never cached): install snapshot, route, credential reference, the
-        generated policy, the rubric and the Broker's own code. Same paths as the classifier."""
-        cfg = self.config["dsh"]
+        generated policy, the rubric and the Broker's own code, all from ONE config snapshot (the
+        same one the classifier is built from). Same paths as the classifier."""
+        cfg = (config or self.config)["dsh"]
         node, dsh_root = cfg.get("node", dc.DEFAULT_NODE), cfg.get("dsh_root", dc.DEFAULT_DSH_ROOT)
         snap = dc.install_snapshot(node, dsh_root)
         policy = dc.build_sbpl(dc.POLICY_TEMPLATE_ROOT, 1, node, dsh_root, self.deny_paths(), check_root=False)
@@ -410,11 +461,24 @@ class Broker:
                             (cfg["keychain_service"], cfg["keychain_account"]), policy)
         return fp, snap
 
+    def reload_config(self) -> Optional[Dict[str, Any]]:
+        """One validated effective snapshot of broker.json (re-read for every launch); None if invalid."""
+        try:
+            cfg = load_config(self.paths)
+        except SystemExit:
+            self.bump("config_invalid")
+            self.config_ok = False
+            return None
+        self.config = cfg
+        self.config_ok = True
+        return cfg
+
     def current_fingerprint(self) -> Optional[str]:
-        if not self.config.get("dsh"):
+        cfg = self.reload_config()
+        if not cfg or not cfg.get("dsh"):
             return None
         try:
-            return self.approval_identity()[0]
+            return self.approval_identity(config=cfg)[0]
         except (OSError, ValueError, KeyError, dc.ClassifierError):
             return None
 
@@ -461,9 +525,12 @@ class Broker:
     # -- inbox ---------------------------------------------------------------------------------
     def tree_intact(self) -> bool:
         try:
-            return tree_ids(self.paths) == self.tree
+            ids = tree_ids(self.paths)
         except (OSError, SystemExit):
             return False
+        if self.tree is None:
+            self.tree = ids  # first verified baseline (startup found it invalid)
+        return ids == self.tree
 
     def reject(self, leaf: str, path: str, reason: str) -> bool:
         name = os.path.basename(path)
@@ -490,8 +557,17 @@ class Broker:
         self.write_health_file()
 
     def write_health_file(self) -> None:
+        try:
+            st = os.lstat(self.paths.root)
+        except OSError:
+            return
+        if not stat.S_ISDIR(st.st_mode) or (self.tree is not None and (st.st_dev, st.st_ino) != self.tree[self.paths.root]):
+            return  # never write through a swapped root
         oldest = min((s.since for s in self.stuck.values()), default=None)
+        tb_ = self.tree_backoff
         doc = {"inbox_stuck": {"count": len(self.stuck), "oldest_since_ms": int(oldest * 1000) if oldest else None},
+               "tree": {"verified": tb_ is None, "failures": tb_.attempts if tb_ else 0,
+                        "next_retry_ms": int(tb_.next_retry * 1000) if tb_ else None},
                "updated_ms": self.now_ms()}
         try:
             atomic_write(self.paths.health, json.dumps(doc) + "\n")
@@ -599,11 +675,9 @@ class Broker:
     def scan(self) -> int:
         seen = 0
         if not self.tree_intact():
-            # A leaf was swapped (link / different directory): touch nothing, back off.
-            self.log("tree_changed")
-            self.mark_stuck("tree")
+            # A leaf was swapped (link / different directory): touch nothing, back off drain-wide.
+            self.tree_failed()
             return 0
-        self.stuck.pop("tree", None)
         for leaf in LEAVES:
             key = "leaf:" + leaf
             st = self.stuck.get(key)
@@ -627,7 +701,7 @@ class Broker:
                     self.mark_stuck(os.path.join(self.paths.inbox[leaf], name))
         # Reconcile: an operator may have removed a stuck file between scans.
         for key in list(self.stuck):
-            if key != "tree" and not key.startswith("leaf:") and not os.path.lexists(key):
+            if not key.startswith("leaf:") and not os.path.lexists(key):
                 self.stuck.pop(key, None)
         return seen
 
@@ -655,25 +729,52 @@ class Broker:
             k = n
         return max(k, 1)
 
+    def isolate_unrenderable(self, items: List[Dict[str, Any]], token: str) -> List[Dict[str, Any]]:
+        """Renders each observation ALONE first: one that cannot be rendered is charged its own
+        retry (per observation) and dropped from the group, so it never fails valid neighbours."""
+        good = []
+        for item in items:
+            try:
+                dc.render_observation([item["payload"]], item["expected"])
+            except Exception as exc:  # noqa: BLE001 - any render failure is this observation's own
+                self.log("render_failed", kind=type(exc).__name__)
+                self._release([item["obs_id"]], token)
+                continue
+            good.append(item)
+        return good
+
+    def launch_gate(self, scope: str, config: Dict[str, Any]) -> bool:
+        """True only while the plugin's binding still authorizes FULL text for exactly this scope and
+        broker.json is still the exact snapshot this launch was approved and built from. Checked
+        after the identity check and again by the trusted forwarder immediately before it sends
+        the body upstream (file reads only: safe from the forwarder thread)."""
+        b = read_binding(self.paths.binding)
+        if b is None or broker_db.current_scope_of(b) != scope or b.get("watch_text_mode") != "full":
+            return False
+        try:
+            return load_config(self.paths) == config
+        except SystemExit:
+            return False
+
     def classify_ready(self, max_groups: int = 50) -> None:
-        if not self.model_enabled():
-            return
-        scope = self.reconcile()
-        cfg = self.config.get("dsh")
-        if scope is None or not cfg:
-            return
-        if self.blocked_until_ms is not None and self.now_ms() < self.blocked_until_ms:
-            return
-        h0 = broker_db.health(self.conn)
-        if h0.get("status") != "green":
-            return
-        if h0.get("context") != self.context:
-            # Approved in another launch context (e.g. the LaunchAgent): this process sends nothing
-            # and leaves the work admitted for the approved context, without revoking its approval.
-            self.bump("context_unapproved")
-            return
-        limits = self.config.get("limits", {})
         for _ in range(max_groups):
+            config = self.reload_config()  # ONE effective snapshot per launch
+            if not config or config.get("backend") != "dsh" or not config.get("dsh"):
+                return
+            scope = self.reconcile()  # before EACH lease: revocation and privacy changes apply at once
+            if scope is None:
+                return
+            if self.blocked_until_ms is not None and self.now_ms() < self.blocked_until_ms:
+                return
+            h0 = broker_db.health(self.conn)
+            if h0.get("status") != "green":
+                return
+            if h0.get("context") != self.context:
+                # Approved in another launch context (e.g. the LaunchAgent): this process sends nothing
+                # and leaves the work admitted for the approved context, without revoking its approval.
+                self.bump("context_unapproved")
+                return
+            cfg, limits = config["dsh"], config["limits"]
             now = self.now_ms()
             try:
                 leased = broker_db.lease_group(self.conn, now, scope)
@@ -685,34 +786,46 @@ class Broker:
             keep = ids
             try:
                 group = broker_db.load_group(self.conn, ids)
-                items = group["items"]
+                items = self.isolate_unrenderable(group["items"], token)
+                if not items:
+                    continue
                 k = self.pack(items)
                 keep = [i["obs_id"] for i in items[:k]]
-                if len(keep) < len(ids):
+                if k < len(items):
                     broker_db.unlease(self.conn, [i["obs_id"] for i in items[k:]], token)
                 expected = sorted({m for i in items[:k] for m in i["expected"]})
                 if not expected:
                     broker_db.decide(self.conn, keep, token, [], now, scope, group["epoch"])
                     continue
                 text = dc.render_observation([i["payload"] for i in items[:k]], expected)
-                # Immediately before the launch, before any content leaves: fresh approval check.
+                # Immediately before the launch, before any content leaves: fresh approval check
+                # from the same config snapshot the classifier will be built from.
                 rubric = self.rubric()
-                fp, _ = self.approval_identity(rubric)
+                fp, _ = self.approval_identity(rubric, config)
                 h = broker_db.health(self.conn)
                 if h.get("status") != "green" or h.get("fingerprint") != fp or h.get("context") != self.context:
                     broker_db.hold_leased(self.conn, keep, token)
                     self.set_red("fingerprint_mismatch")
                     self.log("health_red", reason="fingerprint_mismatch")
                     return
-                ok, next_slot = broker_db.reserve_launch(self.conn, now, int(limits.get("hourly_launch_cap", 60)),
-                                                         int(limits.get("daily_launch_cap", 400)))
+                # The identity check takes seconds: re-read the live binding and configuration.
+                if not self.launch_gate(scope, config):
+                    broker_db.unlease(self.conn, keep, token)
+                    self.bump("withdrawn_before_launch")
+                    self.log("withdrawn_before_launch")
+                    continue  # the next iteration reconciles before any new lease
+                slot_now = self.now_ms()  # fresh clock for the reservation
+                ok, next_slot = broker_db.reserve_launch(self.conn, slot_now, limits["hourly_launch_cap"],
+                                                         limits["daily_launch_cap"])
                 if not ok:
                     broker_db.unlease(self.conn, keep, token)
                     self.blocked_until_ms = next_slot
-                    self.log("launch_cap_reached", next_slot_in_s=int(((next_slot or now) - now) / 1000))
+                    self.log("launch_cap_reached", next_slot_in_s=int(((next_slot or slot_now) - slot_now) / 1000))
                     return
                 self.blocked_until_ms = None
                 classifier = self.classifier_factory(cfg, rubric)
+                if hasattr(classifier, "preflight"):
+                    classifier.preflight = lambda: self.launch_gate(scope, config)
                 key = self.key_loader(cfg)
                 try:
                     decisions = classifier.classify(text, expected, key)
@@ -723,6 +836,12 @@ class Broker:
                 self.log("decided", triggers=len(decisions))
             except dc.ClassifierError as exc:
                 self.log("classify_failed", kind=exc.kind)
+                if exc.kind == "binding_withdrawn":
+                    # The forwarder refused to send: nothing left the machine. No attempt is charged;
+                    # the next iteration reconciles the withdrawn work locally.
+                    broker_db.unlease(self.conn, keep, token)
+                    self.bump("withdrawn_at_forwarder")
+                    continue
                 if exc.kind in dc.HEALTH_KINDS:
                     broker_db.hold_leased(self.conn, keep, token)
                     self.set_red(exc.kind)
@@ -748,6 +867,8 @@ class Broker:
 
     # -- maintenance ---------------------------------------------------------------------------
     def maintenance(self) -> None:
+        if not self.tree_intact():
+            return  # never touch the filesystem through a tree that failed verification
         now = self.now_ms()
         expired = broker_db.expire_held(self.conn, now)
         if expired:
@@ -774,25 +895,52 @@ class Broker:
                 if released or exp:
                     self.log("held_released", released=released, expired=exp)
 
+    def _open_verified_dir(self, name: str, parent_fd: int, expected: Tuple[int, int]) -> int:
+        """openat(parent, name, O_DIRECTORY|O_NOFOLLOW) whose (st_dev, st_ino) is the recorded one."""
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != expected or st.st_uid != os.getuid():
+            os.close(fd)
+            raise OSError(errno.EXDEV, "quarantine directory identity changed")
+        return fd
+
     def prune_rejected(self, now_ms: int) -> None:
+        """Removes quarantined entries older than 7 days ONLY through descriptors of the verified
+        quarantine directories (never a path-based walk that a swapped directory could redirect),
+        and only names this Broker produced."""
+        if self.tree is None:
+            return
         cutoff = now_ms / 1000 - 7 * 86400
-        for leaf in LEAVES:
-            d = os.path.join(self.paths.rejected, leaf)
+        try:
+            root_fd = os.open(self.paths.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError:
+            return
+        try:
+            st = os.fstat(root_fd)
+            if (st.st_dev, st.st_ino) != self.tree[self.paths.root]:
+                return
+            rej_fd = self._open_verified_dir("rejected", root_fd, self.tree[self.paths.rejected])
             try:
-                names = os.listdir(d)
-            except OSError:
-                continue
-            for name in names:
-                p = os.path.join(d, name)
-                try:
-                    st = os.lstat(p)
-                    if st.st_mtime < cutoff:
-                        if stat.S_ISDIR(st.st_mode):
-                            shutil.rmtree(p, ignore_errors=True)
-                        else:
-                            os.unlink(p)
-                except OSError:
-                    pass
+                for leaf in LEAVES:
+                    leaf_fd = self._open_verified_dir(leaf, rej_fd, self.tree[os.path.join(self.paths.rejected, leaf)])
+                    try:
+                        for name in os.listdir(leaf_fd):
+                            if not QUARANTINE_NAME_RE.match(name):
+                                continue
+                            try:
+                                est = os.stat(name, dir_fd=leaf_fd, follow_symlinks=False)
+                                if est.st_mtime < cutoff:
+                                    _remove_at(leaf_fd, name, est)
+                            except OSError:
+                                pass
+                    finally:
+                        os.close(leaf_fd)
+            finally:
+                os.close(rej_fd)
+        except OSError as exc:
+            self.log("prune_skipped", kind=type(exc).__name__)
+        finally:
+            os.close(root_fd)
 
     def next_wake_s(self) -> Optional[float]:
         """Seconds until there is something to do, or None (exit; launchd wakes us later)."""
@@ -802,7 +950,7 @@ class Broker:
             wakes.append(min(s.next_retry for s in self.stuck.values()))
         h = broker_db.health(self.conn)
         # Model work wakes this process only when it is the approved context (it could not act otherwise).
-        if self.model_enabled() and h.get("status") == "green" and h.get("context") == self.context:
+        if self.config_ok and self.model_enabled() and h.get("status") == "green" and h.get("context") == self.context:
             row = self.conn.execute("SELECT MIN(not_before_ms) FROM observation WHERE status='admitted'").fetchone()
             lease = self.conn.execute("SELECT MIN(lease_until_ms) FROM observation WHERE status='leased'").fetchone()
             due = [v for v in (row[0], lease[0]) if v is not None]
@@ -819,8 +967,36 @@ class Broker:
         return min(wait, BACKOFF_MAX_S)
 
     # -- drain ---------------------------------------------------------------------------------
+    def tree_failed(self) -> float:
+        """Drain-wide backoff for a tree that failed verification (including at startup): nothing
+        is traversed and no maintenance runs until the scheduled retry. Returns the wait."""
+        now = self.now()
+        if self.tree_backoff is None:
+            self.tree_backoff = Stuck(now)
+            self.log("tree_changed")
+        delay = self.tree_backoff.bump(now)
+        self.write_health_file()
+        return delay
+
+    def tree_ok(self) -> None:
+        if self.tree_backoff is not None:
+            self.tree_backoff = None
+            self.log("tree_verified")
+            self.write_health_file()
+        if not self.recovered:
+            self.recover()
+
     def drain(self, once: bool = False, max_loops: int = 1_000_000) -> Dict[str, int]:
         for _ in range(max_loops):
+            if not self.tree_intact():
+                wait = self.tree_failed()
+                if once:
+                    break
+                self.sleeps.append(wait)
+                self.sleep(wait)
+                continue
+            self.tree_ok()
+            self.reload_config()
             self.scan()
             self.maintenance()
             self.classify_ready()
@@ -843,20 +1019,22 @@ class Broker:
         """Synthetic acceptance for the CURRENT installation, policy, route and context: Seatbelt
         denial probe, then a positive and a negative classification whose wire request the trusted
         forwarder accepted exactly once with upstream 200. Only then is the approval recorded."""
-        cfg = self.config.get("dsh")
-        if not cfg:
-            raise SystemExit("run configure-dsh first")
-        now = self.now_ms()
+        config = self.reload_config()
+        if not config or not config.get("dsh"):
+            raise SystemExit("run configure-dsh first (broker.json missing or invalid)")
+        cfg = config["dsh"]
         result: Dict[str, Any] = {"status": "failed"}
         try:
             rubric = self.rubric()
             dc.validate_rubric(rubric)
-            fp, _ = self.approval_identity(rubric)
+            fp, snap = self.approval_identity(rubric, config)
             node, dsh_root = cfg.get("node", dc.DEFAULT_NODE), cfg.get("dsh_root", dc.DEFAULT_DSH_ROOT)
-            # The full content digest (minutes on a 1.3 GB install) is recomputed only when the
-            # metadata fingerprint (path, mode, size, mtime, ctime, inode of every entry) changed.
+            # The full content digest (minutes on a 1.3 GB install) is keyed by the INSTALLATION
+            # identity alone: a rubric- or route-only change reuses it, yet still needs these probes.
+            content_key = hashlib.sha256(json.dumps([snap["node"], snap["dsh_root"], snap["metadata_sha256"],
+                                                     snap["native_addons"]]).encode()).hexdigest()
             prev = broker_db.health(self.conn)
-            content = prev.get("content_sha256") if prev.get("fingerprint") == fp else None
+            content = prev.get("content_sha256") if prev.get("content_key") == content_key else None
             if not content:
                 content = dc.install_content_sha256(node, dsh_root)
             probe = dc.seatbelt_probe(self.paths.run, self.deny_paths(), {
@@ -866,14 +1044,17 @@ class Broker:
             if not dc.probe_ok(probe):
                 raise dc.ClassifierError("policy_denied", "seatbelt probe did not match the expected denials")
             classifier = self.classifier_factory(cfg, rubric)
+            if hasattr(classifier, "preflight"):
+                classifier.preflight = lambda: self._config_unchanged(config)
             key = self.key_loader(cfg)
             try:
                 for mid, label, text, expected in self.PROBES:
-                    body = {"chat_name": "合成探测群", "triggers": [{"message_id": mid, "create_time_ms": now, "sender_label": label,
-                                                                 "msg_type": "text", "text": text, "broadcast_also": False}],
-                            "context": []}
-                    ok, _slot = broker_db.reserve_launch(self.conn, now, int(self.config["limits"]["hourly_launch_cap"]),
-                                                        int(self.config["limits"]["daily_launch_cap"]))
+                    probe_now = self.now_ms()  # fresh clock for every reservation
+                    body = {"chat_name": "合成探测群", "triggers": [{"message_id": mid, "create_time_ms": probe_now,
+                                                                 "sender_label": label, "msg_type": "text", "text": text,
+                                                                 "broadcast_also": False}], "context": []}
+                    ok, _slot = broker_db.reserve_launch(self.conn, probe_now, config["limits"]["hourly_launch_cap"],
+                                                        config["limits"]["daily_launch_cap"])
                     if not ok:
                         raise dc.ClassifierError("launch_cap")
                     decisions = classifier.classify(dc.render_observation([body], [mid]), [mid], key)
@@ -885,13 +1066,15 @@ class Broker:
                         raise dc.ClassifierError("probe_misclassified", mid)
             finally:
                 del key
-            if self.approval_identity(rubric)[0] != fp:
+            if self.approval_identity(rubric, config)[0] != fp or not self._config_unchanged(config):
                 raise dc.ClassifierError("fingerprint_mismatch", "changed during acceptance")
-            result = {"status": "green", "fingerprint": fp, "content_sha256": content, "context": self.context,
-                      "checked_ms": now, "mode": "dsh", "probe_failures": 0, "next_probe_ms": now + 7 * broker_db.DAY_MS}
+            done = self.now_ms()
+            result = {"status": "green", "fingerprint": fp, "content_sha256": content, "content_key": content_key,
+                      "context": self.context, "checked_ms": done, "mode": "dsh", "probe_failures": 0,
+                      "next_probe_ms": done + 7 * broker_db.DAY_MS}
             broker_db.set_health(self.conn, result)
             scope = self.reconcile()
-            released, expired = broker_db.release_held(self.conn, now, scope)
+            released, expired = broker_db.release_held(self.conn, done, scope)
             result = dict(result, released=released, expired_binding=expired)
             self.log("health_green", released=released)
         except dc.ClassifierError as exc:
@@ -903,6 +1086,12 @@ class Broker:
             self.log("health_red", reason="internal_" + type(exc).__name__)
             result = {"status": "failed", "reason": "internal_error"}
         return result
+
+    def _config_unchanged(self, config: Dict[str, Any]) -> bool:
+        try:
+            return load_config(self.paths) == config
+        except SystemExit:
+            return False
 
     def close(self) -> None:
         self.conn.close()

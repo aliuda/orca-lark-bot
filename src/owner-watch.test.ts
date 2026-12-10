@@ -154,6 +154,7 @@ async function unit(
     inboxRoot?: string
     protectedDirs?: string[]
     afterStage?: () => Promise<void>
+    afterPrepare?: () => Promise<void>
   } = {}
 ): Promise<UnitHarness> {
   const root = options.inboxRoot ?? (await tempRoot())
@@ -168,7 +169,7 @@ async function unit(
     names: { chatName: () => '项目群', memberName: (_c, id) => (id === 'ou_zhang' ? '张三' : undefined) },
     clock,
     protectedDirs: options.protectedDirs ?? [],
-    testHooks: { afterStage: options.afterStage }
+    testHooks: { afterStage: options.afterStage, afterPrepare: options.afterPrepare }
   })
   return { watch, clock, transport, root, owner, settings, observe: (m) => watch.observe(m, structuredClone(owner.state), settings) }
 }
@@ -1111,7 +1112,7 @@ test('binding record: current app, epoch and privacy mode for the Broker (0600, 
 test('pre-ACK work is O(mentions): a large rich post is not parsed or expanded in observe, only at flush', async () => {
   const h = await unit()
   try {
-    const lines = Array.from({ length: 2_000 }, (_, i) => [{ tag: 'text', text: `第${i}行内容` }])
+    const lines = Array.from({ length: 1_000 }, (_, i) => [{ tag: 'text', text: `第${i}行内容` }])
     const rawContent = JSON.stringify({ zh_cn: { title: '长文', content: [[{ tag: 'at', user_id: '@_user_1' }], ...lines] } })
     const big = msg({ messageId: 'om_big', messageType: 'post', text: '', rawContent })
     const original = JSON.parse
@@ -1135,7 +1136,7 @@ test('pre-ACK work is O(mentions): a large rich post is not parsed or expanded i
   }
 })
 
-test('retained memory is charged in UTF-8 bytes: CJK batches hit the 200 KB budget (UTF-16 counting would not)', async () => {
+test('retained memory is charged at a conservative UTF-8 bound: CJK batches hit the 200 KB budget (UTF-16 counting would not)', async () => {
   const h = await unit()
   try {
     const cjk = '合'.repeat(3_990)
@@ -1143,7 +1144,8 @@ test('retained memory is charged in UTF-8 bytes: CJK batches hit the 200 KB budg
       h.clock.advance(10)
       h.observe(msg({ messageId: `om_cjk${i}`, rootId: `om_cjkroot${i}`, text: cjk, rawContent: JSON.stringify({ text: cjk }) }))
     }
-    // 256 + 11,970 + 11,981 = 24,207 bytes each: 8 fit in 200,000, so 12 oldest are evicted.
+    // 3 bytes per UTF-16 unit of text (11,970) + raw content (12,003) + head + mention ≈ 24.4 KB
+    // each: 8 fit in 200,000, so 12 oldest are evicted.
     assert.equal(h.watch.getStatus().watchSkippedCounts.overflow, 12)
   } finally {
     await rm(h.root, { recursive: true, force: true })
@@ -1230,6 +1232,180 @@ test('engine: discovery overlap (@bot + @Owner in a watched, non-allowlisted gro
     h.clock.advance(8_000)
     await watch.idle()
     assert.equal((await inboxFiles(h.root)).length, 1)
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------------------------
+// Review R2: binding hand-over, transport snapshot, pre-read fence, retained-memory bounds
+// ---------------------------------------------------------------------------------------------
+
+type SettingsHandle = { orca: { settings: { set(k: string, v: unknown): Promise<void> } } }
+
+test('engine: an inbox root change deactivates the OLD root before the new one is activated', async () => {
+  const h = await worker(true, { ...LEGACY_OWNER, pairingEpoch: EPOCH_A })
+  const newRoot = await tempRoot()
+  try {
+    const ctl = getActiveBridgeController()!
+    const first = ctl.engine.getOwnerWatch()!
+    await first.idle()
+    const binding = async (root: string) => JSON.parse(await readFile(join(root, 'watch-binding.json'), 'utf8'))
+    assert.equal((await binding(h.root)).active, true)
+    await (ctl as unknown as SettingsHandle).orca.settings.set('watchInboxDir', newRoot)
+    await new Promise((r) => setTimeout(r, 20))
+    const second = ctl.engine.getOwnerWatch()!
+    assert.notEqual(second, first)
+    await first.bindingSettled()
+    await second.bindingSettled()
+    const old = await binding(h.root)
+    const next = await binding(newRoot)
+    assert.equal(old.active, false, 'the Broker on the old root holds this instance’s work')
+    assert.equal(next.active, true)
+    assert.ok(old.updated_at_ms <= next.updated_at_ms, 'serialized: old deactivation first')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+    await rm(newRoot, { recursive: true, force: true })
+  }
+})
+
+test('transport snapshot: an App ID change while the factory is pending discards the stale transport (it can never emit)', async () => {
+  const h = await worker(true, { ...LEGACY_OWNER, pairingEpoch: EPOCH_A })
+  try {
+    const ctl = getActiveBridgeController()!
+    const overrides = (ctl as unknown as { overrides: { createTransport: (s: { appId: string }) => Promise<MockLarkTransport> } }).overrides
+    const stale = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+    const fresh = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+    let release!: () => void
+    const gate = new Promise<void>((r) => (release = r))
+    const asked: string[] = []
+    overrides.createTransport = async (s) => {
+      asked.push(s.appId)
+      if (asked.length === 1) {
+        await gate
+        return stale
+      }
+      return fresh
+    }
+    const pending = h.mounted.request('bridge.reconnect', undefined) as Promise<{ ok: boolean }>
+    for (let i = 0; i < 50 && asked.length === 0; i++) await new Promise((r) => setTimeout(r, 2))
+    assert.deepEqual(asked, ['cli_team_app'], 'the factory is pending for the old App ID')
+    await h.mounted.request('bridge.updateSettings', { appId: 'cli_new_app' })
+    release()
+    const result = await pending
+    assert.equal(result.ok, false, 'the superseded connect reports failure')
+    assert.equal((ctl as unknown as { transport: unknown }).transport !== stale, true, 'never installed')
+    await assert.rejects(stale.simulateIncoming(msg({ messageId: 'om_stale' })), /has not been started/)
+    assert.equal(stale.getStatus().state, 'offline', 'stopped')
+    await new Promise((r) => setTimeout(r, 20))
+    await ctl.engine.getOwnerWatch()?.idle()
+    await ctl.engine.getOwnerWatch()?.bindingSettled()
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('pre-read fence: an unpair during the asynchronous path preparation never starts a history read', async () => {
+  let h: UnitHarness | undefined
+  h = await unit({
+    afterPrepare: async () => {
+      h!.owner.state = {}
+    }
+  })
+  try {
+    h.observe(msg({ messageId: 'om_prep' }))
+    h.clock.advance(8_000)
+    await h.watch.idle()
+    assert.equal(h.transport.listMessagesCalls.length, 0)
+    assert.equal(h.watch.getStatus().watchSkippedCounts.fenced, 1)
+    assert.equal((await inboxFiles(h.root)).length, 0)
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('pre-ACK charge is a constant-time bound: observe never measures UTF-8 byte lengths', async () => {
+  const h = await unit()
+  try {
+    const huge = '合'.repeat(20_000)
+    const original = Buffer.byteLength
+    let calls = 0
+    Buffer.byteLength = ((...args: Parameters<typeof Buffer.byteLength>) => {
+      calls++
+      return original(...args)
+    }) as typeof Buffer.byteLength
+    try {
+      h.observe(msg({ messageId: 'om_huge', text: huge, rawContent: JSON.stringify({ text: huge }) }))
+    } finally {
+      Buffer.byteLength = original
+    }
+    assert.equal(calls, 0)
+    assert.ok((h.watch as unknown as { retainedBytes: number }).retainedBytes >= 120_000, 'text + raw content charged')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('metadata_only: mentions and the raw body are charged, then dropped after deferred processing (broadcast tag kept)', async () => {
+  const h = await unit({ textMode: 'metadata_only', transport: false })
+  try {
+    const body = '@_all @_user_1 ' + 'x'.repeat(10_000)
+    const mentions = [OWNER_MENTION, { key: '@_all', openId: 'all', name: '所有人' }]
+    h.observe(msg({ messageId: 'om_meta', text: body, rawContent: JSON.stringify({ text: body }), mentions }))
+    const retained = () => (h.watch as unknown as { retainedBytes: number }).retainedBytes
+    assert.ok(retained() >= 30_000, 'raw content is charged until processed')
+    h.clock.advance(0) // the deferred (post-ACK) compaction
+    assert.ok(retained() < 1_000, `body dropped, only the projection head remains (${retained()})`)
+    h.clock.advance(8_000)
+    await h.watch.idle()
+    const [env] = await readEnvelopes(h.root)
+    assert.equal(env.body.triggers[0].text, '')
+    assert.equal(env.body.triggers[0].broadcast_also, true)
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('global byte cap: a single over-budget item is rejected before anything else is evicted', async () => {
+  const h = await unit({ transport: false })
+  try {
+    h.clock.advance(10)
+    h.observe(msg({ messageId: 'om_keep1', rootId: 'om_keeproot1' }))
+    h.clock.advance(10)
+    h.observe(msg({ messageId: 'om_keep2', rootId: 'om_keeproot2' }))
+    const giant = 'x'.repeat(70_000)
+    h.clock.advance(10)
+    h.observe(msg({ messageId: 'om_giant', rootId: 'om_giantroot', text: giant, rawContent: JSON.stringify({ text: giant }) }))
+    const st = h.watch.getStatus()
+    assert.equal(st.watchSkippedCounts.oversize, 1)
+    assert.equal(st.watchSkippedCounts.overflow ?? 0, 0, 'nothing unrelated was evicted')
+    h.clock.advance(8_000)
+    await h.watch.idle()
+    const ids = (await readEnvelopes(h.root)).map((e) => e.body.triggers[0].message_id).sort()
+    assert.deepEqual(ids, ['om_keep1', 'om_keep2'])
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('global byte cap: the entry just appended to competes for "oldest" (it is evicted when it is the oldest)', async () => {
+  const h = await unit({ transport: false })
+  try {
+    h.clock.advance(10)
+    h.observe(msg({ messageId: 'om_a1', rootId: 'om_aroot' }))
+    const mid = 'y'.repeat(10_000)
+    h.clock.advance(10)
+    h.observe(msg({ messageId: 'om_b1', rootId: 'om_broot', text: mid, rawContent: JSON.stringify({ text: mid }) }))
+    h.clock.advance(10)
+    h.observe(msg({ messageId: 'om_c1', rootId: 'om_croot' }))
+    const big = 'z'.repeat(30_000)
+    h.clock.advance(10)
+    // Appends to the OLDEST entry (A) and pushes the total over 200 KB: A itself goes, not B.
+    h.observe(msg({ messageId: 'om_a2', rootId: 'om_aroot', text: big, rawContent: JSON.stringify({ text: big }) }))
+    h.clock.advance(8_000)
+    await h.watch.idle()
+    const ids = (await readEnvelopes(h.root)).map((e) => e.body.triggers[0].message_id).sort()
+    assert.deepEqual(ids, ['om_b1', 'om_c1'])
   } finally {
     await rm(h.root, { recursive: true, force: true })
   }

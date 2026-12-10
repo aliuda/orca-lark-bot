@@ -308,6 +308,14 @@ def _str(v: Any, max_len: int) -> bool:
     return isinstance(v, str) and len(v) <= max_len
 
 
+MAX_TIMESTAMP_MS = 4_102_444_800_000  # 2100-01-01T00:00:00Z: representable on every platform clock
+
+
+def _ts(v: Any) -> bool:
+    """A representable producer timestamp (epoch ms): rendering can never overflow on it."""
+    return isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= MAX_TIMESTAMP_MS
+
+
 def _int(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
@@ -320,7 +328,7 @@ def validate_watch_envelope(env: Any) -> Dict[str, Any]:
     _req(env["producer"] == "plugin_watch", "producer")
     _req(env["kind"] == "watch", "kind")
     _req(isinstance(env["delivery_id"], str) and DELIVERY_ID_RE.match(env["delivery_id"]) is not None, "delivery_id")
-    _req(_int(env["produced_at_ms"]), "produced_at_ms")
+    _req(_ts(env["produced_at_ms"]), "produced_at_ms")
     rb = env["recipient_binding"]
     _req(isinstance(rb, dict) and set(rb.keys()) == {"type", "app_id", "pairing_epoch"}, "recipient_binding keys")
     _req(rb["type"] == "bot_owner", "recipient_binding.type")
@@ -358,7 +366,7 @@ def validate_watch_envelope(env: Any) -> Dict[str, Any]:
         _req(isinstance(t["message_id"], str) and MESSAGE_ID_RE.match(t["message_id"]) is not None, "trigger.message_id")
         _req(t["message_id"] not in seen, "duplicate trigger")
         seen.add(t["message_id"])
-        _req(_int(t["create_time_ms"]), "trigger.create_time_ms")
+        _req(_ts(t["create_time_ms"]), "trigger.create_time_ms")
         _req(_str(t["sender_label"], 64) and _str(t["msg_type"], 32) and _str(t["text"], 8000), "trigger fields")
         _req(isinstance(t["broadcast_also"], bool), "trigger.broadcast_also")
         _req(t.get("tie", True) is True, "trigger.tie")
@@ -369,7 +377,7 @@ def validate_watch_envelope(env: Any) -> Dict[str, Any]:
     for c in ctx:
         _req(isinstance(c, dict) and set(c.keys()) <= CONTEXT_KEYS and (CONTEXT_KEYS - {"tie"}) <= set(c.keys()), "context keys")
         _req(isinstance(c["message_id"], str) and MESSAGE_ID_RE.match(c["message_id"]) is not None, "context.message_id")
-        _req(_int(c["create_time_ms"]) and _str(c["sender_label"], 64) and _str(c["msg_type"], 32) and _str(c["text"], 2000), "context fields")
+        _req(_ts(c["create_time_ms"]) and _str(c["sender_label"], 64) and _str(c["msg_type"], 32) and _str(c["text"], 2000), "context fields")
         _req(c.get("tie", True) is True, "context.tie")
         if body.get("text_mode") == "metadata_only":
             _req(c["text"] == "", "metadata_only context carries text")

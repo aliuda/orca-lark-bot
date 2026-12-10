@@ -489,6 +489,7 @@ def reconcile_binding(conn: sqlite3.Connection, now: int, binding: Optional[Dict
     """Applies the plugin's current binding record (``watch-binding.json``) to outstanding work.
 
     * unknown (absent / unreadable): nothing changes, nothing is leased (work is held);
+    * leased rows are included, live or not (a withdrawn binding wins over any lease);
     * inactive or unpaired: every outstanding observation is revoked (`expired_binding`);
     * active and paired: outstanding work of any OTHER scope is revoked;
     * ``metadata_only``: outstanding full-text work of the current scope is resolved locally,
@@ -496,28 +497,31 @@ def reconcile_binding(conn: sqlite3.Connection, now: int, binding: Optional[Dict
     counts = {"expired_binding": 0, "resolved_metadata_only": 0}
     if binding is None:
         return counts
-    open_states = "('admitted','held_health') OR (status='leased' AND lease_until_ms<?)"
+    # Leased rows are reconciled too, live or not: the single Broker (instance lock) reconciles only
+    # between groups, and a withdrawn binding must win over any lease it holds or a dead one left.
+    open_states = "('admitted','held_health','leased')"
     scope = current_scope_of(binding)
     with tx(conn):
         if scope is None:
             counts["expired_binding"] = conn.execute(
                 "UPDATE observation SET status='expired_binding', terminal_ms=?, lease_token=NULL"
-                " WHERE status IN %s" % open_states, (now, now)).rowcount
+                " WHERE status IN %s" % open_states, (now,)).rowcount
             return counts
         counts["expired_binding"] = conn.execute(
             "UPDATE observation SET status='expired_binding', terminal_ms=?, lease_token=NULL"
-            " WHERE recipient_scope<>? AND (status IN %s)" % open_states, (now, scope, now)).rowcount
+            " WHERE recipient_scope<>? AND status IN %s" % open_states, (now, scope)).rowcount
         if binding.get("watch_text_mode") != "metadata_only":
             return counts
         rows = conn.execute("SELECT obs_id, payload, pairing_epoch FROM observation WHERE recipient_scope=?"
-                            " AND (status IN %s)" % open_states, (scope, now)).fetchall()
+                            " AND status IN %s" % open_states, (scope,)).fetchall()
         for r in rows:
             body = json.loads(r["payload"]) if r["payload"] else {"triggers": [], "context": []}
             for item in body.get("triggers", []) + body.get("context", []):
                 item["text"] = ""
             body["context"] = []
             body["text_mode"] = "metadata_only"
-            conn.execute("UPDATE observation SET payload=?, status='admitted', lease_token=NULL WHERE obs_id=?",
+            conn.execute("UPDATE observation SET payload=?, status='admitted', lease_token=NULL, lease_until_ms=NULL"
+                         " WHERE obs_id=?",
                          (json.dumps(body, ensure_ascii=False, sort_keys=True), r["obs_id"]))
             label = body.get("chat_name") or "群"
             undecided = {k[3:] for (k,) in conn.execute(
@@ -651,6 +655,8 @@ def claim_send(conn: sqlite3.Connection, notify_id: str, now: int, boot: str, mo
 def reserve_launch(conn: sqlite3.Connection, now: int, hourly_cap: int, daily_cap: int) -> Tuple[bool, Optional[int]]:
     """Rolling windows (the last 3,600 s and 86,400 s), reserved BEFORE every launch. Returns
     ``(True, None)`` or ``(False, earliest_slot_ms)`` when a cap is exhausted."""
+    if hourly_cap <= 0 or daily_cap <= 0:
+        return False, None  # a non-positive cap is never a slot (configuration rejects it anyway)
     with tx(conn):
         stamps = [int(t) for t in kv_json(conn, "launches", []) if isinstance(t, int) and t > now - DAY_MS]
         stamps.sort()

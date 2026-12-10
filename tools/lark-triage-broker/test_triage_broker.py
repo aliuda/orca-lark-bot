@@ -6,8 +6,11 @@ a local mock TLS Messages server. The child is given an ``http:`` origin on a no
 hostname, so DSH does not bypass the proxy; the forwarder resolves that name to the mock (test flag).
 """
 
+import contextlib
+import io
 import json
 import os
+import secrets
 import shutil
 import signal
 import socket
@@ -16,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -43,7 +47,7 @@ APP_ID2 = "cli_otherapp0000"
 MIN = 60_000
 HOST = "mock-messages.triage.test"
 RUBRIC = read_text(os.path.join(HERE, "triage-rubric.v1.md"))
-PASSING_PROBE = dict({k: "EPERM" for k in dc.PROBE_DENIED}, ipv6_proxy_port="ECONNREFUSED", proxy="ALLOWED")
+PASSING_PROBE = dict({k: "EPERM" for k in dc.PROBE_DENIED}, ipv6_listener="occupied", proxy="ALLOWED")
 
 
 def real_tmp(prefix: str) -> str:
@@ -246,14 +250,14 @@ class SchemaTests(unittest.TestCase):
         with self.assertRaises(broker_db.Unsettled):
             broker_db.decide(self.conn, ids, token, [], T0 + 6, SCOPE, EPOCH)
         self.assertEqual(self.conn.execute("SELECT status FROM observation WHERE obs_id=?", (ids[0],)).fetchone()[0], "leased")
-        # Binding moves to the other app with the SAME epoch: the first app's work is revoked.
+        # Binding moves to the other app with the SAME epoch: the first app's work is revoked, even
+        # while it is leased (a withdrawn binding wins over a live lease).
         counts = broker_db.reconcile_binding(self.conn, T0 + 7, {"active": True, "paired": True, "app_id": APP_ID2,
                                                                  "pairing_epoch": EPOCH, "watch_text_mode": "full"})
-        self.assertEqual(counts["expired_binding"], 0, "a live lease is not revoked under the worker")
-        broker_db.unlease(self.conn, ids, token)
-        counts = broker_db.reconcile_binding(self.conn, T0 + 8, {"active": True, "paired": True, "app_id": APP_ID2,
-                                                                 "pairing_epoch": EPOCH, "watch_text_mode": "full"})
         self.assertEqual(counts["expired_binding"], 1)
+        with self.assertRaises(broker_db.Retry):
+            broker_db.decide(self.conn, ids, token, [{"message_id": "om_s1", "class": "fyi", "reason": "r",
+                                                      "confidence": 0.5}], T0 + 8, SCOPE, EPOCH)
         self.assertIsNone(broker_db.lease_group(self.conn, T0 + 9, SCOPE))
         self.assertEqual(len(broker_db.lease_group(self.conn, T0 + 9, "bot:%s:%s" % (APP_ID2, EPOCH))[1]), 1)
 
@@ -389,7 +393,12 @@ class ValidationTests(unittest.TestCase):
                        lambda e: e["body"].update(chronology="exact"),
                        lambda e: e["body"]["triggers"][0].update(tie=False),
                        lambda e: e["body"]["triggers"][0].update(tie="yes"),
-                       lambda e: e["body"]["context"][0].update(tie=0)):
+                       lambda e: e["body"]["context"][0].update(tie=0),
+                       lambda e: e.update(produced_at_ms=schema.MAX_TIMESTAMP_MS + 1),
+                       lambda e: e["body"]["triggers"][0].update(create_time_ms=10 ** 20),
+                       lambda e: e["body"]["triggers"][0].update(create_time_ms=-1),
+                       lambda e: e["body"]["triggers"][0].update(create_time_ms=True),
+                       lambda e: e["body"]["context"][0].update(create_time_ms=2 ** 63)):
             e = json.loads(json.dumps(env))
             mutate(e)
             with self.assertRaises(schema.EnvelopeError):
@@ -533,6 +542,11 @@ class ValidationTests(unittest.TestCase):
         fin = {"type": "final", "sessionId": "s1", "reason": {"kind": "completed"}, "text": "{}"}
         self.assertEqual(dc.validate_stream(ev(s, ts, ss, tx_, se, te, fin), 0)["text"], "{}")
         self.assertEqual(dc.validate_stream(ev(s, ts, ss, se, te, fin), 0)["text"], "{}")  # zero text events
+        # Records are framed by ASCII LF only: U+2028/U+2029/NEL inside JSON strings are content.
+        for sep in ("\u2028", "\u2029", "\u0085"):
+            raw = ev(s, ts, ss, '{"type": "text", "text": "a%sb"}' % sep, se, te, dict(fin, text="{}%s" % sep))
+            self.assertEqual(dc.validate_stream(raw, 0)["text"], "{}" + sep)
+            self.assertIn(sep.encode("utf-8"), raw)
         bad = {
             "tool_event": ev(s, ts, ss, {"type": "tool_call", "callId": "c", "tool": "bash", "input": {}}, se, te, fin),
             "run_error": ev(s, ts, ss, {"type": "error", "message": "x"}, se, te, fin),
@@ -556,6 +570,17 @@ class ValidationTests(unittest.TestCase):
             "unknown_event": ev(s, ts, ss, {"type": "weird"}, se, te, fin),
             "trailing_after_final": ev(s, ts, ss, se, te, fin, ts),
             "two_sessions": ev(s, s, ts, ss, se, te, fin),
+            "step_start_without_step": ev(s, ts, {"type": "status", "phase": "step_start", "turn": 1}, se, te, fin),
+            "step_end_without_step": ev(s, ts, ss, {"type": "status", "phase": "step_end", "turn": 1}, te, fin),
+            "both_step_indexes_missing": ev(s, ts, {"type": "status", "phase": "step_start", "turn": 1},
+                                            {"type": "status", "phase": "step_end", "turn": 1}, te, fin),
+            "turn_missing": ev(s, {"type": "status", "phase": "turn_start"}, ss, se, te, fin),
+            "bool_turn": ev(s, dict(ts, turn=True), ss, se, te, fin),
+            "bool_step": ev(s, ts, dict(ss, step=True), se, te, fin),
+            "float_step": ev(s, ts, dict(ss, step=1.0), se, te, fin),
+            "string_turn": ev(s, ts, ss, se, dict(te, turn="1"), fin),
+            "step_on_turn_event": ev(s, dict(ts, step=1), ss, se, te, fin),
+            "unknown_phase": ev(s, ts, ss, {"type": "status", "phase": "retry", "turn": 1}, se, te, fin),
             "not_json": b"not json\n",
             "final_only": ev(fin),
         }
@@ -598,7 +623,7 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(sum(1 for l in lines if l.startswith("(allow process-exec")), 1)
             self.assertIn('(allow process-exec (literal %s))' % json.dumps(os.path.realpath(dc.DEFAULT_NODE)), pol)
             net = [l for l in lines if "network" in l]
-            self.assertEqual(net, ["(deny network-outbound)", '(allow network-outbound (remote tcp "localhost:41234"))',
+            self.assertEqual(net, ["(deny network-outbound)", '(allow network-outbound (remote tcp4 "localhost:41234"))',
                                    "(deny network-bind network-inbound)"])
             self.assertIn('(allow file-read* file-write* (subpath %s))' % json.dumps(root), pol)
             self.assertIn('(allow file-read-metadata file-read-data (literal "/"))', pol)
@@ -641,6 +666,8 @@ class ValidationTests(unittest.TestCase):
         def fake_popen(argv: List[str], **kw: Any) -> Any:
             seen["argv"], seen["env"], seen["kw"] = argv, kw["env"], kw
             seen["root_exists"] = os.path.isdir(os.path.dirname(kw["cwd"]))
+            seen["record"] = read_json(os.path.join(os.path.dirname(os.path.dirname(kw["cwd"])),
+                                                    os.path.basename(os.path.dirname(kw["cwd"])) + ".pid"))
             raise OSError("synthetic")
         try:
             cl = dc.DshClassifier("https://api.example.com/anthropic", rubric="Classify. JSON only.", run_parent=os.path.join(work, "run"))
@@ -651,40 +678,65 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(cm.exception.kind, "spawn_failed")
             self.assertNotIn("k-secret-value", " ".join(seen["argv"]))
             self.assertNotIn("k-secret-value", json.dumps(seen["env"]), "the key never enters the sandbox")
-            self.assertEqual(seen["env"]["PILOT_DSH_API_KEY"], dc.CHILD_KEY_PLACEHOLDER)
-            self.assertEqual(seen["argv"][:2], ["/usr/bin/sandbox-exec", "-f"])
+            cap = seen["env"]["PILOT_DSH_API_KEY"]
+            self.assertGreaterEqual(len(cap), 43, "a fresh random per-launch capability, not a constant")
+            self.assertEqual(seen["record"], {"state": "pending", "cwd": seen["kw"]["cwd"]}, "recovery state precedes the spawn")
+            self.assertEqual(seen["argv"][:2], ["/bin/sh", "-c"])
+            self.assertEqual(seen["argv"][3:5], ["/usr/bin/sandbox-exec", "-f"])
             self.assertEqual(seen["argv"][-4:], ["--profile", "triage", "--json", "-"])
             self.assertEqual(set(seen["env"]), {"PATH", "HOME", "DSH_HOME", "DSH_AGENTS_HOME", "TMPDIR", "LANG", "HTTPS_PROXY",
                                                 "https_proxy", "HTTP_PROXY", "http_proxy", "DSH_TELEMETRY_DISABLED",
                                                 "NARB_DISABLE_NATIVE_CACHE", "PILOT_DSH_API_KEY"})
             self.assertTrue(seen["kw"]["close_fds"] and seen["kw"]["start_new_session"])
+            self.assertEqual(len(seen["kw"]["pass_fds"]), 1, "only the launch-gate pipe is inherited")
             self.assertTrue(seen["root_exists"])
             self.assertTrue(cl.last_report.run_root_deleted)
             self.assertEqual(os.listdir(os.path.join(work, "run")), [])
         finally:
             shutil.rmtree(work)
 
-    def test_orphan_recovery_kills_only_a_child_naming_its_run_root(self) -> None:
+    def _run_root(self, run: str, name: str) -> str:
+        cwd = os.path.join(run, name, "cwd")
+        os.makedirs(cwd)
+        return cwd
+
+    def test_orphan_recovery_identifies_the_real_node_child_without_argv(self) -> None:
         work = real_tmp("orphan-")
         procs: List[subprocess.Popen] = []
         try:
             run = os.path.join(work, "run")
-            os.makedirs(os.path.join(run, "r-abc123", "cwd"))
-            os.makedirs(os.path.join(run, "p-probe7"))
-            owned = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", os.path.join(run, "r-abc123")],
-                                     start_new_session=True)
-            unrelated = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+            env = {"PATH": "/usr/bin:/bin"}
+            node = [os.path.realpath(dc.DEFAULT_NODE), "-e", "setInterval(() => {}, 1000)"]  # no run root in argv
+            owned = dc.spawn_supervised(node, self._run_root(run, "r-abc123"), env, os.path.join(run, "r-abc123.pid"))
+            elsewhere = real_tmp("elsewhere-")
+            self.addCleanup(shutil.rmtree, elsewhere, True)
+            unrelated = subprocess.Popen(node, cwd=elsewhere, start_new_session=True)
             procs += [owned, unrelated]
             time.sleep(0.3)
-            for name, pid in (("r-abc123.pid", owned.pid), ("p-probe7.pid", unrelated.pid)):
-                with open(os.path.join(run, name), "w") as fh:
-                    fh.write("%d\n" % pid)
+            rec = read_json(os.path.join(run, "r-abc123.pid"))
+            self.assertEqual((rec["state"], rec["pid"], rec["pgid"]), ("running", owned.pid, owned.pid))
+            self.assertNotIn("r-abc123", subprocess.run(["/bin/ps", "-o", "command=", "-p", str(owned.pid)],
+                                                        capture_output=True, text=True).stdout, "argv does not name the root")
+            # A record whose pid is alive but whose identity (cwd) is not this run's: never killed.
+            ident = dc.process_identity(unrelated.pid)
+            self._run_root(run, "r-other9")
+            with open(os.path.join(run, "r-other9.pid"), "w") as fh:
+                json.dump(dict(ident, state="running", pid=unrelated.pid, cwd=os.path.join(run, "r-other9", "cwd")), fh)
+            # A pending record (the Broker died before releasing the gate): nothing ran.
+            self._run_root(run, "r-pend01")
+            with open(os.path.join(run, "r-pend01.pid"), "w") as fh:
+                json.dump({"state": "pending", "cwd": os.path.join(run, "r-pend01", "cwd")}, fh)
             with open(os.path.join(run, "foreign.txt"), "w") as fh:
                 fh.write("not ours")
+            # Kill that does not take effect: state is KEPT until termination is confirmed.
+            kept = dc.recover_orphans(run, kill=lambda pgid: None, confirm_s=0.3)
+            self.assertEqual(kept["kept"], 1)
+            self.assertIn("r-abc123.pid", os.listdir(run))
+            self.assertIn("r-abc123", os.listdir(run))
             counts = dc.recover_orphans(run)
-            self.assertEqual(counts, {"killed": 1, "removed": 2, "errors": 0})
+            self.assertEqual(counts, {"killed": 1, "removed": 1, "errors": 0, "kept": 0})
             self.assertEqual(owned.wait(timeout=5), -signal.SIGKILL)
-            self.assertIsNone(unrelated.poll(), "a pid whose command line does not name the run root survives")
+            self.assertIsNone(unrelated.poll(), "a live process with another identity survives")
             self.assertEqual(os.listdir(run), ["foreign.txt"])
         finally:
             for p in procs:
@@ -693,14 +745,42 @@ class ValidationTests(unittest.TestCase):
                     p.wait()
             shutil.rmtree(work, ignore_errors=True)
 
+    def test_launch_gate_never_runs_the_command_when_the_broker_dies_before_release(self) -> None:
+        work = real_tmp("gate-")
+        try:
+            run = os.path.join(work, "run")
+            cwd = self._run_root(run, "r-gate01")
+            argv = [os.path.realpath(dc.DEFAULT_NODE), "-e", "require('fs').writeFileSync('ran', 'x')"]
+            seen: Dict[str, Any] = {}
+
+            def die(proc: subprocess.Popen) -> None:
+                seen["proc"] = proc
+                raise KeyboardInterrupt("the Broker dies between recording and release")
+            with self.assertRaises(KeyboardInterrupt):
+                dc.spawn_supervised(argv, cwd, {"PATH": "/usr/bin:/bin"}, os.path.join(run, "r-gate01.pid"), _before_release=die)
+            self.assertEqual(seen["proc"].wait(timeout=5), dc.GATE_EXIT)
+            self.assertFalse(os.path.exists(os.path.join(cwd, "ran")), "the gated command never executed")
+            self.assertEqual(dc.recover_orphans(run), {"killed": 0, "removed": 1, "errors": 0, "kept": 0})
+            # The released path does run it.
+            cwd2 = self._run_root(run, "r-gate02")
+            p = dc.spawn_supervised(argv, cwd2, {"PATH": "/usr/bin:/bin"}, os.path.join(run, "r-gate02.pid"))
+            p.communicate(timeout=10)
+            self.assertTrue(os.path.exists(os.path.join(cwd2, "ran")))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
 
 # =============================================================================================
 # Trusted forwarder
 # =============================================================================================
 
+OBSERVATION = "UNTRUSTED_OBSERVATION_ONLY\nsynthetic"
+
+
 def good_body(**over: Any) -> Dict[str, Any]:
-    body = {"model": dc.DEFAULT_MODEL, "system": RUBRIC, "max_tokens": 64, "stream": True, "output_config": {"effort": "low"},
-            "messages": [{"role": "user", "content": [{"type": "text", "text": "UNTRUSTED_OBSERVATION_ONLY"}]}]}
+    body = {"model": dc.DEFAULT_MODEL, "system": RUBRIC, "max_tokens": dc.MAX_OUTPUT_TOKENS, "stream": True,
+            "output_config": {"effort": "low"},
+            "messages": [{"role": "user", "content": [{"type": "text", "text": OBSERVATION}]}]}
     body.update(over)
     return body
 
@@ -714,7 +794,8 @@ class ForwarderTests(unittest.TestCase):
         cls.cert = make_test_cert(cls.work, HOST)
         cls.mock = MockMessagesServer(cls.cert["cert"], cls.cert["key"], cls.KEY, answer_text='{"decisions":[]}')
         cls.port = cls.mock.start()
-        cls.policy = proxy_mod.Policy("https://%s/anthropic" % HOST, dc.DEFAULT_MODEL, "low", RUBRIC)
+        cls.policy = proxy_mod.Policy("https://%s/anthropic" % HOST, dc.DEFAULT_MODEL, "low", RUBRIC).bound(
+            OBSERVATION, dc.MAX_OUTPUT_TOKENS)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -722,8 +803,9 @@ class ForwarderTests(unittest.TestCase):
         shutil.rmtree(cls.work)
 
     def forwarder(self, **kw: Any) -> proxy_mod.TrustedForwarder:
-        args: Dict[str, Any] = dict(_resolve_override={(HOST, 443): ("127.0.0.1", self.port)}, _allow_private=True,
-                                    _cafile=self.cert["cert"])
+        self.cap = secrets.token_urlsafe(dc.CAPABILITY_BYTES)
+        args: Dict[str, Any] = dict(capability=self.cap, _resolve_override={(HOST, 443): ("127.0.0.1", self.port)},
+                                    _allow_private=True, _cafile=self.cert["cert"])
         args.update(kw)
         f = proxy_mod.TrustedForwarder(self.policy, lambda: self.KEY, **args)
         f.start()
@@ -745,24 +827,65 @@ class ForwarderTests(unittest.TestCase):
                     return out
                 out += chunk
 
-    def post(self, port: int, body: Any, host: str = HOST, target: Optional[str] = None, extra: bytes = b"") -> bytes:
+    def post(self, port: int, body: Any, host: str = HOST, target: Optional[str] = None, extra: bytes = b"",
+             cap: Optional[str] = "") -> bytes:
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         target = target or "http://%s/anthropic/v1/messages" % HOST
+        key = self.cap if cap == "" else cap
         head = ("POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
-                % (target, host, len(data))).encode() + extra + b"\r\n"
-        return self.raw(port, head + data)
+                % (target, host, len(data))).encode()
+        if key is not None:
+            head += b"x-api-key: %s\r\n" % key.encode()
+        return self.raw(port, head + extra + b"\r\n" + data)
 
     def test_approved_request_is_forwarded_with_the_injected_key_only(self) -> None:
         f = self.forwarder()
         before = len(self.mock.requests)
-        out = self.post(f.address[1], good_body(), extra=b"x-api-key: attacker\r\nAuthorization: Bearer attacker\r\n")
+        out = self.post(f.address[1], good_body(), extra=b"Authorization: Bearer attacker\r\n")
         self.assertTrue(out.startswith(b"HTTP/1.1 200"), out[:40])
         self.assertIn(b"message_stop", out)
         req = self.mock.requests[before]
-        self.assertTrue(req["key_ok"])
+        self.assertTrue(req["key_ok"], "the capability was replaced by the real key")
         self.assertFalse(req["has_authorization"])
         self.assertEqual(req["path"], "/anthropic/v1/messages")
         self.assertEqual([a[:3] for a in f.audit_snapshot()], [("allow", "approved", 200)])
+
+    def test_capability_is_required_single_use_and_bound_to_the_launch(self) -> None:
+        f = self.forwarder()
+        port = f.address[1]
+        before = len(self.mock.requests)
+        # An unauthenticated local client (no / wrong capability) is refused before its body is read.
+        self.assertTrue(self.post(port, good_body(), cap=None).startswith(b"HTTP/1.1 401"))
+        self.assertTrue(self.post(port, good_body(), cap="x" * 43).startswith(b"HTTP/1.1 401"))
+        self.assertTrue(self.post(port, good_body(), cap=self.cap[:-1]).startswith(b"HTTP/1.1 401"))
+        # The capability is bound to THIS launch's observation and output-token limit.
+        tampered = good_body(messages=[{"role": "user", "content": [{"type": "text", "text": OBSERVATION + " extra"}]}])
+        self.assertTrue(self.post(port, tampered).startswith(b"HTTP/1.1 403"))
+        self.assertTrue(self.post(port, good_body(max_tokens=64000)).startswith(b"HTTP/1.1 403"))
+        self.assertTrue(self.post(port, good_body(max_tokens=True)).startswith(b"HTTP/1.1 403"))
+        self.assertEqual(len(self.mock.requests), before, "nothing reached upstream yet")
+        # First exact request is forwarded; the replay with the same capability is refused.
+        self.assertTrue(self.post(port, good_body()).startswith(b"HTTP/1.1 200"))
+        self.assertTrue(self.post(port, good_body()).startswith(b"HTTP/1.1 403"))
+        self.assertEqual(len(self.mock.requests), before + 1, "exactly one upstream request per launch")
+        self.assertEqual([a[0] for a in f.audit_snapshot()],
+                         ["deny_capability", "deny_capability", "deny_capability", "deny_body_observation",
+                          "deny_body_max_tokens", "deny_body_max_tokens", "allow", "deny_capability_spent"])
+        self.assertEqual(dc.audit_error_kind(f.audit_snapshot()), "policy_violation")
+        # A refused retry after a transient upstream failure is not a policy violation.
+        self.assertEqual(dc.audit_error_kind([("allow", "approved", 529, 1, 1), ("deny_capability_spent", "other", 403, 0, 0)]),
+                         "upstream_error")
+        with self.assertRaises(ValueError):
+            proxy_mod.TrustedForwarder(self.policy, lambda: self.KEY, capability="short")
+
+    def test_live_authorization_is_rechecked_immediately_before_sending(self) -> None:
+        allowed = {"v": False}
+        f = self.forwarder(authorize=lambda: allowed["v"])
+        before = len(self.mock.requests)
+        self.assertTrue(self.post(f.address[1], good_body()).startswith(b"HTTP/1.1 403"))
+        self.assertEqual(len(self.mock.requests), before)
+        self.assertEqual([a[0] for a in f.audit_snapshot()], ["deny_withdrawn"])
+        self.assertEqual(dc.audit_error_kind(f.audit_snapshot()), "binding_withdrawn")
 
     def test_every_non_approved_shape_is_denied_with_a_fixed_label(self) -> None:
         f = self.forwarder()
@@ -773,6 +896,8 @@ class ForwarderTests(unittest.TestCase):
             ("deny_target", lambda: self.post(port, good_body(), target="http://%s/anthropic/v1/complete" % HOST)),
             ("deny_target", lambda: self.post(port, good_body(), target="http://evil.example.com/anthropic/v1/messages")),
             ("deny_target", lambda: self.post(port, good_body(), target="http://%s:8443/anthropic/v1/messages" % HOST)),
+            ("deny_target", lambda: self.post(port, good_body(), target="http://%s:99999999/anthropic/v1/messages" % HOST)),
+            ("deny_target", lambda: self.post(port, good_body(), target="http://[::1/anthropic/v1/messages")),
             ("deny_body_tools", lambda: self.post(port, good_body(tools=[{"name": "bash"}]))),
             ("deny_body_tools", lambda: self.post(port, good_body(tool_choice={"type": "auto"}))),
             ("deny_body_model", lambda: self.post(port, good_body(model="other-model"))),
@@ -789,13 +914,16 @@ class ForwarderTests(unittest.TestCase):
             ("deny_transfer_coding", lambda: self.post(port, good_body(), extra=b"Transfer-Encoding: chunked\r\n")),
             ("deny_header_duplicate", lambda: self.post(port, good_body(), extra=b"Host: %s\r\n" % HOST.encode())),
         ]
-        for label, send in cases:
-            out = send()
-            self.assertRegex(out[:12], rb"^HTTP/1.1 4\d\d", label)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            for label, send in cases:
+                out = send()
+                self.assertRegex(out[:12], rb"^HTTP/1.1 4\d\d", label)
         decisions = [a[0] for a in f.audit_snapshot()]
         self.assertEqual(decisions, [label for label, _ in cases])
         self.assertEqual(len(self.mock.requests), before, "no denied request reached upstream")
         self.assertTrue(all(a[1] in ("approved", "other") for a in f.audit_snapshot()), "labels never carry host or path")
+        self.assertEqual(err.getvalue(), "", "no traceback carrying caller-controlled text")
 
     def test_non_public_upstream_address_is_refused_without_the_test_flag(self) -> None:
         f = self.forwarder(_allow_private=False)
@@ -807,6 +935,22 @@ class ForwarderTests(unittest.TestCase):
                              ("100.64.0.1", False), ("8.8.8.8", True), ("2606:4700:4700::1111", True)):
             self.assertEqual(proxy_mod.address_is_public(addr), public, addr)
 
+    def test_name_resolution_is_bounded(self) -> None:
+        f = self.forwarder(_resolve_override=None)
+
+        real = socket.getaddrinfo
+
+        def slow(host: Any, *a: Any, **k: Any) -> Any:
+            if host == HOST:  # only the forwarder's upstream lookup hangs
+                time.sleep(30)
+            return real(host, *a, **k)
+        with mock.patch.object(proxy_mod, "DNS_TIMEOUT_S", 0.3), mock.patch.object(proxy_mod.socket, "getaddrinfo", slow):
+            started = time.monotonic()
+            out = self.post(f.address[1], good_body())
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertTrue(out.startswith(b"HTTP/1.1 502"))
+        self.assertEqual([a[0] for a in f.audit_snapshot()], ["deny_upstream_dns"])
+
     def test_untrusted_upstream_certificate_is_refused(self) -> None:
         f = self.forwarder(_cafile=None)  # system trust store: the self-signed mock is not trusted
         out = self.post(f.address[1], good_body())
@@ -814,14 +958,17 @@ class ForwarderTests(unittest.TestCase):
         self.assertEqual([a[0] for a in f.audit_snapshot()], ["deny_upstream_tls"])
         self.assertEqual(dc.audit_error_kind(f.audit_snapshot()), "upstream_tls")
 
-    def test_connection_cap_and_bounded_audit_ring(self) -> None:
+    def test_capacity_is_taken_before_any_worker_thread_and_the_audit_ring_is_bounded(self) -> None:
         f = self.forwarder(max_connections=1)
         port = f.address[1]
         hog = socket.create_connection(("127.0.0.1", port), timeout=5)
         try:
             hog.sendall(b"POST ")
             time.sleep(0.3)
-            self.assertTrue(self.raw(port, b"").startswith(b"HTTP/1.1 503"))  # refused before reading
+            threads_before = threading.active_count()
+            for _ in range(10):
+                self.assertTrue(self.raw(port, b"").startswith(b"HTTP/1.1 503"))  # refused before reading
+            self.assertLessEqual(threading.active_count(), threads_before, "no worker thread per refused client")
         finally:
             hog.close()
         self.assertIn("deny_busy", [a[0] for a in f.audit_snapshot()])
@@ -842,7 +989,9 @@ class ForwarderTests(unittest.TestCase):
         hog = socket.create_connection(("127.0.0.1", f.address[1]), timeout=5)
         hog.sendall(b"POST ")
         time.sleep(0.2)
+        started = time.monotonic()
         f.stop()
+        self.assertLess(time.monotonic() - started, proxy_mod.STOP_JOIN_S + 1.5, "shutdown is bounded")
         self.assertEqual(hog.recv(4096)[:0], b"")
         hog.close()
 
@@ -853,6 +1002,7 @@ class ForwarderTests(unittest.TestCase):
         self.assertEqual(dc.audit_error_kind([("allow", "approved", 429, 1, 1)]), "rate_limited")
         self.assertIsNone(dc.audit_error_kind([("allow", "approved", 200, 1, 1)]))
         self.assertTrue({"auth_rejected", "policy_violation", "tool_event", "upstream_tls"} <= dc.HEALTH_KINDS)
+        self.assertNotIn("binding_withdrawn", dc.HEALTH_KINDS)
 
 
 # =============================================================================================
@@ -931,7 +1081,7 @@ class BrokerTests(unittest.TestCase):
         self.assertTrue(checks["db_tables_14"] and checks["db_role_shadow"] and checks["db_wal"] and checks["rubric_valid"]
                         and checks["binding_record_valid"])
 
-    def test_linked_or_swapped_leaf_is_refused_and_never_followed(self) -> None:
+    def test_a_failed_tree_check_backs_off_drain_wide_and_touches_nothing(self) -> None:
         elsewhere = real_tmp("elsewhere-")
         self.addCleanup(shutil.rmtree, elsewhere, True)
         b = self.broker()
@@ -939,16 +1089,258 @@ class BrokerTests(unittest.TestCase):
         os.rename(leaf, leaf + "-old")
         os.mkdir(leaf, 0o700)
         write_inbox(self.root, make_envelope(["om_a"]))
+        early = os.path.join(self.root, "inbox", "supervisor", "early.json")
+        with open(early, "w") as fh:
+            fh.write("{}")  # another NON-empty leaf must not turn the backoff into a 50 ms spin
         self.assertEqual(b.scan(), 0)
+        self.assertIsNotNone(b.tree_backoff)
+        b.drain(max_loops=5)
+        self.assertEqual(self.clock.sleeps, [2.0, 4.0, 8.0, 16.0, 32.0], "exponential, drain-wide")
         self.assertEqual(len(self.inbox()), 1, "a swapped leaf is not consumed")
-        self.assertIn("tree", b.stuck)
+        self.assertTrue(os.path.exists(early), "no leaf is traversed while the tree is unverified")
+        health = read_json(os.path.join(self.root, "health.json"))["tree"]
+        self.assertEqual((health["verified"], health["failures"]), (False, 6))
+        # A tree that is already bad at STARTUP: construction succeeds and the drain backs off.
         os.rmdir(os.path.join(self.root, "staging", "plugin"))
         os.symlink(elsewhere, os.path.join(self.root, "staging", "plugin"))
         with self.assertRaises(SystemExit):
             tb.init_shadow(self.root)
+        self.clock.sleeps.clear()
+        b2 = self.broker()
+        self.assertIsNone(b2.tree)
+        b2.drain(max_loops=3)
+        self.assertEqual(self.clock.sleeps, [1.0, 2.0, 4.0])
+        self.assertEqual(os.listdir(elsewhere), [])
+        self.assertTrue(os.path.exists(early))
+
+    def _old(self, path: str, follow: bool = True) -> None:
+        t = T0 / 1000 - 8 * 86400
+        os.utime(path, (t, t), follow_symlinks=follow)
+
+    def test_quarantine_is_pruned_only_through_verified_descriptors(self) -> None:
+        outside = real_tmp("outside-")
+        self.addCleanup(shutil.rmtree, outside, True)
+        target = os.path.join(outside, "victim.txt")
+        with open(target, "w") as fh:
+            fh.write("must survive")
+        rej = os.path.join(self.root, "rejected", "plugin")
+        old_file = os.path.join(rej, "1795000000000-0000abcd-old.json")
+        old_dir = os.path.join(rej, "1795000000000-0000abce-dir.json")
+        old_link = os.path.join(rej, "1795000000000-0000abcf-link.json")
+        foreign = os.path.join(rej, "foreign.txt")
+        fresh = os.path.join(rej, "1795666800000-0000abd0-new.json")
+        for p in (old_file, foreign, fresh):
+            with open(p, "w") as fh:
+                fh.write("x")
+        os.mkdir(old_dir)
+        with open(os.path.join(old_dir, "inner"), "w") as fh:
+            fh.write("x")
+        os.symlink(outside, old_link)
+        for p in (old_file, foreign, os.path.join(old_dir, "inner"), old_dir):
+            self._old(p)
+        self._old(old_link, follow=False)
+        b = self.broker()
+        b.prune_rejected(b.now_ms())
+        self.assertEqual(sorted(os.listdir(rej)), sorted([os.path.basename(foreign), os.path.basename(fresh)]))
+        self.assertTrue(os.path.exists(target), "a quarantined link is removed itself, never followed")
+        # Swap the quarantine directory for a link to an outside tree holding an "old quarantine" file.
+        os.makedirs(os.path.join(outside, "plugin"))
+        bait = os.path.join(outside, "plugin", "1795000000000-0000abcd-bait.json")
+        with open(bait, "w") as fh:
+            fh.write("x")
+        self._old(bait)
+        os.rename(os.path.join(self.root, "rejected"), os.path.join(self.root, "rejected-old"))
+        os.symlink(outside, os.path.join(self.root, "rejected"))
+        b.maintenance()  # retention is due (never ran): the failed tree check stops ALL of it
+        b.prune_rejected(b.now_ms())  # even a direct call refuses the unverified directory
+        b.drain(max_loops=2)
+        self.assertTrue(os.path.exists(bait) and os.path.exists(target))
+        self.assertIsNone(broker_db.kv_get(b.conn, "last_retention_ms"), "no maintenance on a failed tree")
+        # A leaf inside a verified parent swapped for a link is refused too.
+        os.unlink(os.path.join(self.root, "rejected"))
+        os.rename(os.path.join(self.root, "rejected-old"), os.path.join(self.root, "rejected"))
+        shutil.rmtree(rej)
+        os.symlink(os.path.join(outside, "plugin"), rej)
+        b.prune_rejected(b.now_ms())
+        self.assertTrue(os.path.exists(bait))
+
+    # -- live revocation / privacy (P0-A) and live reconfiguration (P0-D) ---------------------
+    def _switch_during_identity_check(self, b: tb.Broker, change: Any) -> None:
+        real = b.approval_identity
+
+        def switching(*a: Any, **k: Any) -> Any:
+            out = real(*a, **k)
+            change()  # lands while the (seconds-long) pre-launch identity check runs
+            return out
+        b.approval_identity = switching  # type: ignore[assignment]
+
+    def test_privacy_switch_during_the_identity_check_sends_nothing(self) -> None:
+        self.configure()
+        b = self.broker()
+        self.make_green(b)
+        write_inbox(self.root, make_envelope(["om_a"], text="请审批合同全文"))
+        self._switch_during_identity_check(b, lambda: write_binding(self.root, text_mode="metadata_only"))
+        b.drain()
+        self.assertEqual(self.fake.calls, [], "the classifier received 0 calls")
+        self.assertEqual(self.launches(b), 0)
+        self.assertEqual(tuple(b.conn.execute("SELECT status, attempts FROM observation").fetchone()), ("decided", 0))
+        self.assertEqual(b.conn.execute("SELECT class, decided_by FROM revision").fetchone()[:], ("fyi", "broker"))
+        self.assertNotIn("合同全文", b.conn.execute("SELECT payload FROM observation").fetchone()[0])
+
+    def test_unpair_during_the_identity_check_revokes_before_launch(self) -> None:
+        self.configure()
+        b = self.broker()
+        self.make_green(b)
+        write_inbox(self.root, make_envelope(["om_a"]))
+        self._switch_during_identity_check(b, lambda: write_binding(self.root, paired=False))
+        b.drain()
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(status_of(b.conn), ["expired_binding"])
+
+    def test_the_forwarder_gate_refuses_a_privacy_switch_while_the_child_runs(self) -> None:
+        self.configure()
+        root = self.root
+
+        class Gated(FakeClassifier):
+            preflight = None
+
+            def classify(inner, text: str, expected: Any, key: str) -> Any:
+                write_binding(root, text_mode="metadata_only")  # lands after launch, before the send
+                if inner.preflight is None or not inner.preflight():
+                    raise dc.ClassifierError("binding_withdrawn")
+                return FakeClassifier.classify(inner, text, expected, key)
+        gated = Gated({"om_a": "needs_you"})
+        b = self.broker(classifier_factory=lambda cfg, rubric: gated)
+        self.make_green(b)
+        write_inbox(self.root, make_envelope(["om_a"]))
+        b.drain()
+        self.assertIsNotNone(gated.preflight, "the Broker hands the live gate to the forwarder")
+        self.assertEqual(gated.calls, [], "nothing was classified (or sent)")
+        self.assertEqual(b.stats.get("withdrawn_at_forwarder"), 1)
+        self.assertEqual(tuple(b.conn.execute("SELECT status, attempts FROM observation").fetchone()), ("decided", 0))
+        self.assertEqual(b.conn.execute("SELECT class FROM revision").fetchone()[0], "fyi")
+        self.assertEqual(broker_db.health(b.conn)["status"], "green", "a withdrawal is not a health failure")
+
+    def test_live_reconfiguration_holds_the_next_launch(self) -> None:
+        self.configure()
+        b = self.broker()
+        self.make_green(b)
+        write_inbox(self.root, make_envelope(["om_a"]))
+        b.drain()
+        self.assertEqual(len(self.fake.calls), 1)
+        # configure-dsh publishes a new credential reference while this Broker keeps running.
+        cfg = read_json(os.path.join(self.root, "broker.json"))
+        cfg["dsh"]["keychain_account"] = "rotated"
+        tb.atomic_write(os.path.join(self.root, "broker.json"), json.dumps(cfg))
+        write_inbox(self.root, make_envelope(["om_b"]))
+        b.drain()
+        self.assertEqual(len(self.fake.calls), 1, "the classifier is not called after a live config change")
+        self.assertEqual(status_of(b.conn), ["decided", "held_health"])
+        self.assertEqual(broker_db.health(b.conn)["reason"], "fingerprint_mismatch")
+        self.assertEqual(self.launches(b), 1)
+
+    def test_config_published_during_the_identity_check_withdraws_the_launch(self) -> None:
+        self.configure()
+        b = self.broker()
+        self.make_green(b)
+        write_inbox(self.root, make_envelope(["om_a"]))
+
+        def publish() -> None:
+            cfg = read_json(os.path.join(self.root, "broker.json"))
+            cfg["dsh"]["base_url"] = "https://withdrawn.example.com/anthropic"
+            tb.atomic_write(os.path.join(self.root, "broker.json"), json.dumps(cfg))
+        self._switch_during_identity_check(b, publish)
+        b.drain(once=True)
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(self.launches(b), 0)
+        self.assertGreaterEqual(b.stats.get("withdrawn_before_launch", 0), 1)
+        self.assertEqual(tuple(b.conn.execute("SELECT status, attempts FROM observation").fetchone()), ("held_health", 0))
+
+    def test_content_digest_is_keyed_by_installation_identity(self) -> None:
+        self.configure()
+        fake = FakeClassifier({"om_probe_positive": "needs_you", "om_probe_negative": "ignore"})
+        b = self.broker(classifier_factory=lambda cfg, rubric: fake)
+        digests = {"n": 0}
+        real = dc.install_content_sha256
+
+        def counting(node: str, root: str) -> str:
+            digests["n"] += 1
+            return real(node, root)
+        with mock.patch.object(dc, "install_content_sha256", counting):
+            self.assertEqual(b.health_check()["status"], "green")
+            fp1 = broker_db.health(b.conn)["fingerprint"]
+            with open(os.path.join(self.root, "triage-rubric.v1.md"), "a") as fh:
+                fh.write("\nrubric-only change\n")
+            self.assertEqual(b.health_check()["status"], "green")
+            self.assertEqual(digests["n"], 1, "a rubric-only change reuses the installation digest")
+            self.assertNotEqual(broker_db.health(b.conn)["fingerprint"], fp1)
+            self.assertEqual(len(fake.calls), 4, "but it still needs fresh synthetic approval")
+            with open(os.path.join(self.fake_dsh, "lib", "bin.js"), "a") as fh:
+                fh.write("// changed\n")
+            self.assertEqual(b.health_check()["status"], "green")
+            self.assertEqual(digests["n"], 2, "an installation change re-hashes")
+
+    # -- caps, clocks, render isolation (P1-K / P1-J) -----------------------------------------
+    def test_nonpositive_caps_are_rejected_and_never_index_or_charge(self) -> None:
+        conn = broker_db.connect_memory()
+        for caps in ((0, 400), (60, 0), (-1, 400)):
+            self.assertEqual(broker_db.reserve_launch(conn, T0, *caps), (False, None))
+        for hourly, daily in ((0, 400), (60, 0), (-5, 400)):
+            with self.assertRaises(SystemExit):
+                tb.configure_dsh(self.root, "https://%s/anthropic" % HOST, dc.DEFAULT_MODEL, "low", "svc", "pilot",
+                                 daily, hourly)
+        self.configure()
+        b = self.broker()
+        self.make_green(b)
+        cfg = read_json(os.path.join(self.root, "broker.json"))
+        cfg["limits"]["hourly_launch_cap"] = 0
+        tb.atomic_write(os.path.join(self.root, "broker.json"), json.dumps(cfg))
+        write_inbox(self.root, make_envelope(["om_a"]))
+        b.drain()
+        self.assertEqual(self.fake.calls, [])
+        self.assertEqual(tuple(b.conn.execute("SELECT status, attempts FROM observation").fetchone()), ("admitted", 0))
+        self.assertGreater(b.stats.get("config_invalid", 0), 0)
         with self.assertRaises(SystemExit):
             tb.Broker(self.root)
-        self.assertEqual(os.listdir(elsewhere), [])
+
+    def test_every_reservation_reads_a_fresh_clock(self) -> None:
+        self.configure()
+        clock = self.clock
+
+        class Slow(FakeClassifier):
+            def classify(inner, text: str, expected: Any, key: str) -> Any:
+                clock.t += 5
+                return FakeClassifier.classify(inner, text, expected, key)
+        fake = Slow({"om_probe_positive": "needs_you", "om_probe_negative": "ignore"})
+        b = self.broker(classifier_factory=lambda cfg, rubric: fake)
+
+        def slow_digest(node: str, root: str) -> str:
+            clock.t += 180  # the full content digest takes minutes
+            return "d" * 64
+        with mock.patch.object(dc, "install_content_sha256", slow_digest):
+            self.assertEqual(b.health_check()["status"], "green")
+        self.assertEqual(broker_db.kv_json(b.conn, "launches", []), [T0 + 180_000, T0 + 185_000])
+
+    def test_one_unrenderable_observation_never_fails_its_neighbours(self) -> None:
+        self.configure()
+        b = self.broker()
+        self.make_green(b)
+        write_inbox(self.root, make_envelope(["om_bad"]))
+        write_inbox(self.root, make_envelope(["om_ok"]))
+        b.scan()
+        # A row admitted before timestamps were bounded: its payload cannot be rendered.
+        row = b.conn.execute("SELECT obs_id, payload FROM observation ORDER BY obs_id").fetchall()
+        bad = next(r for r in row if "om_bad" in r[1])
+        body = json.loads(bad[1])
+        body["triggers"][0]["create_time_ms"] = 10 ** 20
+        b.conn.execute("UPDATE observation SET payload=? WHERE obs_id=?", (json.dumps(body), bad[0]))
+        for _ in range(3):
+            b.drain(once=True)
+            self.clock.t += 61
+        self.assertEqual([c[1] for c in self.fake.calls], [["om_ok"]])
+        statuses = dict(b.conn.execute("SELECT obs_id, status FROM observation").fetchall())
+        self.assertEqual(statuses[bad[0]], "failed", "charged to itself only")
+        self.assertEqual(sorted(statuses.values()), ["decided", "failed"])
 
     def test_configure_dsh_saves_no_secret_validates_ids_and_quotes(self) -> None:
         cmd = tb.configure_dsh(self.root, "https://api.example.com/anthropic", dc.DEFAULT_MODEL, "low",

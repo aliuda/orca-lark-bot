@@ -186,6 +186,8 @@ export class BridgeWorkerController {
   private settings: BridgeSettings = parseSettings({})
   private appSecret: string | null = null
   private transport: LarkTransport | null = null
+  /** Bumped by every connect/disconnect: a factory result from an older generation is discarded. */
+  private connectGeneration = 0
   private callbackServer: LocalCallbackServer | null = null
   private stopped = false
   private updatingSettingsFromPanel = false
@@ -502,9 +504,11 @@ export class BridgeWorkerController {
   private applyOwnerWatch(): void {
     if (this.stopped) return
     const { ids, invalid } = parseWatchChatIds(this.settings.watchChatIds ?? '')
+    const current = this.engine.getOwnerWatch()
     if (ids.length === 0) {
       // Switched off: the old instance publishes an inactive binding, so the Broker holds its work.
       this.engine.setOwnerWatch(null, undefined, { revoke: true })
+      if (current) this.watchBindingTail = current.bindingSettled()
       return
     }
     const config: WatchConfig = {
@@ -513,15 +517,22 @@ export class BridgeWorkerController {
       textMode: this.settings.watchTextMode ?? 'full',
       inboxRoot: resolveWatchInboxDir(this.settings.watchInboxDir)
     }
-    const current = this.engine.getOwnerWatch()
     const info = { inboxDir: config.inboxRoot, invalidChatIds: invalid.length }
     if (current && current.enabled && current.sameConfig(config)) {
       // Unchanged configuration: keep the running instance and its batches.
       this.engine.setOwnerWatch(current, info)
       return
     }
+    // Replacement: descriptor writes are serialized across instances. When the inbox root moves,
+    // the old instance first DEACTIVATES its root (inactive descriptor), and the new instance
+    // publishes its own descriptor only after that write settled.
+    if (current) {
+      current.dispose({ revoke: current.inboxRoot !== config.inboxRoot })
+      this.watchBindingTail = current.bindingSettled()
+    }
     const watch = new OwnerMentionWatch({
       config,
+      predecessor: this.watchBindingTail,
       getTransport: () => this.transport,
       getOwnerState: () => this.store.getOwnerState(),
       names: this.engine.watchNameLookup(),
@@ -537,6 +548,8 @@ export class BridgeWorkerController {
   }
 
   private bindingSync: Promise<void> | null = null
+  /** Binding-descriptor writes of the most recently replaced or removed watch. */
+  private watchBindingTail: Promise<void> = Promise.resolve()
 
   /**
    * Keeps the watch's app-scoped pairing epoch and the Broker-facing binding descriptor current
@@ -614,6 +627,7 @@ export class BridgeWorkerController {
   }
 
   async connectTransport(): Promise<{ ok: boolean; state: ConnectionSnapshot['state']; error?: string }> {
+    const generation = ++this.connectGeneration
     await this.reloadConfig()
     if (this.stopped) {
       return { ok: false, state: 'offline', error: 'Worker stopped' }
@@ -639,19 +653,44 @@ export class BridgeWorkerController {
     }
 
     try {
+      // The credentials this transport authenticates with, captured together with the connection
+      // generation BEFORE the (asynchronous) factory runs. Mutable settings are never re-read to
+      // label the result: a transport is always bound to the snapshot it was built from.
       const secret = this.appSecret!
+      const snapshot = {
+        settings: this.settings,
+        appId: this.settings.appId,
+        domain: this.settings.domain,
+        transportMode: this.settings.transportMode,
+        secret
+      }
+      if (generation !== this.connectGeneration) {
+        return { ok: false, state: this.transportStatus.state, error: 'Superseded by a newer connection' }
+      }
       const transport = this.overrides?.createTransport
-        ? await this.overrides.createTransport(this.settings, secret)
-        : await createLarkTransport(this.settings.transportMode, {
-            appId: this.settings.appId,
-            appSecret: secret,
-            domain: this.settings.domain,
+        ? await this.overrides.createTransport(snapshot.settings, snapshot.secret)
+        : await createLarkTransport(snapshot.transportMode, {
+            appId: snapshot.appId,
+            appSecret: snapshot.secret,
+            domain: snapshot.domain,
             log: (msg) => this.orca.log(msg)
           })
 
       if (this.stopped) {
         await transport.stop().catch(() => undefined)
         return { ok: false, state: 'offline', error: 'Worker stopped' }
+      }
+      const superseded =
+        generation !== this.connectGeneration ||
+        this.settings.appId !== snapshot.appId ||
+        this.settings.domain !== snapshot.domain ||
+        this.settings.transportMode !== snapshot.transportMode ||
+        this.appSecret !== snapshot.secret
+      if (superseded) {
+        // Settings or a newer connect changed while the factory was pending: this transport never
+        // becomes live and never gets a message callback (it cannot emit under any App ID).
+        await transport.stop().catch(() => undefined)
+        return { ok: false, state: this.transportStatus.state, error: 'Superseded by a newer connection' }
       }
 
       this.transport = transport
@@ -664,7 +703,10 @@ export class BridgeWorkerController {
 
       // The read-only watch accepts events only from THIS transport while it is the live one,
       // authenticated for this App ID (a stopping transport can never relabel traffic).
-      const origin = { appId: this.settings.appId, live: () => this.transport === transport && !this.stopped }
+      const origin = {
+        appId: snapshot.appId,
+        live: () => this.transport === transport && !this.stopped && generation === this.connectGeneration
+      }
       await transport.start(
         // Resolves after durable acceptance (Phase 1) so the transport can ACK; `completion`
         // carries the asynchronous Phase 2.
@@ -729,6 +771,7 @@ export class BridgeWorkerController {
   }
 
   async disconnectTransport(): Promise<void> {
+    this.connectGeneration++ // a connect still awaiting its factory is discarded when it returns
     if (this.transport) {
       await this.transport.stop().catch(() => undefined)
       this.transport = null

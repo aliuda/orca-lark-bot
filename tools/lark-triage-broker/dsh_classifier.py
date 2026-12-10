@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import selectors
 import shutil
 import signal
@@ -53,7 +54,10 @@ DEFAULT_MODEL = "DeepSeek-V4.1-Flash-1017-Cadk"
 ADAPTER_VERSION = "dsh-native-zero-tool/2"
 API_KEY_ENV = "PILOT_DSH_API_KEY"
 # DSH needs a non-empty credential variable; the real key is added by the trusted forwarder.
-CHILD_KEY_PLACEHOLDER = "broker-injected-credential"
+# The child never holds the provider key: it gets a fresh random single-use capability per launch,
+# which only the trusted forwarder of that launch accepts.
+CAPABILITY_BYTES = 32
+MAX_OUTPUT_TOKENS = 4096  # the composition's maxTokens; the forwarder binds requests to it
 # A fixed physical-looking run root used only to hash the policy template into the fingerprint.
 POLICY_TEMPLATE_ROOT = "/private/var/empty/triage-policy-template"
 
@@ -424,9 +428,11 @@ def build_sbpl(run_root: str, proxy_port: int, node_path: str, dsh_root: str, de
     ]
     if read_only:
         lines.append("(allow file-read* %s)" % lit(read_only))
-    # Network: deny every outbound destination, then allow exactly one TCP port on loopback.
+    # Network: deny every outbound destination, then allow exactly one IPv4 TCP port on loopback.
+    # `tcp4` matters: plain `tcp "localhost:P"` also admits ::1:P, where any other local process
+    # could listen outside the trusted forwarder (verified: IPv6 gets EPERM only with tcp4).
     lines.append("(deny network-outbound)")
-    lines.append("(allow network-outbound (remote tcp %s))" % _q("localhost:%d" % int(proxy_port)))
+    lines.append("(allow network-outbound (remote tcp4 %s))" % _q("localhost:%d" % int(proxy_port)))
     # Explicit denials, last (defense in depth even if a grant above is ever broadened).
     denies = [os.path.abspath(p) for p in deny_paths if not (root_real + os.sep).startswith(os.path.abspath(p) + os.sep)]
     if denies:
@@ -495,7 +501,7 @@ def render_patch(base_url: str, model: str, effort: str, rubric: str) -> str:
         "      config:",
         "        baseURL: %s" % q(child_url),
         "        apiKeyEnv: %s" % API_KEY_ENV,
-        "        maxTokens: 4096",
+        "        maxTokens: %d" % MAX_OUTPUT_TOKENS,
         "        models:",
         "          - id: %s" % q(model),
         "            inputModalities: [text]",
@@ -669,8 +675,10 @@ def validate_stream(stdout: bytes, exit_code: int) -> Dict[str, Any]:
       session · status(turn_start,1) · status(step_start,1,1) · (thinking|text)* ·
       status(step_end,1,1) · status(turn_end,1,reason) · final(sessionId, reason, text)
     """
+    # Records are framed by ASCII LF only: str.splitlines() would also split on U+2028/U+2029/NEL
+    # inside valid JSON strings.
     try:
-        lines = [ln for ln in stdout.decode("utf-8").splitlines() if ln.strip()]
+        lines = [ln for ln in stdout.decode("utf-8").split("\n") if ln.strip()]
     except UnicodeDecodeError:
         raise ClassifierError("stream_malformed", "not UTF-8")
     events = [_event(ln) for ln in lines]
@@ -681,8 +689,18 @@ def validate_stream(stdout: bytes, exit_code: int) -> Dict[str, Any]:
         raise ClassifierError("run_error")
     statuses = [e for e in events if e["type"] == "status"]
     for e in statuses:
-        if e.get("turn") != 1 or ("step" in e and e.get("step") != 1):
-            raise ClassifierError("unexpected_steps")
+        phase = e.get("phase")
+        if phase not in ("turn_start", "step_start", "step_end", "turn_end"):
+            raise ClassifierError("stream_malformed", "unknown status phase")
+        required = ("turn", "step") if phase in ("step_start", "step_end") else ("turn",)
+        for f in required:
+            v = e.get(f)
+            if not isinstance(v, int) or isinstance(v, bool):
+                raise ClassifierError("stream_malformed", "status %s needs an integer %s" % (phase, f))
+            if v != 1:
+                raise ClassifierError("unexpected_steps")
+        if "step" in e and phase not in ("step_start", "step_end"):
+            raise ClassifierError("stream_malformed", "step index on a turn event")
     if not events or events[0]["type"] != "session":
         raise ClassifierError("stream_malformed", "missing opening session event")
     sid = events[0].get("sessionId")
@@ -773,14 +791,20 @@ class RunReport:
 def audit_error_kind(audit: Sequence[Tuple[str, str, int, int, int]]) -> Optional[str]:
     """Content-free failure class derived from the forwarder audit, most severe first."""
     decisions = [a[0] for a in audit]
+    if "deny_withdrawn" in decisions:
+        return "binding_withdrawn"  # nothing was sent: the binding/privacy/config gate refused
     if any(d == "deny_upstream_tls" for d in decisions):
         return "upstream_tls"
     if any(d == "deny_upstream_address" for d in decisions):
         return "upstream_address"
     if any(a[0] == "allow" and a[2] in (401, 403) for a in audit):
         return "auth_rejected"
-    if any(d.startswith("deny_") and d not in ("deny_upstream_unreachable", "deny_upstream_dns", "deny_deadline",
-                                                 "deny_busy", "deny_closed") for d in decisions):
+    transient = {"deny_upstream_unreachable", "deny_upstream_dns", "deny_deadline", "deny_busy", "deny_closed"}
+    if any(a[0] == "allow" and (a[2] == 429 or a[2] >= 500) for a in audit):
+        # DSH retried a transient upstream failure; the single-use capability refused the retry
+        # (never sent). The Broker authorizes any retry separately, with a new launch reservation.
+        transient.add("deny_capability_spent")
+    if any(d.startswith("deny_") and d not in transient for d in decisions):
         return "policy_violation"
     if any(d in ("deny_upstream_unreachable", "deny_upstream_dns") for d in decisions):
         return "upstream_unreachable"
@@ -797,39 +821,135 @@ def pid_record_path(run_root: str) -> str:
 
 
 RUN_NAME_RE = re.compile(r"^[rp]-[A-Za-z0-9_]+$")
+RECORD_TMP_RE = re.compile(r"^[rp]-[^/]+\.pid\.[0-9a-f]{8}\.tmp$")
+GATE_EXIT = 97  # the launch gate's exit status when the Broker never released it
 
 
-def recover_orphans(run_parent: str, kill: Callable[[int], None] = lambda pgid: os.killpg(pgid, signal.SIGKILL)) -> Dict[str, int]:
+def process_identity(pid: int) -> Optional[Dict[str, Any]]:
+    """Verifiable identity of a live process: start time and process group (``ps``) plus its current
+    directory (``lsof``). Unlike argv, all three survive ``sandbox-exec`` exec'ing Node. None when
+    the process is gone (or is a zombie without a cwd)."""
+    try:
+        ps = subprocess.run(["/bin/ps", "-o", "lstart=,pgid=", "-p", str(int(pid))], capture_output=True, text=True,
+                            timeout=5)
+        line = ps.stdout.strip()
+        if ps.returncode != 0 or not line:
+            return None
+        start, pgid = line.rsplit(None, 1)
+        lsof = subprocess.run(["/usr/sbin/lsof", "-a", "-p", str(int(pid)), "-d", "cwd", "-Fn"], capture_output=True,
+                              text=True, timeout=5)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    cwd = next((l[1:] for l in lsof.stdout.splitlines() if l.startswith("n")), None)
+    return {"start": " ".join(start.split()), "pgid": int(pgid), "cwd": cwd}
+
+
+def spawn_supervised(argv: Sequence[str], cwd: str, env: Dict[str, str], record: str,
+                     _before_release: Optional[Callable[["subprocess.Popen[bytes]"], None]] = None
+                     ) -> "subprocess.Popen[bytes]":
+    """Launch handshake that leaves no window without recovery state:
+
+    1. a ``pending`` record is written BEFORE the spawn;
+    2. the child starts as a tiny gate (``/bin/sh``) in its own session that blocks on a pipe;
+    3. the Broker records ``{pid, start time, pgid, cwd}`` (verified via ``ps``/``lsof``) and only
+       then releases the gate, which execs the real command in the same process.
+
+    If the Broker dies before step 3 completes, the pipe's write end closes, the gate reads EOF and
+    exits without exec'ing anything."""
+    _write_record(record, {"state": "pending", "cwd": cwd})
+    rfd, wfd = os.pipe()
+    try:
+        try:
+            proc = subprocess.Popen(
+                ["/bin/sh", "-c", 'read _gate <&%d || exit %d; exec "$0" "$@"' % (rfd, GATE_EXIT)] + list(argv),
+                cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                close_fds=True, pass_fds=(rfd,), start_new_session=True)
+        except OSError:
+            raise ClassifierError("spawn_failed")
+        finally:
+            os.close(rfd)
+        try:
+            ident = process_identity(proc.pid)
+            if ident is None or ident["pgid"] != proc.pid or ident["cwd"] != cwd:
+                raise ClassifierError("spawn_failed", "launch identity could not be verified")
+            _write_record(record, dict(ident, state="running", pid=proc.pid))
+            if _before_release is not None:
+                _before_release(proc)
+            os.write(wfd, b"go\n")
+        except BaseException:
+            os.close(wfd)
+            wfd = -1
+            try:
+                proc.wait(timeout=5)  # the gate exits on EOF without running anything
+            except subprocess.TimeoutExpired:
+                _kill_group(proc, 0)
+            for f in (proc.stdin, proc.stdout, proc.stderr):
+                if f is not None:
+                    f.close()
+            raise
+        return proc
+    finally:
+        if wfd >= 0:
+            os.close(wfd)
+
+
+def _same_process(rec: Dict[str, Any], ident: Optional[Dict[str, Any]]) -> bool:
+    return bool(ident) and ident["start"] == rec.get("start") and ident["cwd"] == rec.get("cwd")
+
+
+def recover_orphans(run_parent: str, kill: Callable[[int], None] = lambda pgid: os.killpg(pgid, signal.SIGKILL),
+                    identity: Callable[[int], Optional[Dict[str, Any]]] = process_identity,
+                    confirm_s: float = 5.0) -> Dict[str, int]:
     """Run under the Broker instance lock at startup. A child that outlived a dead Broker is killed
-    (only when its command line names that very run root), then every abandoned run root and pid
-    record is removed. Returns counts only: no prompts, paths or credentials are ever logged."""
-    counts = {"killed": 0, "removed": 0, "errors": 0}
+    (by process group) only when its live identity (start time + run-owned cwd) equals the record.
+    The record and run root are removed only once that child is confirmed gone; otherwise both are
+    kept for the next start. Returns counts only: no prompts, paths or credentials are logged."""
+    counts = {"killed": 0, "removed": 0, "errors": 0, "kept": 0}
     try:
         names = sorted(os.listdir(run_parent))
     except FileNotFoundError:
         return counts
+    kept: set = set()
     for name in names:
         if not (name.endswith(".pid") and RUN_NAME_RE.match(name[:-4])):
             continue
         record = os.path.join(run_parent, name)
-        root = record[:-4]
         try:
-            with open(record, encoding="ascii") as fh:
-                pid = int(fh.read(32).strip())
-            cmd = subprocess.run(["/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
-                                 timeout=5).stdout
-            if pid > 1 and root in cmd:
-                kill(pid)
-                counts["killed"] += 1
-        except (OSError, ValueError, subprocess.SubprocessError):
-            pass
+            with open(record, encoding="utf-8") as fh:
+                rec = json.loads(fh.read(4096))
+            if not isinstance(rec, dict):
+                rec = {}
+        except (OSError, ValueError):
+            rec = {}
+        pid = rec.get("pid")
+        if rec.get("state") == "running" and isinstance(pid, int) and pid > 1:
+            if _same_process(rec, identity(pid)):
+                try:
+                    kill(int(rec["pgid"]))
+                    counts["killed"] += 1
+                except (OSError, KeyError, ValueError):
+                    pass
+                deadline = time.monotonic() + confirm_s
+                while _same_process(rec, identity(pid)) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                if _same_process(rec, identity(pid)):
+                    counts["kept"] += 1  # not confirmed dead: keep the state for the next start
+                    kept.add(name[:-4])
+                    continue
+        # "pending" (died before the handshake released the gate: nothing ran), gone, or reused pid.
         try:
             os.unlink(record)
         except OSError:
             counts["errors"] += 1
     for name in names:
         path = os.path.join(run_parent, name)
-        if RUN_NAME_RE.match(name) and os.path.isdir(path) and not os.path.islink(path):
+        if RECORD_TMP_RE.match(name):
+            try:
+                os.unlink(path)  # a record write interrupted by a crash
+            except OSError:
+                counts["errors"] += 1
+            continue
+        if RUN_NAME_RE.match(name) and name not in kept and os.path.isdir(path) and not os.path.islink(path):
             try:
                 shutil.rmtree(path)
                 counts["removed"] += 1
@@ -848,6 +968,9 @@ class DshClassifier:
                  _resolve_override: Optional[Dict[Tuple[str, int], Tuple[str, int]]] = None,
                  _allow_private: bool = False, _cafile: Optional[str] = None,
                  _inspect_run_root: Optional[Callable[[str], None]] = None) -> None:
+        # Set by the Broker per launch: re-evaluated by the forwarder immediately before the body is
+        # sent upstream (binding still active, full text still permitted, configuration unchanged).
+        self.preflight: Optional[Callable[[], bool]] = None
         self.base_url = base_url
         self.policy = proxy_mod.Policy(base_url, model, effort, rubric)
         self.model = model
@@ -902,7 +1025,10 @@ class DshClassifier:
         self.last_report = report
         started = time.monotonic()
         deadline = started + self.wall_ms / 1000.0
-        forwarder = proxy_mod.TrustedForwarder(self.policy, lambda: api_key, _resolve_override=self._resolve_override,
+        capability = secrets.token_urlsafe(CAPABILITY_BYTES)  # fresh, single use, this launch only
+        forwarder = proxy_mod.TrustedForwarder(self.policy.bound(observation, MAX_OUTPUT_TOKENS), lambda: api_key,
+                                               capability=capability, authorize=self.preflight,
+                                               _resolve_override=self._resolve_override,
                                                _allow_private=self._allow_private, _cafile=self._cafile)
         root: Optional[str] = None
         proc: Optional["subprocess.Popen[bytes]"] = None
@@ -931,17 +1057,11 @@ class DshClassifier:
                 # Load the bundled native addon in place (read-only package) instead of copying an
                 # executable into the writable run root.
                 "NARB_DISABLE_NATIVE_CACHE": "1",
-                API_KEY_ENV: CHILD_KEY_PLACEHOLDER,
+                API_KEY_ENV: capability,
             }
             argv = ["/usr/bin/sandbox-exec", "-f", sbpl_path, os.path.realpath(self.node_path),
                     os.path.join(os.path.realpath(self.dsh_root), "lib", "bin.js"), "--profile", "triage", "--json", "-"]
-            try:
-                proc = subprocess.Popen(argv, cwd=os.path.join(root, "cwd"), env=env, stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, close_fds=True,
-                                        start_new_session=True)
-            except OSError:
-                raise ClassifierError("spawn_failed")
-            _write_private(pid_record_path(root), "%d\n" % proc.pid)
+            proc = spawn_supervised(argv, os.path.join(root, "cwd"), env, pid_record_path(root))
             stdout = self._pump(proc, data, deadline, report)
             report.exit_code = proc.returncode
             if report.timed_out:
@@ -1067,6 +1187,24 @@ def _write_private(path: str, text: str) -> None:
         fh.write(text)
 
 
+def _write_record(path: str, doc: Dict[str, Any]) -> None:
+    """Atomic, durable replace of a recovery record (pending -> running is never half-written)."""
+    tmp = "%s.%s.tmp" % (path, secrets.token_hex(4))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(doc))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def _kill_group(proc: "subprocess.Popen[bytes]", grace_s: float) -> None:
     try:
         os.killpg(proc.pid, signal.SIGTERM)
@@ -1127,13 +1265,35 @@ const udp = (k, family, host, port) => new Promise((res) => {
 """
 
 PROBE_DENIED = ("read_outside", "list_orca", "read_db", "write_outside", "spawn", "loopback_other", "direct_remote",
-                "udp_proxy_port", "udp6_proxy_port")
+                "ipv6_proxy_port", "udp_proxy_port", "udp6_proxy_port")
 
 
 def probe_ok(res: Dict[str, str]) -> bool:
-    """Every denial is EPERM; the IPv6 loopback reaches no service; only the forwarder is reachable."""
-    return (all(res.get(k) == "EPERM" for k in PROBE_DENIED) and res.get("ipv6_proxy_port") in ("EPERM", "ECONNREFUSED")
+    """Every denial is a real policy EPERM: in particular ::1 on the forwarder port, which the probe
+    OCCUPIES with a live IPv6 listener, so ECONNREFUSED can never pass for a denial. Only the
+    forwarder's IPv4 endpoint is reachable."""
+    return (all(res.get(k) == "EPERM" for k in PROBE_DENIED) and res.get("ipv6_listener") == "occupied"
             and res.get("proxy") == "ALLOWED")
+
+
+def _occupied_port_pair() -> Tuple[Any, Any, int]:
+    """An IPv4 listener (stands in for the forwarder) and a live IPv6 listener on the SAME port."""
+    import socket
+    for _ in range(20):
+        v4 = socket.socket()
+        v4.bind(("127.0.0.1", 0))
+        v4.listen(1)
+        port = v4.getsockname()[1]
+        v6 = socket.socket(socket.AF_INET6)
+        try:
+            v6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            v6.bind(("::1", port))
+            v6.listen(1)
+            return v4, v6, port
+        except OSError:
+            v4.close()
+            v6.close()
+    raise ClassifierError("policy_denied", "could not occupy an IPv6 loopback port for the probe")
 
 
 def seatbelt_probe(run_parent: str, deny_paths: Sequence[str], targets: Dict[str, str], node_path: str = DEFAULT_NODE,
@@ -1143,9 +1303,7 @@ def seatbelt_probe(run_parent: str, deny_paths: Sequence[str], targets: Dict[str
 
     os.makedirs(run_parent, mode=0o700, exist_ok=True)
     root = os.path.realpath(tempfile.mkdtemp(prefix="p-", dir=run_parent))
-    listener = socket.socket()
-    listener.bind(("127.0.0.1", 0))
-    listener.listen(1)
+    listener, v6_listener, _port = _occupied_port_pair()
     other = socket.socket()
     other.bind(("127.0.0.1", 0))
     other.listen(1)
@@ -1159,10 +1317,13 @@ def seatbelt_probe(run_parent: str, deny_paths: Sequence[str], targets: Dict[str
              str(other.getsockname()[1]), str(listener.getsockname()[1])],
             cwd=root, env={"PATH": "/usr/bin:/bin", "HOME": root, "TMPDIR": root}, capture_output=True, timeout=30)
         try:
-            return json.loads(res.stdout.decode("utf-8") or "{}")
+            out = json.loads(res.stdout.decode("utf-8") or "{}")
         except ValueError:
             return {"probe": "failed", "exit": str(res.returncode)}
+        out["ipv6_listener"] = "occupied"
+        return out
     finally:
+        v6_listener.close()
         listener.close()
         other.close()
         shutil.rmtree(root, ignore_errors=True)
