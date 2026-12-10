@@ -468,15 +468,19 @@ test('setup wizard: checklist, ready-to-paste commands with the real plugin path
   assert.match(groupAutomation, /--bot MyBot/)
   assert.match(groupAutomation, /--on "webhook\.call subject-from=body\.conversation_key pick=/)
   assert.ok(view.find({ text: /合并依据推荐/ }))
-  // Both carry the Orca-side item rules; only the per-group one adds this group and 状态.
+  // Both point the Bot at the protocol reference in the verified plugin folder (the Bot runs in its
+  // own home folder, so the path is absolute); only the per-group one adds this group.
   for (const command of [automation, groupAutomation]) {
-    assert.match(command, /orca bot item list --all --json/)
-    assert.match(command, /飞书话题：<conversation_key>/)
+    assert.ok(
+      command.includes('先读「/Users/dev/Library/Application Support/Orca/plugins/lark-bot-bridge/docs/bot-bridge-protocol.md」'),
+      command
+    )
+    assert.equal(command.includes('<PLUGIN_DIR>'), false)
   }
-  assert.equal(automation.includes('orca bot item list --here'), false)
+  assert.equal(automation.includes('只接飞书群'), false)
   assert.match(groupAutomation, /--name "Feishu Bot Bridge \(<群名>\)"/)
   assert.match(groupAutomation, /只接飞书群「<群名>」/)
-  assert.match(groupAutomation, /orca bot item list --here/)
+  assert.ok(view.find({ text: /--runs-in chat。/ }))
   assert.ok(view.find({ text: /两处\s*<群名>/ }))
 
   // Not a URL: refused in the panel.
@@ -506,6 +510,9 @@ test('setup wizard: checklist, ready-to-paste commands with the real plugin path
     )
   )
   assert.ok(view.find({ text: /命令里用了占位符/ }))
+  const unresolved = codeViews(view).find((c) => c.startsWith('orca automations create'))
+  assert.ok(unresolved?.includes('先读「<PLUGIN_DIR>/docs/bot-bridge-protocol.md」'), unresolved)
+  assert.ok(view.find({ text: /命令里的 <PLUGIN_DIR> 同样要换成插件目录/ }))
   assert.match(view.find({ type: 'ListItem', label: 'MCP 工具' })?.text ?? '', /完成/)
 
   assert.deepEqual(view.errors, [])
