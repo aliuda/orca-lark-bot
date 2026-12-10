@@ -95,6 +95,26 @@ export function resolveBotRoutes(params: {
   }
 }
 
+/**
+ * Feishu Card 2.0 `text_tag` colors used to tell Bots apart. None of them is a status color
+ * (blue / wathet / green / red / yellow / orange carry request state on the card header).
+ */
+export const BOT_TAG_COLORS = ['indigo', 'violet', 'turquoise', 'lime'] as const
+export type BotTagColor = (typeof BOT_TAG_COLORS)[number]
+
+/**
+ * Deterministic Bot tag color: the default Bot is always `indigo`; extra `botRoutes` entries take
+ * `violet`, `turquoise`, `lime` in their configured order (cycling). Unknown names get `indigo`.
+ */
+export function botTagColor(routes: readonly BotRouteEntry[], botName: string): BotTagColor {
+  const target = botName.trim().toLowerCase()
+  const extras = routes.filter((r) => !r.isDefault)
+  const index = extras.findIndex((r) => r.name.toLowerCase() === target)
+  if (index < 0) return 'indigo'
+  const palette = BOT_TAG_COLORS.slice(1)
+  return palette[index % palette.length]
+}
+
 export function findBotRouteByName(
   routes: readonly BotRouteEntry[],
   candidateName: string

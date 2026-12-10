@@ -595,7 +595,8 @@ test('transports: history and member lookups map to IM v1 requests (direct and n
     container_id: 'oc_g',
     sort_type: 'ByCreateTimeDesc',
     page_size: '50',
-    end_time: '1700000000'
+    end_time: '1700000000',
+    card_msg_content_type: 'user_card_content'
   })
   assert.equal(page.hasMore, true)
   assert.equal(page.pageToken, 'pt_2')
@@ -611,7 +612,8 @@ test('transports: history and member lookups map to IM v1 requests (direct and n
     container_id: 'omt_1',
     sort_type: 'ByCreateTimeDesc',
     page_size: '50',
-    page_token: 'pt_2'
+    page_token: 'pt_2',
+    card_msg_content_type: 'user_card_content'
   })
 
   nextBody = {
@@ -651,7 +653,14 @@ test('transports: history and member lookups map to IM v1 requests (direct and n
   assert.deepEqual(calls.at(-1), {
     method: 'GET',
     url: '/open-apis/im/v1/messages',
-    params: { container_id_type: 'chat', container_id: 'oc_g', sort_type: 'ByCreateTimeDesc', page_size: '50', end_time: '9' },
+    params: {
+      container_id_type: 'chat',
+      container_id: 'oc_g',
+      sort_type: 'ByCreateTimeDesc',
+      page_size: '50',
+      end_time: '9',
+      card_msg_content_type: 'user_card_content'
+    },
     signal: undefined,
     timeout: 10_000
   })

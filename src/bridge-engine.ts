@@ -53,13 +53,15 @@ import type {
   LarkTransport
 } from './lark/types'
 import {
+  botTagColor,
   findBotRouteByName,
   maskWebhookUrl,
   parseAllowedGroups,
   resolveBotRoutes,
   routesForChat,
   summarizeBotRoutes,
-  type AllowedGroupEntry
+  type AllowedGroupEntry,
+  type BotTagColor
 } from './routes'
 import type { BridgeStore } from './store'
 import {
@@ -140,6 +142,24 @@ export interface BridgeEngineOptions {
   onNotify?: (title: string, body: string) => void
   now?: () => number
   log?: (msg: string) => void
+  /** Minimum spacing of progress-card PATCHes per request (default `PROGRESS_PATCH_INTERVAL_MS`). */
+  progressPatchIntervalMs?: number
+}
+
+/**
+ * Progress cards are PATCHed at most once per this interval per request: the first progress goes
+ * out at once, later ones within the window coalesce and only the latest frame is sent (Feishu
+ * allows 5 QPS per message; intermediate frames used to be dropped silently above that).
+ */
+export const PROGRESS_PATCH_INTERVAL_MS = 2000
+/** Upper bound for `drainProgressFlushes()` (a PATCH is itself bounded by the HTTP timeout). */
+export const PROGRESS_DRAIN_TIMEOUT_MS = 10_000
+
+/** `dirty`: a coalesced frame is waiting for the window's flush (cleared by every PATCH sent). */
+interface ProgressThrottle {
+  lastAt: number
+  dirty: boolean
+  timer?: ReturnType<typeof setTimeout>
 }
 
 function errText(err: unknown): string {
@@ -238,6 +258,17 @@ export class BridgeEngine {
   private readonly log: (msg: string) => void
 
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
+  private readonly progressPatchIntervalMs: number
+  /**
+   * Per-request progress PATCH throttle: when the last progress frame went out, and the pending
+   * flush of the latest coalesced frame. Cleared on every terminal transition and on dispose, so a
+   * delayed frame can never overwrite a terminal card.
+   */
+  private readonly progressThrottles = new Map<string, ProgressThrottle>()
+  /** Set first thing in `dispose()`: no timer may be armed or fire, and no progress PATCH sent, after it. */
+  private disposed = false
+  /** Progress PATCHes still on the wire; `drainProgressFlushes()` waits for them on shutdown. */
+  private readonly inFlightProgressPatches = new Set<Promise<void>>()
   private guardChain: Promise<unknown> = Promise.resolve()
   /** Per-request mutation queues: state transitions + card updates of one request never interleave. */
   private readonly requestChains = new Map<string, Promise<unknown>>()
@@ -271,6 +302,7 @@ export class BridgeEngine {
     this.onNotify = options.onNotify
     this.now = options.now ?? (() => Date.now())
     this.log = options.log ?? (() => undefined)
+    this.progressPatchIntervalMs = Math.max(0, options.progressPatchIntervalMs ?? PROGRESS_PATCH_INTERVAL_MS)
   }
 
   /** Restores persisted dedupe/bindings/owner/requests and reconciles in-flight timers. */
@@ -290,10 +322,116 @@ export class BridgeEngine {
   }
 
   dispose(): void {
+    this.disposed = true
     for (const timer of this.timers.values()) {
       clearTimeout(timer)
     }
     this.timers.clear()
+    for (const requestId of Array.from(this.progressThrottles.keys())) {
+      this.clearProgressThrottle(requestId)
+    }
+  }
+
+  /**
+   * Waits (bounded) for progress PATCHes already sent before `dispose()`, so the next engine (a
+   * restarted worker) cannot have its terminal card overwritten by a late progress frame.
+   */
+  async drainProgressFlushes(timeoutMs = PROGRESS_DRAIN_TIMEOUT_MS): Promise<void> {
+    if (this.inFlightProgressPatches.size === 0) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([
+      Promise.allSettled(Array.from(this.inFlightProgressPatches)),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs)
+      })
+    ])
+    clearTimeout(timer)
+  }
+
+  /** Sends one progress PATCH (errors logged), tracked until it settles. */
+  private sendProgressPatch(transport: LarkTransport, record: BridgeRequestRecord): Promise<void> {
+    const card = this.buildCard(record, { stage: 'processing', progressHistory: record.progressHistory })
+    const sent = transport.patchCard(record.progressMessageId!, card).catch((err) => {
+      this.log(`patch progress card failed for ${record.requestId}: ${errText(err)}`)
+    })
+    this.inFlightProgressPatches.add(sent)
+    void sent.finally(() => this.inFlightProgressPatches.delete(sent))
+    return sent
+  }
+
+  /** Drops the progress throttle of `requestId`, cancelling a pending coalesced-frame flush. */
+  private clearProgressThrottle(requestId: string): void {
+    const state = this.progressThrottles.get(requestId)
+    if (state?.timer) clearTimeout(state.timer)
+    this.progressThrottles.delete(requestId)
+  }
+
+  /**
+   * Decides, under the request lock, whether a progress frame may PATCH now (`now - lastAt` ≥ the
+   * interval). Otherwise the frame is marked pending and one flush is armed for the window's end;
+   * it renders whatever progress is latest by then.
+   */
+  private reserveProgressPatch(requestId: string): boolean {
+    if (this.disposed) return false
+    const now = this.now()
+    const state = this.progressThrottles.get(requestId)
+    if (!state) {
+      this.progressThrottles.set(requestId, { lastAt: now, dirty: false })
+      return true
+    }
+    const wait = state.lastAt + this.progressPatchIntervalMs - now
+    if (wait <= 0) {
+      this.markProgressSent(state, now)
+      return true
+    }
+    state.dirty = true
+    this.armProgressFlush(requestId, state, wait)
+    return false
+  }
+
+  /** Records a sent frame and invalidates any armed flush timer (it would be obsolete). */
+  private markProgressSent(state: ProgressThrottle, now: number): void {
+    if (state.timer) clearTimeout(state.timer)
+    state.timer = undefined
+    state.lastAt = now
+    state.dirty = false
+  }
+
+  private armProgressFlush(requestId: string, state: ProgressThrottle, wait: number): void {
+    if (state.timer || this.disposed) return
+    const timer = setTimeout(() => {
+      if (state.timer === timer) state.timer = undefined
+      if (this.disposed) return
+      void this.flushProgressFrame(requestId, state).catch((err) => {
+        this.log(`progress flush failed for ${requestId}: ${errText(err)}`)
+      })
+    }, wait)
+    const maybeUnref = timer as unknown as { unref?: () => void }
+    maybeUnref.unref?.()
+    state.timer = timer
+  }
+
+  /** PATCHes the latest coalesced progress frame, unless the request settled meanwhile. */
+  private async flushProgressFrame(requestId: string, state: ProgressThrottle): Promise<void> {
+    await this.withRequestLock(requestId, async () => {
+      // A terminal transition (or dispose) removed this throttle: its card must stay untouched.
+      if (this.disposed || this.progressThrottles.get(requestId) !== state) return
+      // Already sent (by an earlier flush or an immediate PATCH): never send the same frame twice.
+      if (!state.dirty) return
+      // A timer that fired while a slow write held the lock may be early for the current window.
+      const now = this.now()
+      const wait = state.lastAt + this.progressPatchIntervalMs - now
+      if (wait > 0) {
+        this.armProgressFlush(requestId, state, wait)
+        return
+      }
+      const current = this.store.getRequest(requestId)
+      if (!current || current.outcome || current.status === 'posted' || !current.progressMessageId) return
+      const transport = this.getTransport()
+      if (!transport) return
+      this.markProgressSent(state, now)
+      await this.sendProgressPatch(transport, current)
+    })
   }
 
   private clearTimer(requestId: string): void {
@@ -306,6 +444,7 @@ export class BridgeEngine {
 
   private scheduleTimeout(requestId: string, delayMs: number): void {
     this.clearTimer(requestId)
+    if (this.disposed) return
     const bounded = Math.max(10, delayMs)
     const timer = setTimeout(() => {
       this.timers.delete(requestId)
@@ -1228,10 +1367,10 @@ export class BridgeEngine {
 
       const transport = this.getTransport()
       if (updated?.progressMessageId && transport) {
-        const card = this.buildCard(updated, { stage: 'processing', progressHistory: updated.progressHistory })
-        await transport.patchCard(updated.progressMessageId, card).catch((err) => {
-          this.log(`patch progress card failed for ${updated.requestId}: ${errText(err)}`)
-        })
+        // Throttled: within the window the frame is coalesced and flushed later (latest only).
+        if (this.reserveProgressPatch(updated.requestId)) {
+          await this.sendProgressPatch(transport, updated)
+        }
       } else if (updated && transport && updated.ackOnly && updated.chatType === 'group' && (updated.threadKey || updated.threadId)) {
         // Group request with a thread: progress goes to one card in that thread (patched later).
         // Before a thread exists nothing is posted in the group; the progress stays in the panel.
@@ -1250,6 +1389,8 @@ export class BridgeEngine {
             repliedInThread: true,
             updatedAt: this.now()
           }))
+          // The new card counts as this window's frame: the next progress is throttled from here.
+          this.reserveProgressPatch(updated.requestId)
         } catch (err) {
           this.log(`posting progress into the thread failed for ${updated.requestId}: ${errText(err)}`)
         }
@@ -1343,7 +1484,12 @@ export class BridgeEngine {
     }
 
     const notifyId = `ntf_${randomUUID()}`
-    const card = buildNotifyCard({ botName: binding.targetBot, notifyId, text: input.text })
+    const card = buildNotifyCard({
+      botName: binding.targetBot,
+      botColor: this.botColorFor(binding.targetBot),
+      notifyId,
+      text: input.text
+    })
     let reply: LarkReplyResult | undefined
     let errorMessage: string | undefined
     try {
@@ -1517,7 +1663,7 @@ export class BridgeEngine {
         if (spec) {
           const reply = await transport.replyCard({
             messageId: rec.messageId,
-            card: buildItemCard({ spec, botName: rec.targetBot }),
+            card: buildItemCard({ spec, botName: rec.targetBot, botColor: this.botColorFor(rec.targetBot) }),
             replyInThread: true,
             strictThread: true,
             uuid: `${rec.requestId}-item`.slice(0, 50)
@@ -1528,7 +1674,13 @@ export class BridgeEngine {
         }
         const intro = await transport.replyCard({
           messageId: rec.messageId,
-          card: buildNotifyCard({ botName: rec.targetBot, notifyId: rec.requestId, text: input.introMarkdown, compact: true }),
+          card: buildNotifyCard({
+            botName: rec.targetBot,
+            botColor: this.botColorFor(rec.targetBot),
+            notifyId: rec.requestId,
+            text: input.introMarkdown,
+            compact: true
+          }),
           replyInThread: true,
           strictThread: true,
           uuid: `${rec.requestId}-intro`.slice(0, 50)
@@ -1604,7 +1756,7 @@ export class BridgeEngine {
           message: 'Feishu transport is not connected; reconnect the Lark Bot bridge in Orca and retry.'
         }
       }
-      const card = buildItemCard({ spec, botName: thread.targetBot })
+      const card = buildItemCard({ spec, botName: thread.targetBot, botColor: this.botColorFor(thread.targetBot) })
       let messageId = thread.itemCard?.messageId
       let created = false
       if (messageId) {
@@ -1693,7 +1845,7 @@ export class BridgeEngine {
       sent = await this.postNewMessage(
         transport,
         this.newMessageTarget(target),
-        buildQuestionCard({ record, botName: record.targetBot }),
+        buildQuestionCard({ record, botName: record.targetBot, botColor: this.botColorFor(record.targetBot) }),
         record.questionId
       )
     } catch (err) {
@@ -1745,7 +1897,7 @@ export class BridgeEngine {
       if (!current) return { response: toastOnly('error', '这个问题已失效') }
       const botName = current.targetBot
       if (current.answered) {
-        return { response: cardResponse(buildQuestionCard({ record: current, botName }), { type: 'info', content: '这个问题已经回答过了' }) }
+        return { response: cardResponse(buildQuestionCard({ record: current, botName, botColor: this.botColorFor(botName) }), { type: 'info', content: '这个问题已经回答过了' }) }
       }
       const target = this.resolveSendTarget(current.conversationKey)
       const decision = target ? this.evaluateNotifyTarget(target.binding) : undefined
@@ -1797,14 +1949,14 @@ export class BridgeEngine {
           .catch(() => null)
         if (reopened && !reopened.answered) {
           await this.getTransport()
-            ?.patchCard(reopened.messageId, buildQuestionCard({ record: reopened, botName }))
+            ?.patchCard(reopened.messageId, buildQuestionCard({ record: reopened, botName, botColor: this.botColorFor(botName) }))
             .catch((err) => this.log(`re-opening decision card ${reopened.questionId} failed: ${errText(err)}`))
           this.emitSnapshot()
         }
         return result
       })
       return {
-        response: cardResponse(buildQuestionCard({ record: answered, botName }), {
+        response: cardResponse(buildQuestionCard({ record: answered, botName, botColor: this.botColorFor(botName) }), {
           type: 'success',
           content: `已提交给 ${botName}`
         }),
@@ -1836,7 +1988,7 @@ export class BridgeEngine {
       }
       const botName = current.targetBot
       const currentCard = () =>
-        buildItemCard({ spec: itemCard.spec, botName, pendingAction: itemCard.pendingAction })
+        buildItemCard({ spec: itemCard.spec, botName, botColor: this.botColorFor(botName), pendingAction: itemCard.pendingAction })
       // An outdated card (e.g. pressed 完成 on a card that is already closed) only gets refreshed.
       if (isClosedStatus(itemCard.spec.status) !== (itemAction === 'reopen')) {
         return { response: cardResponse(currentCard(), { type: 'info', content: '事项状态已经变了，卡片已刷新' }) }
@@ -1899,14 +2051,14 @@ export class BridgeEngine {
           .catch(() => null)
         if (cleared?.itemCard && !cleared.itemCard.pendingAction) {
           await this.getTransport()
-            ?.patchCard(cleared.itemCard.messageId, buildItemCard({ spec: cleared.itemCard.spec, botName }))
+            ?.patchCard(cleared.itemCard.messageId, buildItemCard({ spec: cleared.itemCard.spec, botName, botColor: this.botColorFor(botName) }))
             .catch((err) => this.log(`restoring item card after a failed dispatch failed: ${errText(err)}`))
           this.emitSnapshot()
         }
         return result
       })
       return {
-        response: cardResponse(buildItemCard({ spec: itemCard.spec, botName, pendingAction }), {
+        response: cardResponse(buildItemCard({ spec: itemCard.spec, botName, botColor: this.botColorFor(botName), pendingAction }), {
           type: 'success',
           content: `已通知 ${botName}：${ITEM_ACTION_LABELS[itemAction]}`
         }),
@@ -2239,14 +2391,28 @@ export class BridgeEngine {
     return { chatId: ownerState.ownerDmChatId, openId: ownerState.ownerOpenId }
   }
 
+  /** Bot `text_tag` color: default Bot `indigo`, `botRoutes` entries by configured order. */
+  private botColorFor(botName: string): BotTagColor {
+    const settings = this.getSettings()
+    const { routes } = resolveBotRoutes({
+      targetBot: settings.targetBot,
+      webhookUrl: settings.webhookUrl,
+      botRoutes: settings.botRoutes
+    })
+    return botTagColor(routes, botName)
+  }
+
   /** Builds a stage card for `record`, adding the source jump-back block for owner-DM replies. */
   private buildCard(
     record: BridgeRequestRecord,
     params: Omit<BuildProgressCardParams, 'botName' | 'requestId' | 'promptPreview' | 'source'>
   ): Record<string, unknown> {
+    const startedAt = record.dispatchedAt ?? record.createdAt
     return buildStageCard({
       ...params,
       botName: record.targetBot,
+      botColor: this.botColorFor(record.targetBot),
+      elapsedMs: Math.max(0, (record.completedAt ?? this.now()) - startedAt),
       requestId: record.requestId,
       promptPreview: record.promptText,
       source: record.ownerDm ? { chatId: record.chatId, domain: this.getSettings().domain } : undefined,
@@ -2317,6 +2483,8 @@ export class BridgeEngine {
       // Only once the outcome is durable: a failed write above keeps the timeout armed and the
       // request unsettled (in memory and on disk), so a retried callback can still settle it.
       this.clearTimer(requestId)
+      // A coalesced progress frame must never land on (or after) the terminal card.
+      this.clearProgressThrottle(requestId)
 
       if (outcome === 'timeout' || outcome === 'failed') {
         this.onNotify?.(

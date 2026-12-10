@@ -8,7 +8,13 @@ import {
   type Pbbp2Frame
 } from './pbbp2-frame'
 import { CARD_ACTION_ERROR_RESPONSE, encodeCardActionAck, parseCardActionEvent } from './card-action'
-import { buildHistoryQuery, describeMessageContent, parseChatMembers, parseRawMessageItems } from './message-content'
+import {
+  buildHistoryQuery,
+  CARD_MSG_CONTENT_TYPE,
+  describeMessageContent,
+  parseChatMembers,
+  parseRawMessageItems
+} from './message-content'
 import type {
   LarkBotInfo,
   LarkCardActionHandler,
@@ -652,7 +658,7 @@ export class FeishuDirectTransport implements LarkTransport {
   async getMessage(messageId: string, signal?: AbortSignal): Promise<LarkMessageItem[]> {
     const data = await this.apiRequest<{ items?: unknown }>(
       'GET',
-      `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`,
+      `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}?card_msg_content_type=${CARD_MSG_CONTENT_TYPE}`,
       undefined,
       signal
     )

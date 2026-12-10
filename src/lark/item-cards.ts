@@ -10,6 +10,19 @@ import {
   type QuestionOption,
   type QuestionRecord
 } from '../types'
+import type { BotTagColor } from '../routes'
+import {
+  botHeaderTag,
+  cardSummary,
+  collapsiblePanel,
+  fitCardTexts,
+  headline,
+  jsonByteLength,
+  markdownLead,
+  MAX_CARD_BYTES,
+  plainInline,
+  SUMMARY_MAX_RUNES
+} from './cards'
 import { truncateRunes } from './message-content'
 
 /** Marker + version on every callback value this plugin puts on a card. */
@@ -199,7 +212,8 @@ function callbackButton(
     tag: 'button',
     text: { tag: 'plain_text', content: text },
     type,
-    size: 'small',
+    // Primary actions are `medium` (36 px on mobile); secondary ones stay `small` (28 px).
+    size: type === 'primary_filled' ? 'medium' : 'small',
     behaviors: [{ type: 'callback', value: { [CARD_VALUE_MARK]: 1, ...value } }],
     ...extra
   }
@@ -215,28 +229,70 @@ function buttonRow(buttons: Record<string, unknown>[]): Record<string, unknown> 
   }
 }
 
+/** Decision options stack vertically (full-width, thumb friendly) beyond this many options... */
+export const ASK_ROW_MAX_OPTIONS = 3
+/** ...or when any option label is longer than this (runes). */
+export const ASK_ROW_MAX_LABEL_RUNES = 6
+/** Question lines shown on the first screen; the rest of the context is folded. */
+export const ASK_VISIBLE_QUESTION_LINES = 3
+/** First-screen question cap (runes) before the context is folded. */
+export const ASK_VISIBLE_QUESTION_RUNES = 300
+/** Item card: links shown on the first screen; the rest are folded. */
+export const ITEM_VISIBLE_LINKS = 3
+/** Item card: a description longer than this (runes, or more than one line) is folded. */
+export const ITEM_INLINE_DESCRIPTION_RUNES = 60
+/** Item card: done-means fits the header subtitle up to this many runes. */
+const ITEM_SUBTITLE_RUNES = 40
+
 export interface BuildItemCardParams {
   spec: ItemCardSpec
   botName: string
   pendingAction?: { action: ItemAction; at: number }
+  /** Bot `text_tag` color (`botTagColor` in routes.ts); defaults to `indigo`. */
+  botColor?: BotTagColor
 }
 
 /**
- * Item card: title, status, done-means, description, links, open question, and 完成 / 暂缓 / 取消
- * buttons (only 重开 once the item is done or canceled). Button values carry only the action: a
- * press is matched to its thread by the card's own message id (`context.open_message_id`).
+ * Item card: the open question first, then the first links, the 完成 / 暂缓 / 取消 buttons (only
+ * 重开 once the item is done or canceled), and a folded panel for a long description and the
+ * remaining links. Button values carry only the action: a press is matched to its thread by the
+ * card's own message id (`context.open_message_id`).
  */
 export function buildItemCard(params: BuildItemCardParams): Record<string, unknown> {
+  const { spec } = params
+  // 28 KB budget: free text gives way first (description, question, done-means); links, buttons and
+  // callback values are never edited. Only if the links alone still overflow are the folded extra
+  // links (beyond the first 3) left out.
+  const texts = [spec.description ?? '', spec.question ?? '', spec.doneMeans ?? '']
+  const render = (dropExtraLinks: boolean) => (t: string[]) =>
+    renderItemCard(
+      { ...params, spec: { ...spec, description: t[0] || undefined, question: t[1] || undefined, doneMeans: t[2] || undefined } },
+      dropExtraLinks
+    )
+  const card = fitCardTexts(texts, render(false))
+  return jsonByteLength(card) <= MAX_CARD_BYTES ? card : fitCardTexts(texts, render(true))
+}
+
+function renderItemCard(params: BuildItemCardParams, dropExtraLinks: boolean): Record<string, unknown> {
   const { spec } = params
   const botName = truncateRunes(params.botName, 64)
   const meta = ITEM_STATUS_META[spec.status]
   const closed = isClosedStatus(spec.status)
   const elements: Record<string, unknown>[] = []
-  if (spec.description) elements.push(grey(spec.description))
-  if (spec.doneMeans) elements.push({ tag: 'markdown', content: `**完成标准**：${spec.doneMeans}` })
-  if (spec.question && !closed) elements.push({ tag: 'markdown', content: `**等你回答**：${spec.question}` })
-  if (spec.links && spec.links.length > 0) {
-    elements.push({ tag: 'markdown', content: `**链接**\n${spec.links.map(linkLine).join('\n')}` })
+  if (spec.question && !closed) elements.push({ tag: 'markdown', content: `**<font color="orange">等你回答</font>**：${spec.question}` })
+  const doneMeansInSubtitle = spec.doneMeans && Array.from(spec.doneMeans).length <= ITEM_SUBTITLE_RUNES && !spec.doneMeans.includes('\n')
+  if (spec.doneMeans && !doneMeansInSubtitle) elements.push({ tag: 'markdown', content: `**完成标准**：${spec.doneMeans}` })
+  const links = spec.links ?? []
+  const topLinks = links.slice(0, ITEM_VISIBLE_LINKS)
+  const moreLinks = dropExtraLinks ? [] : links.slice(ITEM_VISIBLE_LINKS)
+  if (topLinks.length > 0) {
+    elements.push({ tag: 'markdown', content: `**链接**\n${topLinks.map(linkLine).join('\n')}` })
+  }
+  const longDescription =
+    spec.description && (Array.from(spec.description).length > ITEM_INLINE_DESCRIPTION_RUNES || spec.description.includes('\n'))
+  if (spec.description && !longDescription) elements.push(grey(spec.description))
+  if (dropExtraLinks && links.length > ITEM_VISIBLE_LINKS) {
+    elements.push(grey(`其余 ${links.length - ITEM_VISIBLE_LINKS} 个链接过长，卡片放不下`))
   }
   if (params.pendingAction) {
     elements.push(
@@ -244,6 +300,18 @@ export function buildItemCard(params: BuildItemCardParams): Record<string, unkno
         `Owner 于 ${formatClock(params.pendingAction.at)} 点了「${ITEM_ACTION_LABELS[params.pendingAction.action]}」，等待 ${botName} 处理…`
       )
     )
+  }
+  const folded: Record<string, unknown>[] = []
+  if (longDescription) folded.push(grey(spec.description!))
+  if (moreLinks.length > 0) folded.push({ tag: 'markdown', content: moreLinks.map(linkLine).join('\n') })
+  if (folded.length > 0) {
+    const title =
+      longDescription && moreLinks.length > 0
+        ? `背景与其余 ${moreLinks.length} 个链接`
+        : longDescription
+          ? '背景'
+          : `其余 ${moreLinks.length} 个链接`
+    elements.push(collapsiblePanel(title, folded))
   }
   elements.push({ tag: 'hr' })
   const value = (action: ItemAction) => ({ kind: 'item', action })
@@ -263,24 +331,85 @@ export function buildItemCard(params: BuildItemCardParams): Record<string, unkno
       ])
     )
   }
-  elements.push(grey(`事项卡 · ${botName} · ${meta.label}`))
   return {
     schema: '2.0',
-    config: { update_multi: true, summary: { content: `[${meta.label}] ${spec.title}` } },
+    config: {
+      update_multi: true,
+      summary: { content: itemSummary(meta.label, spec.title, botName) }
+    },
     header: {
       template: meta.template,
       title: { tag: 'plain_text', content: spec.title },
-      text_tag_list: [{ tag: 'text_tag', text: { tag: 'plain_text', content: meta.label }, color: meta.color }]
+      ...(doneMeansInSubtitle ? { subtitle: { tag: 'plain_text', content: `完成标准：${spec.doneMeans}` } } : {}),
+      // At most 3 tags (Feishu hides the rest): Bot first, then the item status.
+      text_tag_list: [
+        botHeaderTag(botName, params.botColor),
+        { tag: 'text_tag', text: { tag: 'plain_text', content: meta.label }, color: meta.color }
+      ]
     },
     body: { elements }
   }
 }
 
-/** Decision card for `lark_bridge_ask`; once answered it shows who chose what and when, without buttons. */
-export function buildQuestionCard(params: { record: QuestionRecord; botName: string }): Record<string, unknown> {
+/** `[<状态>] <标题> · <Bot>` within the summary cap: the title gives way first. */
+function itemSummary(statusLabel: string, title: string, botName: string): string {
+  const head = `[${statusLabel}] `
+  const bot = plainInline(botName)
+  const tail = bot ? ` · ${truncateRunes(bot, 12)}` : ''
+  const room = Math.max(4, SUMMARY_MAX_RUNES - Array.from(head).length - Array.from(tail).length)
+  const text = headline(title, room) || '事项'
+  return truncateRunes(`${head}${text}${tail}`, SUMMARY_MAX_RUNES)
+}
+
+/**
+ * Decision card for `lark_bridge_ask`; once answered it shows who chose what and when, without
+ * buttons. Long question context is folded (the multi-select `form` always stays outside any
+ * `collapsible_panel`: Feishu does not allow a form inside one).
+ */
+export function buildQuestionCard(params: {
+  record: QuestionRecord
+  botName: string
+  /** Bot `text_tag` color (`botTagColor` in routes.ts); defaults to `indigo`. */
+  botColor?: BotTagColor
+}): Record<string, unknown> {
+  const { record } = params
+  // 28 KB budget: the question text, then option details give way; labels, buttons and callback
+  // values are never edited.
+  const texts = [record.question, ...record.options.map((opt) => opt.detail ?? '')]
+  return fitCardTexts(texts, ([question, ...details]) =>
+    renderQuestionCard({
+      ...params,
+      record: {
+        ...record,
+        question,
+        options: record.options.map((opt, i) => (details[i] ? { ...opt, detail: details[i] } : { label: opt.label }))
+      }
+    })
+  )
+}
+
+function renderQuestionCard(params: { record: QuestionRecord; botName: string; botColor?: BotTagColor }): Record<string, unknown> {
   const { record } = params
   const botName = truncateRunes(params.botName, 64)
-  const elements: Record<string, unknown>[] = [{ tag: 'markdown', content: record.question }]
+  const elements: Record<string, unknown>[] = []
+  const foldQuestion =
+    record.question.split('\n').length > ASK_VISIBLE_QUESTION_LINES ||
+    Array.from(record.question).length > ASK_VISIBLE_QUESTION_RUNES
+  if (foldQuestion) {
+    // Same Markdown-safe preview as long answers: never inside a code block or a link.
+    const { lead, cut } = markdownLead(record.question, {
+      leadRunes: ASK_VISIBLE_QUESTION_RUNES,
+      leadLines: ASK_VISIBLE_QUESTION_LINES
+    })
+    if (lead.trim()) elements.push({ tag: 'markdown', content: cut ? `${lead}…` : lead })
+    elements.push(
+      collapsiblePanel(`完整问题与背景（约 ${Array.from(record.question).length} 字）`, [
+        { tag: 'markdown', content: record.question }
+      ])
+    )
+  } else {
+    elements.push({ tag: 'markdown', content: record.question })
+  }
   const optionLines = record.options.map((opt, i) => {
     const mark = i === record.recommendedIndex ? '（推荐）' : ''
     return `**${i + 1}. ${opt.label}**${mark}${opt.detail ? `：${opt.detail}` : ''}`
@@ -310,38 +439,47 @@ export function buildQuestionCard(params: { record: QuestionRecord; botName: str
           tag: 'button',
           text: { tag: 'plain_text', content: '提交选择' },
           type: 'primary_filled',
+          size: 'medium',
           name: ASK_SUBMIT_NAME,
           form_action_type: 'submit'
         }
       ]
     })
   } else {
-    elements.push(
-      buttonRow(
-        record.options.map((opt, i) =>
-          callbackButton(
-            i === record.recommendedIndex ? `${opt.label}（推荐）` : opt.label,
-            i === record.recommendedIndex ? 'primary_filled' : 'default',
-            { kind: 'ask', q: record.questionId, i }
-          )
-        )
+    const optionButtons = record.options.map((opt, i) =>
+      callbackButton(
+        i === record.recommendedIndex ? `${opt.label}（推荐）` : opt.label,
+        i === record.recommendedIndex ? 'primary_filled' : 'default',
+        { kind: 'ask', q: record.questionId, i }
       )
     )
+    const stack =
+      record.options.length > ASK_ROW_MAX_OPTIONS ||
+      record.options.some((opt) => Array.from(opt.label).length > ASK_ROW_MAX_LABEL_RUNES)
+    if (stack) {
+      // One full-width button per row: long labels / many options stay easy to hit on a phone.
+      elements.push(...optionButtons.map((button) => ({ ...button, width: 'fill' })))
+    } else {
+      elements.push(buttonRow(optionButtons))
+    }
   }
-  elements.push({ tag: 'hr' })
-  elements.push(
-    grey(
-      answered
-        ? `${botName} · 已回答 · ${record.questionId}`
-        : `${botName} · ${record.multi ? '可多选，选好后点「提交选择」' : '点一个选项'}；也可以直接回复文字 · ${record.questionId}`
-    )
-  )
+  const questionHeadline = headline(record.question, 24) || '需要你决定'
+  const subtitle = answered
+    ? `${formatClock(answered.at)} 已回答`
+    : `${record.options.length} 个选项 · ${record.multi ? '可多选，选好后点「提交选择」' : '也可以直接回复文字'}`
   return {
     schema: '2.0',
-    config: { update_multi: true, summary: { content: answered ? '[已回答] 需要你决定' : '[需要你决定]' } },
+    config: {
+      update_multi: true,
+      summary: {
+        content: cardSummary(`${answered ? '[已回答]' : '[需要你决定]'} ${truncateRunes(botName, 12)}：`, [record.question], '需要你决定')
+      }
+    },
     header: {
       template: answered ? 'green' : 'orange',
-      title: { tag: 'plain_text', content: `${botName} · ${answered ? '已回答' : '需要你决定'}` }
+      title: { tag: 'plain_text', content: `${answered ? '已回答' : '需要你决定'}：${questionHeadline}` },
+      subtitle: { tag: 'plain_text', content: subtitle },
+      text_tag_list: [botHeaderTag(botName, params.botColor)]
     },
     body: { elements }
   }

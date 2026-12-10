@@ -538,7 +538,7 @@ test('P1-12: a callback during dispatch() is never regressed, and competing term
   const rec = h.store.getRequest(fast.requestId!)!
   assert.equal(rec.status, 'posted')
   assert.equal(rec.outcome, 'completed')
-  assert.equal(headerTitle(h.transport.cardPatches.at(-1)!.card), 'Agent · 处理完成')
+  assert.equal(headerTitle(h.transport.cardPatches.at(-1)!.card), '已完成 · hello')
 
   // Early progress during dispatch(): the response window still starts, the progress card is kept.
   const h2 = await harness({
@@ -871,7 +871,7 @@ test('R2-P1-7: a live preparation is never timed out before dispatch; a settled 
   assert.equal((await fail).ok, true)
   assert.equal((await second.completion).reason, 'already_settled')
   assert.equal(h.dispatched.length, 1, 'never dispatched after settlement')
-  assert.equal(headerTitle(h.transport.cardPatches.at(-1)!.card), 'Agent · 处理失败')
+  assert.equal(headerTitle(h.transport.cardPatches.at(-1)!.card), '失败 · hello')
   h.engine.dispose()
 
   // Restart recovery still times out genuinely orphaned `received` records.

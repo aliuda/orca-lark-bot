@@ -450,6 +450,8 @@ export class BridgeWorkerController {
       this.coalescedSnapshotTimer = null
     }
     this.engine.dispose()
+    // A progress PATCH already on the wire must land before a replacement worker delivers results.
+    await this.engine.drainProgressFlushes()
     if (this.transport) {
       await this.transport.stop().catch(() => undefined)
       this.transport = null

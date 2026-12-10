@@ -75,7 +75,28 @@ function extractPostText(parsed: Record<string, unknown>): string {
   return chunks.join('\n').trim()
 }
 
-/** Collects human-readable strings (`title` / `text` / `content`) from a card payload, bounded. */
+/**
+ * Feishu `card_msg_content_type` value that makes `GET /im/v1/messages[/:id]` return the card JSON
+ * as it was sent (default: a lossy "received" structure that does not match the original card).
+ */
+export const CARD_MSG_CONTENT_TYPE = 'user_card_content'
+
+/** Inner text of a whole-string grey line (`<font color="grey">…</font>`), else null. */
+const GREY_ONLY_RE = /^<font\s+color\s*=\s*["']?gr[ae]y["']?\s*>([\s\S]*)<\/font>$/i
+/**
+ * Metadata this plugin writes in grey (current and older card versions): run details / footers
+ * (`Bot: … · Request:` / `Notify:`), `事项卡 · …`, `运行详情`, the Owner-DM source note, and any
+ * line ending in a request / notify / question id. Other grey text (an item description, a late
+ * delivery note) is prose and is kept.
+ */
+const META_FOOTER_RE = /^(?:Bot: [^\n]*·\s*(?:Request|Notify):|事项卡 · |运行详情\s*(?:·|$)|来源：白名单群聊)|·\s*`?(?:req|ntf|q)_[\w-]+`?\s*$/
+
+/**
+ * Collects human-readable strings (`title` / `text` / `content`) from a card payload, bounded.
+ * Buttons (`完成 / 暂缓 / 取消`, option labels), generated grey metadata footers, panel header chrome
+ * and the `config` block (whose `summary` repeats the header) are skipped; inline `<text_tag>`
+ * markup becomes `[Name]`.
+ */
 function extractCardText(parsed: unknown): string {
   const parts: string[] = []
   const walk = (node: unknown, depth: number): void => {
@@ -85,15 +106,25 @@ function extractCardText(parsed: unknown): string {
       return
     }
     if (!isRecord(node)) return
+    if (node.tag === 'button') return
+    // Panel headers are chrome (`展开全文（约 N 字）`); their folded elements are content.
+    if (node.tag === 'collapsible_panel') {
+      walk(node.elements, depth + 1)
+      return
+    }
     if (node.tag === 'at') {
       parts.push(atNodeText(node))
       return
     }
     for (const [key, val] of Object.entries(node)) {
       if (parts.length >= MAX_CARD_TEXT_PARTS) return
+      if (depth === 0 && key === 'config') continue
       if (typeof val === 'string') {
-        if ((key === 'title' || key === 'text' || key === 'content') && val.trim()) {
-          parts.push(val.trim())
+        const text = val.trim()
+        const grey = GREY_ONLY_RE.exec(text)?.[1].trim()
+        const isMeta = grey !== undefined && (!grey || META_FOOTER_RE.test(grey))
+        if ((key === 'title' || key === 'text' || key === 'content') && text && !isMeta) {
+          parts.push(text.replace(/<text_tag[^>]*>([\s\S]*?)<\/text_tag>/gi, '[$1]'))
         }
       } else {
         walk(val, depth + 1)
@@ -224,7 +255,9 @@ export function historyQueryParams(params: {
     container_id_type: params.container.type,
     container_id: params.container.type === 'chat' ? params.container.chatId : params.container.threadId,
     sort_type: 'ByCreateTimeDesc',
-    page_size: String(Math.max(1, Math.min(50, Math.floor(params.pageSize))))
+    page_size: String(Math.max(1, Math.min(50, Math.floor(params.pageSize)))),
+    // Cards in the history come back as sent (see `CARD_MSG_CONTENT_TYPE`).
+    card_msg_content_type: CARD_MSG_CONTENT_TYPE
   }
   if (params.container.type === 'chat' && params.endTimeSec !== undefined && Number.isFinite(params.endTimeSec)) {
     query.end_time = String(Math.floor(params.endTimeSec))
