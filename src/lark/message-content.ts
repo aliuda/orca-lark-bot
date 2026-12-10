@@ -89,7 +89,7 @@ const GREY_ONLY_RE = /^<font\s+color\s*=\s*["']?gr[ae]y["']?\s*>([\s\S]*)<\/font
  * line ending in a request / notify / question id. Other grey text (an item description, a late
  * delivery note) is prose and is kept.
  */
-const META_FOOTER_RE = /^(?:Bot: [^\n]*·\s*(?:Request|Notify):|事项卡 · |运行详情|来源：白名单群聊)|·\s*`?(?:req|ntf|q)_[\w-]+`?\s*$/
+const META_FOOTER_RE = /^(?:Bot: [^\n]*·\s*(?:Request|Notify):|事项卡 · |运行详情\s*(?:·|$)|来源：白名单群聊)|·\s*`?(?:req|ntf|q)_[\w-]+`?\s*$/
 
 /**
  * Collects human-readable strings (`title` / `text` / `content`) from a card payload, bounded.

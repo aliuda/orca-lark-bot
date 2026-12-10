@@ -1276,3 +1276,21 @@ test('PR-UX1: notify, thread intro and decision cards (asked and answered) carry
   )
   assert.equal(headerTagColor(again.card?.data).color, 'violet', 'already-answered refresh keeps the Bot color')
 })
+
+test('R2-1: worker shutdown drains in-flight progress PATCHes before stopping the transport', async () => {
+  const ctx = await setup()
+  const calls: string[] = []
+  const engine = ctx.controller.engine
+  const drain = engine.drainProgressFlushes.bind(engine)
+  engine.drainProgressFlushes = async (timeoutMs?: number) => {
+    calls.push('drain')
+    await drain(timeoutMs)
+  }
+  const stopTransport = ctx.transport.stop.bind(ctx.transport)
+  ctx.transport.stop = async () => {
+    calls.push('transport.stop')
+    await stopTransport()
+  }
+  await main.deactivate()
+  assert.deepEqual(calls, ['drain', 'transport.stop'])
+})

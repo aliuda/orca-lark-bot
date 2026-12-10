@@ -535,7 +535,7 @@ function dmRequest(id: string): BridgeRequestRecord {
   }
 }
 
-function engineHarness(progressPatchIntervalMs?: number) {
+function engineHarness(progressPatchIntervalMs?: number, options: { realClock?: boolean } = {}) {
   const data = new Map<string, JsonValue>([[STORAGE_KEYS.requests, JSON.parse(JSON.stringify([dmRequest('req_a')])) as JsonValue]])
   const io = { writeDelayMs: 0 }
   const storage = {
@@ -557,7 +557,7 @@ function engineHarness(progressPatchIntervalMs?: number) {
     getTransport: () => transport,
     getConnectionSnapshot: () => transport.getStatus(),
     getDispatcher: () => ({ dispatch: async () => ({ accepted: true, attempts: 1 }) }),
-    now: () => clock.now,
+    now: options.realClock ? () => Date.now() : () => clock.now,
     progressPatchIntervalMs
   })
   const pendingThrottles = () => (engine as unknown as { progressThrottles: Map<string, unknown> }).progressThrottles.size
@@ -597,6 +597,7 @@ test('a coalesced progress frame flushes once with the latest progress when the 
   h.clock.now += 5
   await h.engine.handleBotProgress({ requestId: 'req_a', text: 'step-3' })
   assert.equal(h.transport.cardPatches.length, 1)
+  h.clock.now += 40 // the window ends (the flush rechecks the engine clock)
   await sleep(120)
   assert.equal(h.transport.cardPatches.length, 2, 'exactly one flush for the window')
   assert.match(h.patchTexts()[1], /step-3/)
@@ -727,6 +728,7 @@ test('R1-1: a storage write straddling the window end never PATCHes the same lat
   h.clock.now += 5
   await h.engine.handleBotProgress({ requestId: 'req_a', text: 'step-3' })
   h.io.writeDelayMs = 0
+  h.clock.now += 40 // the window ends (the flush rechecks the engine clock)
   await sleep(150)
   assert.equal(h.transport.cardPatches.length, 2, 'first frame + one flush of the latest frame')
   assert.match(h.patchTexts()[1], /step-3/)
@@ -873,4 +875,85 @@ test('R1-6: typo hints need distance < half the Bot name (2-letter names never c
   assert.equal(reply('/an hi'), 'dispatch:OS', '4 letters: distance 2 is too far')
   assert.match(reply('/ana hi'), /想找 \/anna/)
   assert.match(reply('/Rot hi'), /想找 \/Rotta/, '5 letters: distance 2')
+})
+
+// ---- Round 2 review regressions ------------------------------------------------------------
+
+/** Wraps `patchCard` with a delay; records when each PATCH starts and finishes. */
+function slowPatches(transport: MockLarkTransport, delayMs: number) {
+  const log = { started: [] as number[], finished: 0 }
+  const original = transport.patchCard.bind(transport)
+  transport.patchCard = async (messageId, card) => {
+    log.started.push(Date.now())
+    await sleep(delayMs)
+    await original(messageId, card)
+    log.finished++
+  }
+  return log
+}
+
+test('R2-1: dispose + drainProgressFlushes waits for progress PATCHes already on the wire (immediate and flushed)', async () => {
+  const h = engineHarness(40)
+  const patches = slowPatches(h.transport, 60)
+  const pending = h.engine.handleBotProgress({ requestId: 'req_a', text: 'step-1' }) // immediate PATCH in flight
+  await sleep(10)
+  h.engine.dispose()
+  await h.engine.drainProgressFlushes()
+  assert.equal(patches.finished, 1, 'the immediate PATCH settled before drain resolved')
+  await pending
+
+  const h2 = engineHarness(40)
+  const patches2 = slowPatches(h2.transport, 60)
+  await h2.engine.handleBotProgress({ requestId: 'req_a', text: 'step-1' })
+  h2.clock.now += 5
+  await h2.engine.handleBotProgress({ requestId: 'req_a', text: 'step-2' }) // coalesced: timer flush
+  h2.clock.now += 40 // the window ends (the flush rechecks the engine clock)
+  await sleep(50) // the timer fired: its PATCH is on the wire
+  assert.equal(patches2.started.length, 2)
+  h2.engine.dispose()
+  await h2.engine.drainProgressFlushes()
+  assert.equal(patches2.finished, 2, 'the flushed PATCH settled before drain resolved')
+  await sleep(80)
+  assert.equal(h2.transport.cardPatches.length, 2, 'nothing lands after the drain (restart-safe)')
+
+  // Bounded: a PATCH that never settles does not hang shutdown.
+  const h3 = engineHarness(40)
+  h3.transport.patchCard = () => new Promise<void>(() => undefined)
+  void h3.engine.handleBotProgress({ requestId: 'req_a', text: 'hung' })
+  await sleep(10)
+  h3.engine.dispose()
+  const started = Date.now()
+  await h3.engine.drainProgressFlushes(30)
+  assert.ok(Date.now() - started < 1000)
+})
+
+test('R2-2: a write straddling the timer never lets two frames PATCH inside one throttle window', async () => {
+  const interval = 100
+  const h = engineHarness(interval, { realClock: true })
+  const patches = slowPatches(h.transport, 0)
+  const t0 = Date.now()
+  await h.engine.handleBotProgress({ requestId: 'req_a', text: 'step-1' }) // sent at once
+  await sleep(5)
+  await h.engine.handleBotProgress({ requestId: 'req_a', text: 'step-2' }) // coalesced, timer armed
+  await sleep(Math.max(0, 85 - (Date.now() - t0)))
+  h.io.writeDelayMs = 50 // step-3's write outlives the timer
+  await h.engine.handleBotProgress({ requestId: 'req_a', text: 'step-3' })
+  h.io.writeDelayMs = 0
+  await h.engine.handleBotProgress({ requestId: 'req_a', text: 'step-4' })
+  await sleep(3 * interval)
+  const gaps = patches.started.slice(1).map((at, i) => at - patches.started[i])
+  for (const gap of gaps) assert.ok(gap >= interval - 10, `PATCHes ${gap} ms apart under a ${interval} ms interval`)
+  assert.match(h.patchTexts().at(-1)!, /step-4/, 'the latest frame still lands')
+  h.engine.dispose()
+})
+
+test('R2-3: CRLF code blocks fold as one block, and "运行详情…" prose survives quoting', () => {
+  const crlf = `说明\r\n\`\`\`\r\na\r\n\r\nb\r\n\`\`\`\r\n\r\n${'后续说明。'.repeat(150)}`
+  const screen = firstScreen(buildStageCard({ stage: 'completed', botName: 'B', requestId: 'r', promptPreview: 'p', finalAnswer: crlf }))
+  assert.ok(screen.includes('\r\nb\r\n```'), `the blank line inside the CRLF block does not split it: ${JSON.stringify(screen)}`)
+
+  const item = buildItemCard({ spec: { title: '迁移', status: 'in_progress', description: '运行详情见工单 239' }, botName: 'Rotta' })
+  assert.match(describeMessageContent('interactive', JSON.stringify(item)), /运行详情见工单 239/)
+  const legacy = { elements: [{ tag: 'markdown', content: '正文' }, { tag: 'markdown', content: '<font color="grey">运行详情 · 5 步 · req_7c</font>' }] }
+  assert.equal(describeMessageContent('interactive', JSON.stringify(legacy)), '[卡片]\n正文')
 })

@@ -238,7 +238,7 @@ type Fence = { char: string; len: number } | null
  * the same character, at least as long and without an info string, closes it.
  */
 function nextFence(open: Fence, line: string): Fence {
-  const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+  const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.replace(/\r$/, '')) // CRLF text: `.` never matches `\r`
   if (!m) return open
   if (!open) return { char: m[1][0], len: m[1].length }
   return m[1][0] === open.char && m[1].length >= open.len && !m[2].trim() ? null : open

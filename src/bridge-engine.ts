@@ -152,6 +152,8 @@ export interface BridgeEngineOptions {
  * allows 5 QPS per message; intermediate frames used to be dropped silently above that).
  */
 export const PROGRESS_PATCH_INTERVAL_MS = 2000
+/** Upper bound for `drainProgressFlushes()` (a PATCH is itself bounded by the HTTP timeout). */
+export const PROGRESS_DRAIN_TIMEOUT_MS = 10_000
 
 /** `dirty`: a coalesced frame is waiting for the window's flush (cleared by every PATCH sent). */
 interface ProgressThrottle {
@@ -265,6 +267,8 @@ export class BridgeEngine {
   private readonly progressThrottles = new Map<string, ProgressThrottle>()
   /** Set first thing in `dispose()`: no timer may be armed or fire, and no progress PATCH sent, after it. */
   private disposed = false
+  /** Progress PATCHes still on the wire; `drainProgressFlushes()` waits for them on shutdown. */
+  private readonly inFlightProgressPatches = new Set<Promise<void>>()
   private guardChain: Promise<unknown> = Promise.resolve()
   /** Per-request mutation queues: state transitions + card updates of one request never interleave. */
   private readonly requestChains = new Map<string, Promise<unknown>>()
@@ -328,6 +332,33 @@ export class BridgeEngine {
     }
   }
 
+  /**
+   * Waits (bounded) for progress PATCHes already sent before `dispose()`, so the next engine (a
+   * restarted worker) cannot have its terminal card overwritten by a late progress frame.
+   */
+  async drainProgressFlushes(timeoutMs = PROGRESS_DRAIN_TIMEOUT_MS): Promise<void> {
+    if (this.inFlightProgressPatches.size === 0) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([
+      Promise.allSettled(Array.from(this.inFlightProgressPatches)),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs)
+      })
+    ])
+    clearTimeout(timer)
+  }
+
+  /** Sends one progress PATCH (errors logged), tracked until it settles. */
+  private sendProgressPatch(transport: LarkTransport, record: BridgeRequestRecord): Promise<void> {
+    const card = this.buildCard(record, { stage: 'processing', progressHistory: record.progressHistory })
+    const sent = transport.patchCard(record.progressMessageId!, card).catch((err) => {
+      this.log(`patch progress card failed for ${record.requestId}: ${errText(err)}`)
+    })
+    this.inFlightProgressPatches.add(sent)
+    void sent.finally(() => this.inFlightProgressPatches.delete(sent))
+    return sent
+  }
+
   /** Drops the progress throttle of `requestId`, cancelling a pending coalesced-frame flush. */
   private clearProgressThrottle(requestId: string): void {
     const state = this.progressThrottles.get(requestId)
@@ -336,38 +367,48 @@ export class BridgeEngine {
   }
 
   /**
-   * Decides whether the progress frame at `at` may PATCH now. Otherwise one flush is scheduled for
-   * the end of the window; it renders whatever progress is latest by then.
+   * Decides, under the request lock, whether a progress frame may PATCH now (`now - lastAt` ≥ the
+   * interval). Otherwise the frame is marked pending and one flush is armed for the window's end;
+   * it renders whatever progress is latest by then.
    */
-  private reserveProgressPatch(requestId: string, at: number): boolean {
+  private reserveProgressPatch(requestId: string): boolean {
     if (this.disposed) return false
+    const now = this.now()
     const state = this.progressThrottles.get(requestId)
     if (!state) {
-      this.progressThrottles.set(requestId, { lastAt: at, dirty: false })
+      this.progressThrottles.set(requestId, { lastAt: now, dirty: false })
       return true
     }
-    const wait = state.lastAt + this.progressPatchIntervalMs - at
+    const wait = state.lastAt + this.progressPatchIntervalMs - now
     if (wait <= 0) {
-      if (state.timer) clearTimeout(state.timer)
-      state.timer = undefined
-      state.lastAt = at
-      state.dirty = false
+      this.markProgressSent(state, now)
       return true
     }
     state.dirty = true
-    if (!state.timer) {
-      const timer = setTimeout(() => {
-        if (state.timer === timer) state.timer = undefined
-        if (this.disposed) return
-        void this.flushProgressFrame(requestId, state).catch((err) => {
-          this.log(`progress flush failed for ${requestId}: ${errText(err)}`)
-        })
-      }, wait)
-      const maybeUnref = timer as unknown as { unref?: () => void }
-      maybeUnref.unref?.()
-      state.timer = timer
-    }
+    this.armProgressFlush(requestId, state, wait)
     return false
+  }
+
+  /** Records a sent frame and invalidates any armed flush timer (it would be obsolete). */
+  private markProgressSent(state: ProgressThrottle, now: number): void {
+    if (state.timer) clearTimeout(state.timer)
+    state.timer = undefined
+    state.lastAt = now
+    state.dirty = false
+  }
+
+  private armProgressFlush(requestId: string, state: ProgressThrottle, wait: number): void {
+    if (state.timer || this.disposed) return
+    const timer = setTimeout(() => {
+      if (state.timer === timer) state.timer = undefined
+      if (this.disposed) return
+      void this.flushProgressFrame(requestId, state).catch((err) => {
+        this.log(`progress flush failed for ${requestId}: ${errText(err)}`)
+      })
+    }, wait)
+    const maybeUnref = timer as unknown as { unref?: () => void }
+    maybeUnref.unref?.()
+    state.timer = timer
   }
 
   /** PATCHes the latest coalesced progress frame, unless the request settled meanwhile. */
@@ -375,19 +416,21 @@ export class BridgeEngine {
     await this.withRequestLock(requestId, async () => {
       // A terminal transition (or dispose) removed this throttle: its card must stay untouched.
       if (this.disposed || this.progressThrottles.get(requestId) !== state) return
-      // Already sent by an earlier flush of this window (a second timer armed while a slow write
-      // straddled expiry): never PATCH the same latest frame twice.
+      // Already sent (by an earlier flush or an immediate PATCH): never send the same frame twice.
       if (!state.dirty) return
+      // A timer that fired while a slow write held the lock may be early for the current window.
+      const now = this.now()
+      const wait = state.lastAt + this.progressPatchIntervalMs - now
+      if (wait > 0) {
+        this.armProgressFlush(requestId, state, wait)
+        return
+      }
       const current = this.store.getRequest(requestId)
       if (!current || current.outcome || current.status === 'posted' || !current.progressMessageId) return
       const transport = this.getTransport()
       if (!transport) return
-      state.lastAt = this.now()
-      state.dirty = false
-      const card = this.buildCard(current, { stage: 'processing', progressHistory: current.progressHistory })
-      await transport.patchCard(current.progressMessageId, card).catch((err) => {
-        this.log(`patch progress card failed for ${requestId}: ${errText(err)}`)
-      })
+      this.markProgressSent(state, now)
+      await this.sendProgressPatch(transport, current)
     })
   }
 
@@ -1325,11 +1368,8 @@ export class BridgeEngine {
       const transport = this.getTransport()
       if (updated?.progressMessageId && transport) {
         // Throttled: within the window the frame is coalesced and flushed later (latest only).
-        if (this.reserveProgressPatch(updated.requestId, at)) {
-          const card = this.buildCard(updated, { stage: 'processing', progressHistory: updated.progressHistory })
-          await transport.patchCard(updated.progressMessageId, card).catch((err) => {
-            this.log(`patch progress card failed for ${updated.requestId}: ${errText(err)}`)
-          })
+        if (this.reserveProgressPatch(updated.requestId)) {
+          await this.sendProgressPatch(transport, updated)
         }
       } else if (updated && transport && updated.ackOnly && updated.chatType === 'group' && (updated.threadKey || updated.threadId)) {
         // Group request with a thread: progress goes to one card in that thread (patched later).
@@ -1350,7 +1390,7 @@ export class BridgeEngine {
             updatedAt: this.now()
           }))
           // The new card counts as this window's frame: the next progress is throttled from here.
-          this.reserveProgressPatch(updated.requestId, at)
+          this.reserveProgressPatch(updated.requestId)
         } catch (err) {
           this.log(`posting progress into the thread failed for ${updated.requestId}: ${errText(err)}`)
         }
