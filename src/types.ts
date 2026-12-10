@@ -143,6 +143,33 @@ export interface BotRouteEntry {
   name: string
   webhookUrl: string
   isDefault: boolean
+  /**
+   * 1-based `botRoutes` line that set this route's URL (for the default Bot: a same-name line that
+   * overrides `webhookUrl`). Absent when the URL comes from `webhookUrl` (default Bot).
+   */
+  line?: number
+  /** `botRoutes` was a JSON object; `line` is then the line the key appears on. */
+  fromJson?: boolean
+}
+
+export type RouteIssueKind =
+  | 'missing_eq'
+  | 'invalid_name'
+  | 'missing_url'
+  | 'invalid_url'
+  | 'json_fallback'
+  | 'duplicate'
+  | 'overrides_default'
+
+/**
+ * One `botRoutes` line that did not take effect as written (or silently changed another route).
+ * `preview` is the line with every URL masked to protocol + host: never the raw webhook URL.
+ */
+export interface RouteIssue {
+  line: number
+  kind: RouteIssueKind
+  preview: string
+  reason: string
 }
 
 export interface BotRouteSummary {
@@ -150,6 +177,22 @@ export interface BotRouteSummary {
   webhookConfigured: boolean
   webhookUrlPreview: string
   isDefault: boolean
+  /** Where the route comes from: `默认`, `botRoutes 第 N 行`, `botRoutes 第 N 行（覆盖默认）`. */
+  provenance: string
+  /** Latest delivered completed reply through this Bot's current URL (ISO time); cleared on URL change. */
+  verifiedAt?: string
+  /** The URL is set but is not an HTTP(S) address (dispatch will fail). */
+  webhookInvalid?: boolean
+}
+
+/** Owner-DM self-check card (`bridge.probeDm`): memory only, per worker run. */
+export interface SelfCheckSnapshot {
+  state: 'sent' | 'confirmed' | 'failed'
+  sentAt: number
+  confirmedAt?: number
+  /** Card sent -> Owner tapped the button (ms). */
+  latencyMs?: number
+  error?: string
 }
 
 export interface ProgressEntry {
@@ -187,6 +230,8 @@ export interface BridgeRequestRecord {
   targetBot: string
   /** Only present on post-pairing Owner DMs addressed to the effective default Bot. */
   dmProbeScope?: DmProbeScope
+  /** Fingerprint of the Bot name + webhook URL the request was dispatched with (`routeFingerprint`). */
+  routeRevision?: string
   status: BridgeRequestStatus
   outcome?: BridgeRequestOutcome
   progressMessageId?: string
@@ -508,6 +553,8 @@ export interface AllowedGroupSummary {
   /** This group's default-Bot messages go to its own webhook (`oc_xxx = https://...`). */
   ownWebhook: boolean
   webhookUrlPreview?: string
+  /** Latest delivered completed reply through this group's own webhook (ISO time). */
+  verifiedAt?: string
 }
 
 export interface ThreadSummary {
@@ -557,6 +604,10 @@ export interface BridgeSnapshot {
   dmProbeVerifiedAt?: string
   webhookUrlPreview: string
   routes: BotRouteSummary[]
+  /** `botRoutes` lines that did not take effect as written (URLs masked). */
+  routeIssues: RouteIssue[]
+  /** Latest Owner-DM self-check card of this worker run. */
+  selfCheck?: SelfCheckSnapshot
   allowedChatIds: string[]
   requestTimeoutSec: number
   allowGroupPrefixWithoutMention: boolean

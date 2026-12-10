@@ -70,6 +70,7 @@ import {
   type AllowedGroupEntry,
   type BotTagColor
 } from './routes'
+import { buildSelfCheckCard, SELF_CHECK_KIND } from './lark/self-check-card'
 import type { BridgeStore } from './store'
 import {
   maskFeishuId,
@@ -92,6 +93,7 @@ import {
   type ReplyHandleBinding,
   type ReplyMode,
   type RequestSummary,
+  type SelfCheckSnapshot,
   type SetupSnapshot,
   type ThreadBinding
 } from './types'
@@ -199,6 +201,22 @@ type DispatchDecision = Extract<ReturnType<typeof evaluateIncomingMessage>, { ac
 
 function dmRouteRevision(name: string, webhookUrl: string): string {
   return createHash('sha256').update(JSON.stringify([name, webhookUrl])).digest('hex')
+}
+
+/**
+ * Fingerprint of the Bot + webhook URL a request was dispatched with. A route counts as verified
+ * only by delivered replies dispatched through its current URL, so changing the URL clears it.
+ */
+export function routeFingerprint(botName: string, webhookUrl: string): string {
+  return createHash('sha256').update(JSON.stringify([botName.trim().toLowerCase(), webhookUrl.trim()])).digest('hex')
+}
+
+/** The Owner-DM self-check card of this run (memory only). */
+interface SelfCheckState extends SelfCheckSnapshot {
+  probeId: string
+  messageId?: string
+  /** Owner pairing it was sent under: a revoke or re-pair voids it. */
+  pairingRevision: string
 }
 
 function ownerPairingRevision(settings: BridgeSettings, owner: OwnerPairingState): string | undefined {
@@ -365,6 +383,8 @@ export class BridgeEngine {
   private readonly memberNames = new Map<string, { names: Map<string, string>; fetchedAt: number }>()
   /** chat_id -> last failed member-name lookup (backoff, memory only). */
   private readonly memberNameFailures = new Map<string, number>()
+  /** Latest Owner-DM self-check card (`sendSelfCheck`); memory only. */
+  private selfCheck?: SelfCheckState
 
   constructor(options: BridgeEngineOptions) {
     this.store = options.store
@@ -546,8 +566,11 @@ export class BridgeEngine {
 
   getSnapshot(): BridgeSnapshot {
     const settings = this.getSettings()
-    const { defaultRoute, routes, defaultRouteOverriddenByBotRoutes } = resolveBotRoutes(settings)
+    const { defaultRoute, routes, defaultRouteOverriddenByBotRoutes, issues } = resolveBotRoutes(settings)
     const defaultRouteRevision = dmRouteRevision(defaultRoute.name, defaultRoute.webhookUrl)
+    const verifiedAt = this.verifiedRouteTimes()
+    const verifiedFor = (botName: string, webhookUrl: string | undefined) =>
+      webhookUrl ? verifiedAt.get(routeFingerprint(botName, webhookUrl)) : undefined
     const requests = this.store.listRequests(50)
     // A P2P chat id identifies the Owner's private chat: the panel gets a masked copy (the store,
     // transport and webhook routing keep the real ids).
@@ -601,6 +624,7 @@ export class BridgeEngine {
     // chat_ids stay visible: the Owner needs them to manage the allowlist.
     const connection = this.getConnectionSnapshot()
     const owner = this.store.getOwnerState()
+    const dmPairing = ownerPairingRevision(settings, owner)
     const receipt = this.store.getDmProbeReceipt()
     const defaultWebhookConfigured = Boolean(defaultRoute.webhookUrl)
     const dmProbeVerified =
@@ -621,7 +645,9 @@ export class BridgeEngine {
       dmProbeVerified,
       dmProbeVerifiedAt: dmProbeVerified ? receipt?.verifiedAt : undefined,
       webhookUrlPreview: maskWebhookUrl(defaultRoute.webhookUrl),
-      routes: summarizeBotRoutes(routes),
+      routes: summarizeBotRoutes(routes, (route) => verifiedFor(route.name, route.webhookUrl)),
+      routeIssues: issues,
+      selfCheck: this.selfCheckSnapshot(dmPairing),
       allowedChatIds: parseAllowedChatIds(settings.allowedChatIds),
       requestTimeoutSec: settings.requestTimeoutSec,
       allowGroupPrefixWithoutMention: settings.allowGroupPrefixWithoutMention,
@@ -651,7 +677,8 @@ export class BridgeEngine {
         chatId: g.chatId,
         name: this.store.getChatName(g.chatId)?.name,
         ownWebhook: Boolean(g.webhookUrl),
-        webhookUrlPreview: g.webhookUrl ? maskWebhookUrl(g.webhookUrl) : undefined
+        webhookUrlPreview: g.webhookUrl ? maskWebhookUrl(g.webhookUrl) : undefined,
+        verifiedAt: verifiedFor(defaultRoute.name, g.webhookUrl)
       })),
       discoveredGroups: this.store.listDiscoveredGroups(),
       threads: threads.slice(0, 10).map((t) => ({
@@ -671,6 +698,101 @@ export class BridgeEngine {
 
   emitSnapshot(): void {
     this.onSnapshotChanged?.(this.getSnapshot())
+  }
+
+  /** route fingerprint -> latest delivered completed reply (ISO), from the stored request records. */
+  private verifiedRouteTimes(): Map<string, string> {
+    const latest = new Map<string, number>()
+    for (const r of this.store.listAllRequests()) {
+      if (!r.routeRevision || r.kind === 'notify' || r.outcome !== 'completed' || r.status !== 'posted' || r.deliveryError) continue
+      const at = r.postedAt ?? r.updatedAt
+      if (at > (latest.get(r.routeRevision) ?? -Infinity)) latest.set(r.routeRevision, at)
+    }
+    return new Map(Array.from(latest, ([key, at]) => [key, new Date(at).toISOString()]))
+  }
+
+  /** The self-check of the current Owner pairing; one from a revoked or replaced pairing is dropped. */
+  private currentSelfCheck(pairingRevision: string | undefined): SelfCheckState | undefined {
+    if (this.selfCheck && this.selfCheck.pairingRevision !== pairingRevision) this.selfCheck = undefined
+    return this.selfCheck
+  }
+
+  private selfCheckSnapshot(pairingRevision: string | undefined): SelfCheckSnapshot | undefined {
+    const current = this.currentSelfCheck(pairingRevision)
+    if (!current) return undefined
+    const { probeId: _probeId, messageId: _messageId, pairingRevision: _pairing, ...snapshot } = current
+    return snapshot
+  }
+
+  /**
+   * Sends a self-check card with one button to the paired Owner's DM. The press comes back through
+   * `card.action.trigger` (`acceptSelfCheck`) and records the round trip; no Bot is woken and no
+   * request record is written. Refused with a hint while unpaired or offline.
+   */
+  async sendSelfCheck(): Promise<{ ok: true; selfCheck: SelfCheckSnapshot } | { ok: false; error: string; selfCheck?: SelfCheckSnapshot }> {
+    await this.store.load()
+    const owner = this.store.getOwnerState()
+    if (!owner.ownerOpenId) {
+      return {
+        ok: false,
+        error: '还没有认主：先在「Owner 认主」生成配对码，私聊机器人发送 /pair <配对码>，认主后再发自检卡。'
+      }
+    }
+    const transport = this.getTransport()
+    if (!transport || this.getConnectionSnapshot().state !== 'connected') {
+      return { ok: false, error: '飞书长连接没有连上：先点 Reconnect，连上后再发自检卡。' }
+    }
+    const pairingRevision = ownerPairingRevision(this.getSettings(), owner)!
+    const probeId = randomUUID().replace(/-/g, '').slice(0, 16)
+    const sentAt = this.now()
+    this.selfCheck = { probeId, state: 'sent', sentAt, pairingRevision }
+    try {
+      const sent = await this.sendOwnerDmCard(
+        transport,
+        { chatId: owner.ownerDmChatId, openId: owner.ownerOpenId },
+        buildSelfCheckCard({ probeId }),
+        `selfcheck-${probeId}`
+      )
+      if (this.selfCheck?.probeId === probeId) this.selfCheck = { ...this.selfCheck, messageId: sent.messageId || undefined }
+    } catch (err) {
+      const reason = shortReason(redactId(redactId(errText(err), owner.ownerOpenId), owner.ownerDmChatId)) ?? '发送失败'
+      this.log(`self-check card could not be sent: ${reason}`)
+      if (this.selfCheck?.probeId === probeId) this.selfCheck = { probeId, state: 'failed', sentAt, error: reason, pairingRevision }
+      this.emitSnapshot()
+      return { ok: false, error: `自检卡没有发出去：${reason}`, selfCheck: this.selfCheckSnapshot(pairingRevision) }
+    }
+    this.emitSnapshot()
+    return { ok: true, selfCheck: this.selfCheckSnapshot(pairingRevision)! }
+  }
+
+  /** The Owner pressed the self-check button: record the round trip and close the card. Local only. */
+  private acceptSelfCheck(action: LarkCardAction): { response: LarkCardActionResponse } {
+    // Only the card of the current pairing, pressed on the very message it was sent as.
+    const current = this.currentSelfCheck(ownerPairingRevision(this.getSettings(), this.store.getOwnerState()))
+    const probe = action.value.probe
+    if (
+      !current ||
+      typeof probe !== 'string' ||
+      probe !== current.probeId ||
+      current.state === 'failed' ||
+      current.messageId === undefined ||
+      action.messageId !== current.messageId
+    ) {
+      return { response: toastOnly('warning', '这张自检卡已过期，请在 Lark Bot 面板重新发送') }
+    }
+    if (current.state === 'confirmed' && current.latencyMs !== undefined) {
+      return { response: cardResponse(buildSelfCheckCard({ probeId: current.probeId, latencyMs: current.latencyMs }), { type: 'info', content: '已经确认过了' }) }
+    }
+    const confirmedAt = this.now()
+    const latencyMs = Math.max(0, confirmedAt - current.sentAt)
+    this.selfCheck = { ...current, state: 'confirmed', confirmedAt, latencyMs }
+    this.emitSnapshot()
+    return {
+      response: cardResponse(buildSelfCheckCard({ probeId: current.probeId, latencyMs }), {
+        type: 'success',
+        content: `往返打通：${(latencyMs / 1000).toFixed(1)} s`
+      })
+    }
   }
 
   /** Panel owner-state operations share the inbound guard queue, so no stale decision overwrites them. */
@@ -1295,6 +1417,7 @@ export class BridgeEngine {
       rawText: msg.text,
       promptText: decision.promptText,
       targetBot,
+      routeRevision: decision.webhookUrl ? routeFingerprint(targetBot, decision.webhookUrl) : undefined,
       messageCreatedAt: msg.createTimeMs,
       status: 'received',
       // Group requests in `owner-dm` mode are answered privately in the Owner DM.
@@ -2092,6 +2215,8 @@ export class BridgeEngine {
     }
     // Every press is tied to the card message it came from (`context.open_message_id`).
     if (!action.messageId) return { response: toastOnly('error', '这张卡片已失效') }
+    // The panel's self-check card: answered locally, never dispatched to a Bot.
+    if (action.value.kind === SELF_CHECK_KIND) return this.acceptSelfCheck(action)
     if (action.value.kind === 'item') return this.acceptItemAction(action)
     return this.acceptAnswer(action)
   }
@@ -2139,7 +2264,8 @@ export class BridgeEngine {
         botName,
         messageId: current.messageId,
         text: `[按钮] 选择：${labels.join('、')}`,
-        cardAction: { action: 'answer', questionId: current.questionId, optionLabels: labels }
+        cardAction: { action: 'answer', questionId: current.questionId, optionLabels: labels },
+        webhookUrl: route.webhookUrl
       })
       // Beat 1 (in the ACK): the choice is only being handed to the Bot. The card stays open with
       // its buttons disabled; it reads as answered once the webhook accepted it (Beat 2).
@@ -2252,7 +2378,8 @@ export class BridgeEngine {
         botName,
         messageId: itemCard.messageId,
         text: `[按钮] ${ITEM_ACTION_LABELS[itemAction]}`,
-        cardAction: { action: itemAction }
+        cardAction: { action: itemAction },
+        webhookUrl: route.webhookUrl
       })
       // Beat 1 (in the ACK): 「正在提交」 until the Bot's webhook accepted the press.
       const requestId = prepared.record.requestId
@@ -2534,6 +2661,8 @@ export class BridgeEngine {
     messageId: string
     text: string
     cardAction: NonNullable<BridgeRequestRecord['cardAction']>
+    /** URL the press is dispatched to (route fingerprint for the panel's 已验证). */
+    webhookUrl: string
   }): { record: BridgeRequestRecord; timeoutMs: number } {
     const settings = this.getSettings()
     const owner = this.store.getOwnerState()
@@ -2552,6 +2681,7 @@ export class BridgeEngine {
       rawText: input.text,
       promptText: input.text,
       targetBot: input.botName,
+      routeRevision: input.webhookUrl ? routeFingerprint(input.botName, input.webhookUrl) : undefined,
       status: 'received',
       ackOnly: replyHandle ? undefined : true,
       ownerDm: replyHandle && this.handleOwnerDm(replyHandle),
