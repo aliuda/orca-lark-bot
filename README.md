@@ -174,7 +174,7 @@ orca automations create \
 - 原样使用 webhook 负载里的 `conversation_key`。插件在 `storage:own` 保存有数量上限的映射，支持请求关闭、超时或插件重启后的推送。同一个 Owner 配对下，同一 Bot 收到同一来源群或话题的私密请求时，句柄保持稳定，兼容现有的 `subject-from=body.conversation_key`。
 - 私密句柄用于 `notify` 和 `ask` 时发到 Owner 私聊，即使后来切换到 `in-place`。用它调用 `lark_bridge_chat_history` 时，仍读取白名单内的来源群或话题。公开 key 在 `in-place` 下可向白名单群或话题发消息，在 `owner-dm` 下写入返回 `forbidden`。私密请求和句柄也禁用 `open_thread` 与 `item_card`。
 - 每次使用句柄时，插件校验 Owner 配对和飞书应用。撤销或重新配对后旧句柄失效。来源群被移出白名单后，历史读取会被拒绝，私密推送和决策卡仍可发给当前配对的 Owner 私聊。
-- 每次推送都会记入右侧面板「最近飞书请求」流，带 `Notify` 标记；超时后迟到送达的结果带 `Late` 标记。
+- 每次推送都会记入右侧面板「最近请求」区，带 `Notify` 标记；超时后迟到送达的结果带 `Late` 标记。
 
 私聊、`owner-dm` 私密回复和明确要公开推送的 `in-place` 群聊都可按下面的方式异步交付。沿用唤醒本轮的 webhook 提供的 `conversation_key`，已有 Bot 提示词和 `pick=` 配置可直接使用。
 
@@ -201,12 +201,18 @@ orca automations create \
 
 ### 多 Bot 路由配置（可选）
 
-在 Orca 设置 → Plugins → **Lark Bot Bridge** → **Additional Bot Routes (`botRoutes`)** 中按每行一条或 JSON 对象配置额外 Bot：
+推荐在右侧 **Lark Bot** 面板的「多 Bot 路由」里配置：表格列出每个生效的 Bot（默认 Bot 带 ★、脱敏 Webhook、来源、是否已验证，群的独立 webhook 也在内）。选中一行即可在下方改名、粘贴新地址（留空不变）、设为默认或删除（删除要在 3 秒内再点一次确认）；「+ 添加 Bot」新增一条。校验不通过时错误显示在对应输入框下，已填内容不会丢。「已验证」表示这个 Bot 通过当前地址收到过请求并且回复已送达飞书，改了地址就会清除。
+
+面板写入的就是 Orca 设置 → Plugins → **Lark Bot Bridge** → **Additional Bot Routes (`botRoutes`)** 这一项（Orca 的设置项无法隐藏，两处都能改），每行一条（也能读 JSON 对象）：
 
 ```text
 Coder=https://<webhook-url-for-coder>
 Reviewer=https://<webhook-url-for-reviewer>
 ```
+
+写错的行（缺 `=`、Bot 名带空格、地址不是 HTTP(S)、JSON 格式有误、重名、与默认 Bot 同名而覆盖了默认 webhook）会在面板上以黄色提示列出行号和原因。通过面板改动 `botRoutes` 时，没生效的行会改写成 `# 无效（原因）：原文` 注释留在设置里，不会被静默删除；`#` 开头的行都是注释。
+
+面板健康条的「发一张自检卡到我的私聊」会给已认主的 Owner 私聊发一张带按钮的卡片，点按钮后面板显示往返用时；它只验证飞书私聊与卡片回调，不会唤醒任何 Bot。
 
 > Webhook URL 仅保存在插件配置中，日志、错误提示与右侧面板均只展示脱敏路由名，绝不回显明文 URL 或密钥。
 
@@ -226,12 +232,12 @@ Reviewer=https://<webhook-url-for-reviewer>
 - **限长**：每条最多 500 字，整个区块最多 8000 字，超了先丢最老的；有更早的消息（没拉或被丢掉）时，区块末尾给出 `before_message_id=om_…`，Bot 用 `lark_bridge_chat_history` 往前翻。整个查找（与引用 / 转发并行）8 秒超时，群成员名字 3 秒超时。
 - **降级**：缺 `im:message.group_msg`、机器人不在群里、超时或其他失败时，区块只有一行说明（例如「没有附上最近群聊：飞书拒绝读取群消息，应用需要开通 im:message.group_msg 权限并发布新版本」），照常派发；读不到成员名字时发言人退回 `User N` 并附一行说明。面板「群白名单与话题事项」卡片显示最近一次读取最近群聊和成员名字的结果（失败时写明原因）。触发消息之前没有消息时不附区块。
 - **不留存**：群消息只在 Owner 触发（或 Bot 调工具）时现拉，不缓存、不写存储；只有群成员的「open_id → 显示名」在内存里缓存 30 分钟（失败后 10 分钟内不重试），不落盘。
-- **设置**：`groupRecentContextMessages`（默认 40，0 关闭，最多 100）和 `groupRecentContextOverrides`（按群覆盖，每行 `oc_xxx = 条数`，0 表示这个群关闭），面板「群聊触发与回复」卡片可改，也在 Orca 设置 → Plugins → Lark Bot Bridge 里。
+- **设置**：`groupRecentContextMessages`（默认 40，0 关闭，最多 100）和 `groupRecentContextOverrides`（按群覆盖，每行 `oc_xxx = 条数`，0 表示这个群关闭），面板「群聊与话题事项」区可改，也在 Orca 设置 → Plugins → Lark Bot Bridge 里。
 - **往前翻**：Bot 调 `lark_bridge_chat_history(request_id 或 conversation_key, limit?, before_message_id?)`，单次最多 100 条，见第 3 节工具表。
 
 ### 群聊进阶选项（可选）
 
-在右侧 `Lark Bot` 面板「群聊触发与回复」卡片中切换（即时生效），或在 Orca 设置 → Plugins → **Lark Bot Bridge** 中修改：
+在右侧 `Lark Bot` 面板「群聊与话题事项」区中切换（即时生效），或在 Orca 设置 → Plugins → **Lark Bot Bridge** 中修改：
 
 | 设置 | 默认 | 说明 |
 | :--- | :--- | :--- |

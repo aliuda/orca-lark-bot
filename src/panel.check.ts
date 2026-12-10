@@ -149,6 +149,35 @@ export default defineCheck({
     }
   }
   ,
+  multi_bot_routes: {
+    // PR-UX2: route table with provenance, a group override, and botRoutes lines that did not take effect.
+    settings: {
+      autoConnect: false,
+      appId: 'cli_example_app_id',
+      domain: 'https://open.feishu.cn',
+      targetBot: 'anna',
+      webhookUrl: 'https://hooks.example.test/anna',
+      botRoutes: [
+        '# 研发 Bot',
+        'Rotta=https://hooks.example.test/rotta',
+        'ayuta=https://hooks.example.test/ayuta',
+        'Code Reviewer=https://hooks.example.test/reviewer',
+        'anna=https://hooks.example.test/anna-override'
+      ].join('\n'),
+      allowedChatIds: 'oc_group_alpha = https://hooks.example.test/alpha-chat'
+    },
+    secrets: {
+      [SECRET_APP_SECRET]: 'example_placeholder_secret'
+    },
+    storage: {
+      [STORAGE_KEYS.owner]: {
+        ownerOpenId: 'ou_example_owner',
+        ownerDmChatId: 'oc_example_dm',
+        pairedAt: NOW - 600_000
+      },
+      [STORAGE_KEYS.chatNames]: [{ chatId: 'oc_group_alpha', name: '研发群', fetchedAt: NOW - 60_000 }]
+    }
+  },
   group_items: {
     // Per-group webhook routing, a discovered group, and an item thread with a pending button press.
     settings: {

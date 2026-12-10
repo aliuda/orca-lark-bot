@@ -25,14 +25,18 @@ import {
 import { createLarkTransport } from './lark/node-sdk-transport'
 import type { LarkTransport, LarkTransportStatus } from './lark/types'
 import { currentModuleUrl, resolvePluginDir, UNRESOLVED_PLUGIN_DIR, type PluginDirInfo } from './plugin-dir'
-import type { ScopeHelper, SettingsPatch } from './protocol'
+import type { RouteEditResult, ScopeHelper, SettingsPatch } from './protocol'
 import {
   appendAllowedChatId,
   findBotRouteByName,
   isHttpWebhookUrl,
   parseAllowedGroups,
+  planRemoveRoute,
+  planSetDefaultRoute,
+  planUpsertRoute,
   resolveBotRoutes,
-  WEBHOOK_URL_HELP
+  WEBHOOK_URL_HELP,
+  type RouteEditPlan
 } from './routes'
 import { BridgeStore, STORAGE_KEYS } from './store'
 import {
@@ -743,6 +747,20 @@ export class BridgeWorkerController {
     return snap
   }
 
+  /**
+   * Applies a planned route edit (`planUpsertRoute` / `planRemoveRoute` / `planSetDefaultRoute`)
+   * as one settings patch. Routing switches only when the worker reloads the settings after the
+   * whole patch is written, so no message is ever routed by a half-applied swap. Planned against
+   * freshly read settings, so an edit made in Orca Settings meanwhile is not overwritten blindly.
+   */
+  private async applyRouteEdit(plan: (settings: BridgeSettings) => RouteEditPlan): Promise<RouteEditResult> {
+    await this.reloadConfig()
+    const planned = plan(this.settings)
+    if (!planned.ok) return planned
+    if (Object.keys(planned.patch).length > 0) await this.writeSettingsPatch(planned.patch)
+    return { ok: true, snapshot: await this.applyConfigChange(false) }
+  }
+
   private setRegistration(next: AppRegistrationSnapshot): void {
     this.registration = next
     this.engine.emitSnapshot()
@@ -983,7 +1001,27 @@ export class BridgeWorkerController {
       this.orca.panels.handle('bridge.getScopeHelper', async () => {
         await this.reloadConfig()
         return this.buildScopeHelper()
-      })
+      }),
+
+      this.orca.panels.handle('bridge.upsertRoute', async (input) =>
+        this.applyRouteEdit((settings) =>
+          planUpsertRoute(settings, {
+            originalName: input?.originalName,
+            botName: input?.botName,
+            webhookUrl: input?.webhookUrl
+          })
+        )
+      ),
+
+      this.orca.panels.handle('bridge.removeRoute', async (input) =>
+        this.applyRouteEdit((settings) => planRemoveRoute(settings, input?.botName))
+      ),
+
+      this.orca.panels.handle('bridge.setDefaultRoute', async (input) =>
+        this.applyRouteEdit((settings) => planSetDefaultRoute(settings, input?.botName))
+      ),
+
+      this.orca.panels.handle('bridge.probeDm', async () => this.engine.sendSelfCheck())
     )
   }
 

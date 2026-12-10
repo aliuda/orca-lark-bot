@@ -11,6 +11,20 @@ afterEach(async () => {
   }
 })
 
+/** Low-frequency sections start closed (finders do not see inside a closed Collapsible). */
+async function openSection(target: TestPanel, title: string | RegExp): Promise<void> {
+  const section = target.find({ type: 'Collapsible', label: title })
+  assert.ok(section, `section ${String(title)}`)
+  if (target.valueOf(section) !== true) await target.toggle(section)
+}
+
+/** The health bar's KeyValue items, label -> value. */
+function healthOf(target: TestPanel): Record<string, unknown> {
+  const kv = target.find({ type: 'KeyValue', label: '健康状态' })
+  assert.ok(kv, 'health bar')
+  return Object.fromEntries((kv.props.items as Array<{ label: string; value: unknown }>).map((i) => [i.label, i.value]))
+}
+
 function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
   return {
     connection: {
@@ -34,15 +48,18 @@ function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
         name: 'MyBot',
         webhookConfigured: true,
         webhookUrlPreview: 'https://hooks.orca.test/…',
-        isDefault: true
+        isDefault: true,
+        provenance: '默认'
       },
       {
         name: 'Coder',
         webhookConfigured: true,
         webhookUrlPreview: 'https://hooks.orca.test/…',
-        isDefault: false
+        isDefault: false,
+        provenance: 'botRoutes 第 1 行'
       }
     ],
+    routeIssues: [],
     allowedChatIds: ['oc_team_1'],
     requestTimeoutSec: 600,
     allowGroupPrefixWithoutMention: false,
@@ -102,10 +119,11 @@ test('renders bridge status, generates pairing code, saves secret safely, and up
 
   view = await mount(panel, { host })
   assert.ok(view.find({ text: 'Lark Bot' }))
-  assert.ok(view.find({ text: 'MyBot' }))
-  assert.ok(view.find({ text: '/MyBot' }))
-  assert.ok(view.find({ text: '/Coder' }))
+  assert.equal(healthOf(view)['默认 Bot'], 'MyBot')
+  assert.deepEqual(view.rowsOf({ type: 'Table', label: 'Bot 路由' }), ['route:MyBot', 'route:Coder'])
+  await openSection(view, 'Owner 认主')
   assert.ok(view.find({ text: 'Unpaired' }))
+  await openSection(view, '飞书凭证与基础配置')
   assert.ok(view.find({ text: 'Missing' }))
   assert.equal(JSON.stringify(view.tree()).includes('secret_token'), false)
 
@@ -183,6 +201,7 @@ test('renders bridge status, generates pairing code, saves secret safely, and up
 
   assert.ok(view.find({ text: 'Online' }))
   assert.ok(view.find({ text: 'Paired' }))
+  await openSection(view, /^最近请求/)
   assert.ok(view.find({ type: 'ListItem', text: /整理发布清单/ }))
   // Proactive lark_bridge_notify pushes and late-delivered results are visible in the request flow.
   assert.ok(view.find({ type: 'ListItem', text: /发布清单异步核对完成/ }))
@@ -215,6 +234,7 @@ test('shows the 600s default request timeout and saves a validated timeout via b
   })
 
   view = await mount(panel, { host })
+  await openSection(view, '飞书凭证与基础配置')
   assert.equal(view.valueOf({ label: 'Request Timeout (s)' }), '600')
 
   // Out-of-range value is rejected in the panel and never sent to the worker.
@@ -251,6 +271,7 @@ test('group trigger switch and reply-mode select save immediately via bridge.upd
   })
 
   view = await mount(panel, { host })
+  await openSection(view, '群聊与话题事项')
   assert.equal(view.valueOf({ label: '群聊回复方式' }), 'in-place')
   assert.ok(view.find({ text: 'im:message.group_msg' }))
   assert.ok(view.find({ text: /群聊「引用消息」上下文同样依赖/ }), 'group quote scope dependency is documented in the panel')
@@ -284,6 +305,7 @@ test('group trigger switch and reply-mode select save immediately via bridge.upd
       ]
     })
   )
+  await openSection(view, /^最近请求/)
   assert.ok(view.find({ text: 'Group → DM' }))
 
   assert.deepEqual(view.errors, [])
@@ -316,6 +338,7 @@ test('T0.2: a completed request still waiting for Feishu delivery is not green a
     ]
   })
   view = await mount(panel, { host: mockHost({ requests: { 'bridge.getSnapshot': () => state } }) })
+  await openSection(view, '最近请求 (2)')
 
   const badgesOf = (title: RegExp) => {
     const item = view!.find({ type: 'ListItem', text: title })
@@ -415,6 +438,7 @@ test('one-click creation: start, waiting link with countdown, open in browser, c
     })
   )
   assert.ok(view.find({ text: /只有账号核对一致才会自动认主/ }))
+  await openSection(view, 'Owner 认主')
   assert.ok(view.find({ text: 'Awaiting First DM' }))
   assert.ok(view.find({ type: 'Link', text: '补配置链接' }))
   assert.ok(view.find({ type: 'Link', text: '打开开发者后台' }))
@@ -466,9 +490,12 @@ test('one-click creation with credentials configured asks to replace explicitly;
   })
   view = await mount(panel, { host })
   assert.equal(view.find({ text: '一键创建飞书机器人' }), null)
+  // Configured: one-click creation moved into the credentials section.
+  await openSection(view, '飞书凭证与基础配置')
   await view.press({ text: '一键新建并替换当前应用' })
   assert.deepEqual(starts, [{ replaceExisting: true }])
 
+  await openSection(view, 'Owner 认主')
   assert.ok(view.find({ text: 'Awaiting First DM' }))
   assert.ok(view.find({ text: /有其他飞书账号私聊了机器人，已保持未认主/ }))
   assert.equal(view.find({ text: '核销配对' })?.disabled, false)
@@ -537,6 +564,7 @@ test('setup wizard: checklist, ready-to-paste commands with the real plugin path
   await view.type({ label: '粘贴 Webhook URL' }, 'https://:443')
   await view.press({ text: '保存 Webhook URL' })
   assert.ok(view.find({ text: /Copy URL 得到的 HTTP\(S\) 地址/ }))
+  await openSection(view, '飞书凭证与基础配置')
   await view.type({ label: 'Orca Bot Webhook URL' }, 'https://:443')
   await view.press({ text: '保存基础配置' })
   assert.ok(view.find({ text: /Copy URL 得到的 HTTP\(S\) 地址/ }))
@@ -593,7 +621,7 @@ test('setup wizard checks the default webhook and waits for a delivered DM after
   for (const state of [secondaryOnly, { ...secondaryOnly, routes: secondaryOnly.routes.filter((route) => route.isDefault) }]) {
     await view.post('bridge.snapshot', state)
     assert.match(view.find({ type: 'ListItem', label: 'Webhook URL' })?.text ?? '', /待完成/)
-    assert.ok(view.find({ text: 'Not Set' }))
+    assert.equal(healthOf(view)['默认 Bot'], 'MyBot · 未配 Webhook')
     assert.ok(view.find({ text: /还差 2 项/ }))
     assert.equal(view.find({ text: /全部完成，可以在飞书里聊了/ }), null)
   }
@@ -607,6 +635,10 @@ test('setup wizard checks the default webhook and waits for a delivered DM after
 
   const verifiedAt = '2026-11-26T08:05:00.000Z'
   await view.post('bridge.snapshot', { ...overridden, dmProbeVerified: true, dmProbeVerifiedAt: verifiedAt })
+  // Complete: the wizard collapses into the bottom fold.
+  assert.equal(view.valueOf({ type: 'Collapsible', label: '接入向导' }), false)
+  assert.equal(healthOf(view)['Bot 回复验证'], '✓ 已验证')
+  await openSection(view, '接入向导')
   assert.match(view.find({ type: 'ListItem', label: '私聊往返验证' })?.text ?? '', /已验证/)
   assert.ok(view.findAll({ type: 'RelativeTime' }).some((el) => el.props.at === Date.parse(verifiedAt)))
   assert.ok(view.find({ text: /全部完成，可以在飞书里聊了/ }))
@@ -689,6 +721,7 @@ test('group items: allowlisted groups with routing, discovered group -> 加入�
     }
   })
   view = await mount(panel, { host })
+  await openSection(view, '群聊与话题事项')
 
   assert.ok(view.find({ type: 'ListItem', text: /发布群/ }))
   assert.ok(view.find({ text: '默认 webhook' }))
@@ -714,4 +747,222 @@ test('group items: allowlisted groups with routing, discovered group -> 加入�
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
+})
+
+test('PR-UX2 routes zone: table with provenance/status and group overrides, issue callout, inline editor with Field errors that keep input', async () => {
+  let state = makeSnapshot({
+    hasAppSecret: true,
+    routes: [
+      { name: 'MyBot', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: true, provenance: '默认', verifiedAt: '2026-12-10T08:00:00.000Z' },
+      { name: 'Rotta', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: false, provenance: 'botRoutes 第 1 行' },
+      { name: 'ftp', webhookConfigured: true, webhookUrlPreview: 'ftp://x.test/…', isDefault: false, provenance: 'botRoutes 第 4 行', webhookInvalid: true }
+    ],
+    routeIssues: [
+      { line: 3, kind: 'invalid_name', preview: 'Code Reviewer=https://hooks.orca.test/…', reason: 'Bot 名不能含空格、/ 或冒号，这一行没生效' },
+      { line: 4, kind: 'invalid_url', preview: 'ftp=ftp://x.test/…', reason: '地址不是 HTTP(S)，这个 Bot 的派发会失败' }
+    ],
+    allowedGroups: [
+      { chatId: 'oc_team_1', name: '研发群', ownWebhook: true, webhookUrlPreview: 'https://hooks.orca.test/…' },
+      { chatId: 'oc_team_2', ownWebhook: false }
+    ]
+  })
+  const calls: Array<{ method: string; input: unknown }> = []
+  const host = mockHost({
+    requests: {
+      'bridge.getSnapshot': () => state,
+      'bridge.upsertRoute': (input) => {
+        calls.push({ method: 'upsert', input })
+        if (input.webhookUrl === 'https://:443') return { ok: false as const, field: 'webhookUrl' as const, error: '请粘贴 HTTP(S) 地址' }
+        if (input.botName.includes(' ')) return { ok: false as const, field: 'botName' as const, error: 'Bot 名不能含空格' }
+        state = {
+          ...state,
+          routes: state.routes.map((r) => (r.name === input.originalName ? { ...r, name: input.botName } : r)).concat(
+            input.originalName ? [] : [{ name: input.botName, webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: false, provenance: 'botRoutes 第 5 行' }]
+          )
+        }
+        return { ok: true as const, snapshot: state }
+      },
+      'bridge.setDefaultRoute': (input) => {
+        calls.push({ method: 'setDefault', input })
+        state = {
+          ...state,
+          targetBot: input.botName,
+          routes: state.routes.map((r) => ({ ...r, isDefault: r.name === input.botName }))
+        }
+        return { ok: true as const, snapshot: state }
+      },
+      'bridge.removeRoute': (input) => {
+        calls.push({ method: 'remove', input })
+        state = { ...state, routes: state.routes.filter((r) => r.name !== input.botName) }
+        return { ok: true as const, snapshot: state }
+      }
+    }
+  })
+  view = await mount(panel, { host })
+
+  const table = view.find({ type: 'Table', label: 'Bot 路由' })
+  assert.ok(table)
+  assert.equal(table.props.selectionMode, 'single')
+  assert.deepEqual(view.rowsOf(table), ['route:MyBot', 'route:Rotta', 'route:ftp', 'group:oc_team_1'])
+  const rows = table.props.rows as Array<{ key: string; cells: Record<string, unknown>; disabled?: boolean }>
+  assert.deepEqual(rows[0].cells, { bot: 'MyBot ★', webhook: 'https://hooks.orca.test/…', source: '默认', status: '✓ 已验证' })
+  assert.equal(rows[1].cells.status, '⚠ 未打通')
+  assert.equal(rows[2].cells.status, '⚠ 地址无效')
+  assert.deepEqual(rows[3], {
+    key: 'group:oc_team_1',
+    disabled: true,
+    cells: { bot: '研发群 → MyBot', webhook: 'https://hooks.orca.test/…', source: '群 oc_team_1 独立', status: '—' }
+  })
+  const callout = view.find({ type: 'Callout', label: undefined, text: /botRoutes 有 2 行需要处理/ })
+  assert.ok(callout)
+  assert.match(callout.text, /第 3 行 Code Reviewer=https:\/\/hooks\.orca\.test\/… ?： ?Bot 名不能含空格/)
+  assert.match(callout.text, /# 无效（原因）：原文/)
+
+  // Select a row: the editor shows its name and provenance; the URL field is empty (never echoed).
+  await view.selectRows(table, ['route:Rotta'])
+  assert.equal(view.valueOf({ type: 'Input', label: 'Bot 名' }), 'Rotta')
+  assert.equal(view.valueOf({ type: 'Input', label: 'Webhook URL' }), '')
+  assert.equal(view.find({ type: 'Input', label: 'Webhook URL' })?.props.type, 'password')
+  assert.equal(view.find({ type: 'Input', label: 'Webhook URL' })?.props.placeholder, '粘贴新地址，留空不变')
+  assert.match(view.find({ type: 'Field', label: 'Bot 名' })?.text ?? '', /来源：botRoutes 第 1 行/)
+
+  // A refused save marks the field and keeps what was typed.
+  await view.type({ type: 'Input', label: 'Webhook URL' }, 'https://:443')
+  await view.press({ text: '保存' })
+  assert.equal(view.find({ type: 'Field', label: 'Webhook URL' })?.props.error, '请粘贴 HTTP(S) 地址')
+  assert.equal(view.valueOf({ type: 'Input', label: 'Webhook URL' }), 'https://:443')
+  assert.equal(view.find({ type: 'Input', label: 'Webhook URL' })?.props.invalid, true)
+
+  // Rename only: empty URL means "keep".
+  await view.type({ type: 'Input', label: 'Webhook URL' }, '', { replace: true })
+  await view.type({ type: 'Input', label: 'Bot 名' }, 'Rotta2', { replace: true })
+  await view.press({ text: '保存' })
+  assert.deepEqual(calls.at(-1), { method: 'upsert', input: { originalName: 'Rotta', botName: 'Rotta2' } })
+  assert.equal(view.find({ type: 'Field', label: 'Webhook URL' })?.props.error, undefined)
+  assert.ok(view.find({ text: /已保存 Rotta2/ }))
+
+  // Set as default.
+  await view.press({ text: '设为默认' })
+  assert.deepEqual(calls.at(-1), { method: 'setDefault', input: { botName: 'Rotta2' } })
+  assert.ok(view.find({ text: /Rotta2 已设为默认 Bot/ }))
+  assert.equal(view.find({ text: '设为默认' }), null, 'the default Bot has no 设为默认 / 删除')
+  assert.equal(view.find({ text: '删除' }), null)
+
+  // Add a Bot.
+  await view.press({ text: '+ 添加 Bot' })
+  assert.equal(view.valueOf({ type: 'Input', label: 'Bot 名' }), '')
+  assert.equal(view.find({ type: 'Input', label: 'Webhook URL' })?.props.placeholder, '粘贴 Orca 自动化卡片的 Copy URL')
+  await view.type({ type: 'Input', label: 'Bot 名' }, 'Code Reviewer')
+  await view.press({ text: '保存' })
+  assert.equal(view.find({ type: 'Field', label: 'Bot 名' })?.props.error, 'Bot 名不能含空格')
+  assert.equal(view.valueOf({ type: 'Input', label: 'Bot 名' }), 'Code Reviewer')
+  await view.type({ type: 'Input', label: 'Bot 名' }, 'ayuta', { replace: true })
+  await view.type({ type: 'Input', label: 'Webhook URL' }, 'https://hooks.orca.test/webhook/secret-key-123')
+  await view.press({ text: '保存' })
+  assert.deepEqual(calls.at(-1), {
+    method: 'upsert',
+    input: { botName: 'ayuta', webhookUrl: 'https://hooks.orca.test/webhook/secret-key-123' }
+  })
+  assert.equal(view.valueOf({ type: 'Input', label: 'Webhook URL' }), '', 'the pasted URL is cleared after saving')
+  assert.ok(view.find({ text: /已添加 ayuta/ }))
+  assert.equal(JSON.stringify(view.tree()).includes('secret-key-123'), false)
+
+  // Delete needs a second press (no dialogs in panels).
+  await view.press({ text: '删除' })
+  assert.equal(calls.at(-1)?.method, 'upsert', 'first press only arms')
+  const armed = view.find({ text: '再点一次确认删除' })
+  assert.ok(armed)
+  assert.equal(armed.props.variant, 'solid')
+  assert.equal(armed.props.tone, 'danger')
+  await view.press(armed)
+  assert.deepEqual(calls.at(-1), { method: 'remove', input: { botName: 'ayuta' } })
+  assert.equal(view.rowsOf({ type: 'Table', label: 'Bot 路由' }).includes('route:ayuta'), false)
+  assert.equal(view.find({ type: 'Input', label: 'Bot 名' }), null, 'editor closes after delete')
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('PR-UX2 health bar: link / loopback / default Bot / T0.3 verification / self-check, and the self-check card button', async () => {
+  const state = makeSnapshot({
+    hasAppSecret: true,
+    connection: { state: 'connected', since: 1_795_666_800_000, transportKind: 'direct', callbackUrl: 'http://127.0.0.1:41937' }
+  })
+  let probeResult: { ok: true; selfCheck: { state: 'sent'; sentAt: number } } | { ok: false; error: string } = {
+    ok: false,
+    error: '还没有认主：先在「Owner 认主」生成配对码'
+  }
+  const host = mockHost({
+    requests: {
+      'bridge.getSnapshot': () => state,
+      'bridge.probeDm': () => probeResult
+    }
+  })
+  view = await mount(panel, { host })
+  assert.deepEqual(healthOf(view), {
+    飞书长连接: '● 在线',
+    本地回环: '● 就绪',
+    '默认 Bot': 'MyBot',
+    'Bot 回复验证': '待验证（私聊发「测试」）',
+    私聊自检: '未自检'
+  })
+  const bar = view.find({ type: 'Box', text: /发一张自检卡到我的私聊/ })
+  assert.ok(bar)
+  assert.equal(bar.props.background, 'muted')
+
+  await view.press({ text: '发一张自检卡到我的私聊' })
+  assert.ok(view.find({ text: /还没有认主/ }))
+
+  probeResult = { ok: true, selfCheck: { state: 'sent', sentAt: 1_795_666_900_000 } }
+  await view.press({ text: '发一张自检卡到我的私聊' })
+  assert.ok(view.find({ text: /自检卡已发到你的飞书私聊/ }))
+  assert.equal(healthOf(view)['私聊自检'], '已发出，等你在飞书点「我收到了」')
+
+  await view.post('bridge.snapshot', {
+    ...state,
+    dmProbeVerified: true,
+    dmProbeVerifiedAt: '2026-12-10T08:00:00.000Z',
+    selfCheck: { state: 'confirmed', sentAt: 1_795_666_900_000, confirmedAt: 1_795_666_903_200, latencyMs: 3_200 }
+  })
+  assert.equal(healthOf(view)['私聊自检'], '✓ 3.2 s')
+  assert.equal(healthOf(view)['Bot 回复验证'], '✓ 已验证')
+  const times = view.findAll({ type: 'RelativeTime' }).map((el) => el.props.at)
+  assert.ok(times.includes(1_795_666_903_200))
+  assert.ok(times.includes(Date.parse('2026-12-10T08:00:00.000Z')))
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('PR-UX2 layout: incomplete setup puts the wizard open on top; once complete it collapses into the bottom fold', async () => {
+  const incomplete = makeSnapshot()
+  view = await mount(panel, { host: mockHost({ requests: { 'bridge.getSnapshot': () => incomplete } }) })
+  const order = () => {
+    const tree = view!.tree() as { children?: Array<{ key?: string } | string> }
+    return (tree.children ?? []).map((c) => (typeof c === 'string' ? c : c.key)).filter((k): k is string => Boolean(k))
+  }
+  assert.deepEqual(order(), ['wizard-open', 'credentials', 'groups', 'owner', 'requests'])
+  assert.equal(view.valueOf({ type: 'Collapsible', label: '接入向导' }), true)
+  for (const title of ['飞书凭证与基础配置', '群聊与话题事项', 'Owner 认主', '最近请求 (0)']) {
+    assert.equal(view.valueOf({ type: 'Collapsible', label: title }), false, `${title} starts collapsed`)
+  }
+  assert.match(view.find({ type: 'Collapsible', label: '飞书凭证与基础配置' })?.props.description as string, /^cli_dem… · Secret 未存 · 超时 600s$/)
+  assert.equal(view.find({ type: 'Collapsible', label: '群聊与话题事项' })?.props.description, '1 个白名单群 · 免@ 关 · 群内回复 · 上下文 40 条')
+
+  const complete = makeSnapshot({
+    hasAppSecret: true,
+    dmProbeVerified: true,
+    dmProbeVerifiedAt: '2026-12-10T08:00:00.000Z',
+    ownerPairing: { ownerOpenId: 'ou_…owner', pairedAt: 1_795_666_850_000 },
+    connection: { state: 'connected', since: 1_795_666_800_000, transportKind: 'direct', callbackUrl: 'http://127.0.0.1:41937' },
+    setup: { pluginDir: '/x', mcpBridgePath: '/x/scripts/mcp-bridge.mjs', pluginDirSource: 'module', mcpLastSeenAt: 1_795_666_900_000 }
+  })
+  await view.post('bridge.snapshot', complete)
+  assert.deepEqual(order(), ['credentials', 'groups', 'owner', 'wizard-done', 'requests'])
+  assert.equal(view.valueOf({ type: 'Collapsible', label: '接入向导' }), false)
+  assert.equal(view.find({ type: 'Collapsible', label: 'Owner 认主' })?.props.description, '已配对')
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.warnings, [])
 })
