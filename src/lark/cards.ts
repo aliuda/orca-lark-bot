@@ -567,6 +567,55 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
 }
 
 /**
+ * The timeout card, settled in place once a late result arrived (posted as the next message): a
+ * short pointer instead of a stale 「还没等到回复」 above a 「已完成」 card.
+ */
+export function buildLateSettledCard(params: {
+  outcome: 'completed' | 'failed'
+  botName: string
+  requestId: string
+  promptPreview: string
+  /** How long after the timeout the result arrived. */
+  lateByMs?: number
+  compact?: boolean
+  botColor?: BotTagColor
+}): Record<string, unknown> {
+  const botName = truncate(params.botName, MAX_BOT_NAME_RUNES)
+  const done = params.outcome === 'completed'
+  const status = done ? '已完成' : '处理失败'
+  const pointer = done ? '结果见下一条 ↓' : '详情见下一条 ↓'
+  const late = params.lateByMs !== undefined && params.lateByMs >= 1000 ? `晚到 ${formatDuration(params.lateByMs)}` : '晚到'
+  const summary = cardSummary(`[${done ? '已完成' : '失败'}] ${summaryBotName(botName)}：`, [params.promptPreview], status)
+  const config = { update_multi: true, summary: { content: summary } }
+  if (params.compact) {
+    return {
+      schema: '2.0',
+      config,
+      body: {
+        elements: [{ tag: 'markdown', content: `${botInlineTag(botName, params.botColor)} <font color="grey">${late} · ${status}，${pointer}</font>` }]
+      }
+    }
+  }
+  const requestHeadline = headline(params.promptPreview, FOLD_LIMITS.titleRunes)
+  return {
+    schema: '2.0',
+    config,
+    header: {
+      template: done ? 'green' : 'red',
+      title: { tag: 'plain_text', content: `${late} · ${status}${requestHeadline ? ` · ${requestHeadline}` : ''}` },
+      subtitle: { tag: 'plain_text', content: pointer },
+      text_tag_list: [botHeaderTag(botName, params.botColor)]
+    },
+    body: {
+      elements: [
+        { tag: 'markdown', content: `${late} · ${status}，${pointer}` },
+        runDetailsPanel([`Bot: ${botName} · Request: \`${params.requestId}\` · Status: ${done ? 'DONE' : 'FAILED'} (LATE)`])
+      ]
+    }
+  }
+}
+
+/**
  * Builds the card for a proactive Bot -> Feishu push (`lark_bridge_notify`), styled like the
  * final-answer card so async results read the same as synchronous ones.
  */

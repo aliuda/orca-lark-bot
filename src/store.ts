@@ -493,6 +493,10 @@ export class BridgeStore {
     return found ? structuredClone(found) : undefined
   }
 
+  listQuestions(): QuestionRecord[] {
+    return Array.from(this.questionsMap.values()).map((item) => structuredClone(item))
+  }
+
   findQuestionByMessage(messageId: string): QuestionRecord | undefined {
     for (const item of this.questionsMap.values()) {
       if (item.messageId === messageId) return structuredClone(item)

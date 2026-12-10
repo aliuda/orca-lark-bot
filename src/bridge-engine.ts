@@ -11,7 +11,7 @@ import {
   parseAllowedChatIds,
   type NotifyTargetDecision
 } from './guard'
-import { buildNoticeCard, buildNotifyCard, buildStageCard, type BuildProgressCardParams } from './lark/cards'
+import { buildLateSettledCard, buildNoticeCard, buildNotifyCard, buildStageCard, type BuildProgressCardParams } from './lark/cards'
 import {
   ASK_SUBMIT_NAME,
   buildItemCard,
@@ -69,14 +69,17 @@ import {
   recentContextLimitFor,
   type AppRegistrationSnapshot,
   type BotRouteEntry,
+  type BridgeRequestOutcome,
   type BridgeRequestRecord,
   type BridgeSettings,
   type BridgeSnapshot,
+  type CardActionIssue,
   type ConnectionSnapshot,
   type ConversationBinding,
   type FeishuSignals,
   type ItemAction,
   type ItemCardSpec,
+  type ItemCardState,
   type OwnerPairingState,
   type QuestionRecord,
   type ReplyMode,
@@ -144,7 +147,16 @@ export interface BridgeEngineOptions {
   log?: (msg: string) => void
   /** Minimum spacing of progress-card PATCHes per request (default `PROGRESS_PATCH_INTERVAL_MS`). */
   progressPatchIntervalMs?: number
+  /** Earliest follow-up PATCH of a pressed card after the press (default `RECEIPT_PATCH_DELAY_MS`). */
+  receiptPatchDelayMs?: number
 }
+
+/**
+ * A button press answers with its card in the callback ACK; the follow-up PATCH (handed to the Bot /
+ * hand-off failed) waits at least this long after the press (real time), so it cannot reach Feishu
+ * before the ACK card and be overwritten by the older 「提交中」 state.
+ */
+export const RECEIPT_PATCH_DELAY_MS = 1000
 
 /**
  * Progress cards are PATCHed at most once per this interval per request: the first progress goes
@@ -196,6 +208,42 @@ function summarize(text: string, maxLen: number): string {
   const clean = text.replace(/\s+/g, ' ').trim()
   if (clean.length <= maxLen) return clean
   return `${clean.slice(0, maxLen - 1)}…`
+}
+
+/** Short reason for a red line on a card (e.g. `Orca Webhook 返回 HTTP 503（已重试 3 次）`). */
+function shortReason(text: string | undefined): string | undefined {
+  return text?.trim() ? summarize(text, 40) : undefined
+}
+
+/** Decision card receipt for a button request: with the Bot, or its outcome once settled. */
+function questionReceipt(
+  outcome: BridgeRequestOutcome | undefined,
+  errorMessage: string | undefined
+): Pick<NonNullable<QuestionRecord['answered']>, 'stage' | 'reason'> {
+  if (outcome === 'completed') return { stage: 'handled', reason: undefined }
+  if (outcome === 'failed') return { stage: 'failed', reason: shortReason(errorMessage) }
+  if (outcome === 'timeout') return { stage: 'timeout', reason: undefined }
+  return { stage: 'dispatched', reason: undefined }
+}
+
+/** Item card after its pending press failed or timed out: the pending note becomes a red line. */
+function itemIssueFor(
+  card: ItemCardState,
+  req: { outcome?: BridgeRequestOutcome; errorMessage?: string },
+  at: number
+): ItemCardState {
+  const pending = card.pendingAction
+  return {
+    ...card,
+    pendingAction: undefined,
+    actionIssue: {
+      kind: req.outcome === 'timeout' ? 'timeout' : 'failed',
+      at,
+      reason: req.outcome === 'timeout' ? undefined : shortReason(req.errorMessage),
+      action: pending?.action,
+      requestId: pending?.requestId
+    }
+  }
 }
 
 /** Where a Bot-initiated message lands: in-thread/quoted reply to an anchor message, or a plain chat message. */
@@ -270,6 +318,11 @@ export class BridgeEngine {
 
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly progressPatchIntervalMs: number
+  private readonly receiptPatchDelayMs: number
+  /** Button requests whose press completion (Beat 2) is still running in this process. */
+  private readonly receiptsInFlight = new Set<string>()
+  /** Pending `waitForReceiptAck` delays; `dispose()` cancels them (the completion then stops). */
+  private readonly receiptDelays = new Set<{ timer: ReturnType<typeof setTimeout>; resolve: () => void }>()
   /**
    * Per-request progress PATCH throttle: when the last progress frame went out, and the pending
    * flush of the latest coalesced frame. Cleared on every terminal transition and on dispose, so a
@@ -314,6 +367,7 @@ export class BridgeEngine {
     this.now = options.now ?? (() => Date.now())
     this.log = options.log ?? (() => undefined)
     this.progressPatchIntervalMs = Math.max(0, options.progressPatchIntervalMs ?? PROGRESS_PATCH_INTERVAL_MS)
+    this.receiptPatchDelayMs = Math.max(0, options.receiptPatchDelayMs ?? RECEIPT_PATCH_DELAY_MS)
   }
 
   /** Restores persisted dedupe/bindings/owner/requests and reconciles in-flight timers. */
@@ -329,6 +383,7 @@ export class BridgeEngine {
         }
       }
     }
+    await this.recoverOrphanedReceipts()
     this.emitSnapshot()
   }
 
@@ -341,6 +396,11 @@ export class BridgeEngine {
     for (const requestId of Array.from(this.progressThrottles.keys())) {
       this.clearProgressThrottle(requestId)
     }
+    for (const delay of this.receiptDelays) {
+      clearTimeout(delay.timer)
+      delay.resolve()
+    }
+    this.receiptDelays.clear()
   }
 
   /**
@@ -1189,7 +1249,8 @@ export class BridgeEngine {
       updatedAt: currentNow,
       // Provisional (crash recovery only) until dispatch resets it to `dispatchedAt + timeoutMs`.
       // While this process prepares the request it is in `preparingRequestIds` and cannot time out.
-      deadlineAt: currentNow + CONTEXT_LIMITS.timeoutMs + timeoutMs
+      deadlineAt: currentNow + CONTEXT_LIMITS.timeoutMs + timeoutMs,
+      timeoutMs
     }
     return { record, conv, timeoutMs }
   }
@@ -1452,8 +1513,11 @@ export class BridgeEngine {
     await this.store.load()
     // Live preparation is bounded by its own deadlines; its response window starts at dispatch.
     if (this.preparingRequestIds.has(requestId)) return false
+    // The request's own window (persisted at dispatch); older records fall back to the setting.
     const res = await this.transitionTerminal(requestId, 'timeout', (existing) => ({
-      errorMessage: `等待 ${existing.targetBot} 回调超过 ${this.getSettings().requestTimeoutSec} 秒（request_id: ${requestId}）。请检查 Orca 中该轮运行状态后重试；若 Bot 稍后回传结果，将以新消息送达。`
+      errorMessage: `等待 ${existing.targetBot} 回调超过 ${Math.round(
+        (existing.timeoutMs ?? Math.max(5, this.getSettings().requestTimeoutSec) * 1000) / 1000
+      )} 秒（request_id: ${requestId}）。原来那轮可能仍在跑，结果晚到会自动送达；需要重来的话，先在 Orca 中看一眼该轮运行状态再重试。`
     }))
     return res.ok || res.code === 'delivery_failed'
   }
@@ -1473,6 +1537,16 @@ export class BridgeEngine {
         return this.deliverTerminal(current)
       })
       if (res?.ok) delivered.push(req.requestId)
+    }
+    // Card receipts whose PATCH did not go through (e.g. a reopened decision card still showing
+    // disabled buttons): re-sent with the card's current state.
+    for (const q of this.store.listQuestions()) {
+      if (q.receiptPatchPending) await this.patchQuestionCard(q.questionId)
+    }
+    for (const t of this.store.listThreads()) {
+      if (t.itemCard?.receiptPatchPending) {
+        await this.withRequestLock(`thread:${t.conversationKey}`, () => this.patchItemCardLocked(t.conversationKey))
+      }
     }
     if (delivered.length > 0) this.emitSnapshot()
     return delivered
@@ -1924,8 +1998,10 @@ export class BridgeEngine {
       const current = this.store.getQuestion(question.questionId)
       if (!current) return { response: toastOnly('error', '这个问题已失效') }
       const botName = current.targetBot
+      const render = (record: QuestionRecord) => buildQuestionCard({ record, botName, botColor: this.botColorFor(botName) })
       if (current.answered) {
-        return { response: cardResponse(buildQuestionCard({ record: current, botName, botColor: this.botColorFor(botName) }), { type: 'info', content: '这个问题已经回答过了' }) }
+        const content = current.answered.stage === 'submitting' ? `正在交给 ${botName}，请稍候` : '这个问题已经回答过了'
+        return { response: cardResponse(render(current), { type: 'info', content }) }
       }
       const target = this.resolveSendTarget(current.conversationKey)
       const decision = target ? this.evaluateNotifyTarget(target.binding) : undefined
@@ -1953,41 +2029,53 @@ export class BridgeEngine {
         text: `[按钮] 选择：${labels.join('、')}`,
         cardAction: { action: 'answer', questionId: current.questionId, optionLabels: labels }
       })
+      // Beat 1 (in the ACK): the choice is only being handed to the Bot. The card stays open with
+      // its buttons disabled; it reads as answered once the webhook accepted it (Beat 2).
+      const requestId = prepared.record.requestId
       const at = this.now()
-      const answered = await this.store.updateQuestion(current.questionId, (cur) => ({
+      const submitting = await this.store.updateQuestion(current.questionId, (cur) => ({
         ...cur,
-        answered: { at, indexes, labels, requestId: prepared.record.requestId },
+        answered: { at, indexes, labels, requestId, stage: 'submitting' },
+        dispatchIssue: undefined,
         updatedAt: at
       }))
-      if (!answered) return { response: toastOnly('error', '这个问题已失效') }
+      if (!submitting) return { response: toastOnly('error', '这个问题已失效') }
       try {
         await this.saveCardRequest(prepared.record)
       } catch (err) {
-        await this.store.updateQuestion(current.questionId, (cur) => ({ ...cur, answered: undefined })).catch(() => undefined)
+        await this.store
+          .updateQuestion(current.questionId, (cur) => ({ ...cur, answered: undefined, dispatchIssue: current.dispatchIssue }))
+          .catch(() => undefined)
         throw err
       }
       this.emitSnapshot()
+      const pressedAt = Date.now()
+      this.receiptsInFlight.add(requestId)
       const completion = this.dispatchCardRequest(prepared, route).then(async (result) => {
-        if (result.reason !== 'dispatch_failed') return result
-        // The Bot never got the answer: reopen the question so the Owner can press again.
-        const reopened = await this.store
-          .updateQuestion(current.questionId, (cur) =>
-            cur.answered?.requestId === prepared.record.requestId ? { ...cur, answered: undefined, updatedAt: this.now() } : cur
+        // Stopped meanwhile: the next engine recovers this receipt from the stored records.
+        if (!(await this.waitForReceiptAck(pressedAt))) return result
+        if (result.reason === 'dispatch_failed') {
+          // Beat 2, failed: the Bot never got the answer. Reopen the card with the reason.
+          const reason = shortReason(this.store.getRequest(requestId)?.errorMessage)
+          await this.updateQuestionReceipt(current.questionId, requestId, (cur) => ({
+            ...cur,
+            answered: undefined,
+            dispatchIssue: { kind: 'dispatch_failed', at: this.now(), reason, requestId },
+            updatedAt: this.now()
+          }))
+        } else {
+          // Beat 2: the Bot has it (or, if it already answered meanwhile, its outcome).
+          const req = this.store.getRequest(requestId)
+          await this.updateQuestionReceipt(current.questionId, requestId, (cur) =>
+            cur.answered?.stage === 'submitting'
+              ? { ...cur, answered: { ...cur.answered, ...questionReceipt(req?.outcome, req?.errorMessage) }, updatedAt: this.now() }
+              : undefined
           )
-          .catch(() => null)
-        if (reopened && !reopened.answered) {
-          await this.getTransport()
-            ?.patchCard(reopened.messageId, buildQuestionCard({ record: reopened, botName, botColor: this.botColorFor(botName) }))
-            .catch((err) => this.log(`re-opening decision card ${reopened.questionId} failed: ${errText(err)}`))
-          this.emitSnapshot()
         }
         return result
-      })
+      }).finally(() => this.receiptsInFlight.delete(requestId))
       return {
-        response: cardResponse(buildQuestionCard({ record: answered, botName, botColor: this.botColorFor(botName) }), {
-          type: 'success',
-          content: `已提交给 ${botName}`
-        }),
+        response: cardResponse(render(submitting), { type: 'info', content: `收到，正在交给 ${botName}` }),
         completion
       }
     })
@@ -2016,7 +2104,13 @@ export class BridgeEngine {
       }
       const botName = current.targetBot
       const currentCard = () =>
-        buildItemCard({ spec: itemCard.spec, botName, botColor: this.botColorFor(botName), pendingAction: itemCard.pendingAction })
+        buildItemCard({
+          spec: itemCard.spec,
+          botName,
+          botColor: this.botColorFor(botName),
+          pendingAction: itemCard.pendingAction,
+          actionIssue: itemCard.actionIssue
+        })
       // An outdated card (e.g. pressed 完成 on a card that is already closed) only gets refreshed.
       if (isClosedStatus(itemCard.spec.status) !== (itemAction === 'reopen')) {
         return { response: cardResponse(currentCard(), { type: 'info', content: '事项状态已经变了，卡片已刷新' }) }
@@ -2048,11 +2142,13 @@ export class BridgeEngine {
         text: `[按钮] ${ITEM_ACTION_LABELS[itemAction]}`,
         cardAction: { action: itemAction }
       })
+      // Beat 1 (in the ACK): 「正在提交」 until the Bot's webhook accepted the press.
+      const requestId = prepared.record.requestId
       const at = this.now()
-      const pendingAction = { action: itemAction as ItemAction, at, requestId: prepared.record.requestId }
+      const pendingAction = { action: itemAction as ItemAction, at, requestId, stage: 'submitting' as const }
       await this.store.updateThread(key, (cur) => ({
         ...cur,
-        itemCard: cur.itemCard ? { ...cur.itemCard, pendingAction } : cur.itemCard,
+        itemCard: cur.itemCard ? { ...cur.itemCard, pendingAction, actionIssue: undefined } : cur.itemCard,
         updatedAt: at
       }))
       try {
@@ -2061,37 +2157,251 @@ export class BridgeEngine {
         await this.store
           .updateThread(key, (cur) => ({
             ...cur,
-            itemCard: cur.itemCard ? { ...cur.itemCard, pendingAction: itemCard.pendingAction } : cur.itemCard
+            itemCard: cur.itemCard
+              ? { ...cur.itemCard, pendingAction: itemCard.pendingAction, actionIssue: itemCard.actionIssue }
+              : cur.itemCard
           }))
           .catch(() => undefined)
         throw err
       }
       this.emitSnapshot()
+      const pressedAt = Date.now()
+      this.receiptsInFlight.add(requestId)
       const completion = this.dispatchCardRequest(prepared, route).then(async (result) => {
-        if (result.reason !== 'dispatch_failed') return result
-        // The Bot never got the press: drop the pending note so the card reads as before.
-        const cleared = await this.store
-          .updateThread(key, (cur) =>
-            cur.itemCard?.pendingAction?.requestId === prepared.record.requestId
-              ? { ...cur, itemCard: { ...cur.itemCard, pendingAction: undefined } }
-              : cur
-          )
-          .catch(() => null)
-        if (cleared?.itemCard && !cleared.itemCard.pendingAction) {
-          await this.getTransport()
-            ?.patchCard(cleared.itemCard.messageId, buildItemCard({ spec: cleared.itemCard.spec, botName, botColor: this.botColorFor(botName) }))
-            .catch((err) => this.log(`restoring item card after a failed dispatch failed: ${errText(err)}`))
-          this.emitSnapshot()
-        }
+        if (!(await this.waitForReceiptAck(pressedAt))) return result
+        const req = this.store.getRequest(requestId)
+        await this.updateItemReceipt(key, (card) => {
+          if (card.pendingAction?.requestId !== requestId) return undefined
+          if (result.reason === 'dispatch_failed') {
+            // Beat 2, failed: the Bot never got the press. Say so instead of silently dropping it.
+            const reason = shortReason(req?.errorMessage)
+            return { ...card, pendingAction: undefined, actionIssue: { kind: 'dispatch_failed', at: this.now(), reason, action: itemAction, requestId } }
+          }
+          // The Bot already reported failure / it timed out while the press was being handed over.
+          if (req?.outcome === 'failed' || req?.outcome === 'timeout') return itemIssueFor(card, req, this.now())
+          // Beat 2: the Bot has it.
+          return card.pendingAction.stage === 'submitting' ? { ...card, pendingAction: { ...card.pendingAction, stage: 'dispatched' } } : undefined
+        })
         return result
-      })
+      }).finally(() => this.receiptsInFlight.delete(requestId))
       return {
-        response: cardResponse(buildItemCard({ spec: itemCard.spec, botName, botColor: this.botColorFor(botName), pendingAction }), {
-          type: 'success',
-          content: `已通知 ${botName}：${ITEM_ACTION_LABELS[itemAction]}`
-        }),
+        response: cardResponse(
+          buildItemCard({ spec: itemCard.spec, botName, botColor: this.botColorFor(botName), pendingAction }),
+          { type: 'info', content: `收到，正在交给 ${botName}：${ITEM_ACTION_LABELS[itemAction]}` }
+        ),
         completion
       }
+    })
+  }
+
+  /**
+   * Waits until at least `receiptPatchDelayMs` (real time) passed since a press was answered.
+   * False once the engine is disposed: a stopped engine never touches the card or the store again.
+   */
+  private async waitForReceiptAck(pressedAt: number): Promise<boolean> {
+    const wait = this.receiptPatchDelayMs - (Date.now() - pressedAt)
+    if (wait > 0 && !this.disposed) {
+      await new Promise<void>((resolve) => {
+        const delay = {
+          timer: setTimeout(() => {
+            this.receiptDelays.delete(delay)
+            resolve()
+          }, wait),
+          resolve
+        }
+        this.receiptDelays.add(delay)
+      })
+    }
+    return !this.disposed
+  }
+
+  /** One receipt PATCH (tracked for the shutdown drain); false when it was not delivered. */
+  private sendReceiptPatch(messageId: string, card: Record<string, unknown>): Promise<boolean> {
+    const transport = this.getTransport()
+    if (!transport || this.disposed) return Promise.resolve(false)
+    const sent = transport.patchCard(messageId, card).then(
+      () => true,
+      (err) => {
+        this.log(`card receipt PATCH failed: ${errText(err)}`)
+        return false
+      }
+    )
+    const tracked = sent.then(() => undefined)
+    this.inFlightProgressPatches.add(tracked)
+    void tracked.finally(() => this.inFlightProgressPatches.delete(tracked))
+    return sent
+  }
+
+  /**
+   * Applies a receipt change to a decision card answered by `requestId` (`next` returns undefined
+   * for no change), then PATCHes it. The PATCH runs outside the question queue, so a tap is never
+   * answered late because of it.
+   */
+  private async updateQuestionReceipt(
+    questionId: string,
+    requestId: string,
+    next: (cur: QuestionRecord) => QuestionRecord | undefined
+  ): Promise<void> {
+    const changed = await this.withRequestLock(`q:${questionId}`, async () => {
+      if (this.disposed) return false
+      let changed = false
+      await this.store
+        .updateQuestion(questionId, (cur) => {
+          const proposed = cur.answered?.requestId === requestId ? next(cur) : undefined
+          changed = Boolean(proposed)
+          return proposed ?? cur
+        })
+        .catch((err) => {
+          changed = false
+          this.log(`decision card receipt update failed for ${questionId}: ${errText(err)}`)
+        })
+      return changed
+    })
+    if (!changed) return
+    this.emitSnapshot()
+    await this.patchQuestionCard(questionId)
+  }
+
+  /**
+   * PATCHes a decision card with its current state. Queued per card, so the last PATCH always shows
+   * the latest state; a PATCH that did not go through is retried on reconnect.
+   */
+  private async patchQuestionCard(questionId: string): Promise<void> {
+    await this.withRequestLock(`q-card:${questionId}`, async () => {
+      const cur = this.store.getQuestion(questionId)
+      if (!cur || this.disposed) return
+      const card = buildQuestionCard({ record: cur, botName: cur.targetBot, botColor: this.botColorFor(cur.targetBot) })
+      const ok = await this.sendReceiptPatch(cur.messageId, card)
+      if (this.disposed || ok === !cur.receiptPatchPending) return
+      await this.store
+        .updateQuestion(questionId, (q) => ({ ...q, receiptPatchPending: ok ? undefined : true }))
+        .catch((err) => this.log(`decision card receipt flag update failed for ${questionId}: ${errText(err)}`))
+    })
+  }
+
+  /** Same as `updateQuestionReceipt` for the item card of thread `key` (queued with Bot card updates). */
+  private async updateItemReceipt(key: string, next: (card: ItemCardState) => ItemCardState | undefined): Promise<void> {
+    await this.withRequestLock(`thread:${key}`, async () => {
+      if (this.disposed) return
+      let changed = false
+      await this.store
+        .updateThread(key, (cur) => {
+          const proposed = cur.itemCard ? next(cur.itemCard) : undefined
+          changed = Boolean(proposed)
+          return proposed ? { ...cur, itemCard: proposed } : cur
+        })
+        .catch((err) => {
+          changed = false
+          this.log(`item card receipt update failed: ${errText(err)}`)
+        })
+      if (!changed) return
+      this.emitSnapshot()
+      await this.patchItemCardLocked(key)
+    })
+  }
+
+  /** PATCHes thread `key`'s item card with its current state; must run in the `thread:<key>` queue. */
+  private async patchItemCardLocked(key: string): Promise<void> {
+    const thread = this.store.getThread(key)
+    const card = thread?.itemCard
+    if (!thread || !card || this.disposed) return
+    const ok = await this.sendReceiptPatch(
+      card.messageId,
+      buildItemCard({
+        spec: card.spec,
+        botName: thread.targetBot,
+        botColor: this.botColorFor(thread.targetBot),
+        pendingAction: card.pendingAction,
+        actionIssue: card.actionIssue
+      })
+    )
+    if (this.disposed || ok === !card.receiptPatchPending) return
+    await this.store
+      .updateThread(key, (cur) =>
+        cur.itemCard?.messageId === card.messageId
+          ? { ...cur, itemCard: { ...cur.itemCard, receiptPatchPending: ok ? undefined : true } }
+          : cur
+      )
+      .catch((err) => this.log(`item card receipt flag update failed: ${errText(err)}`))
+  }
+
+  /**
+   * After a restart: presses still `submitting` lost their hand-off completion. Settle them from
+   * their request record (handed over / settled; a hand-off that failed or left no record reopens
+   * the card). Requests never dispatched are settled by their timeout. Cards are PATCHed now, or on
+   * reconnect when offline.
+   */
+  private async recoverOrphanedReceipts(): Promise<void> {
+    const orphan = (requestId: string | undefined) => {
+      if (!requestId || this.receiptsInFlight.has(requestId)) return null
+      const req = this.store.getRequest(requestId)
+      if (req && !req.outcome && req.status === 'received') return null
+      return { requestId, req, lost: !req || (req.outcome === 'failed' && !req.dispatchedAt) }
+    }
+    const lostIssue = (o: NonNullable<ReturnType<typeof orphan>>, action?: ItemAction): CardActionIssue => ({
+      kind: 'dispatch_failed',
+      at: this.now(),
+      reason: shortReason(o.req?.errorMessage) ?? '插件重启，没能确认',
+      action,
+      requestId: o.requestId
+    })
+    for (const q of this.store.listQuestions()) {
+      if (q.answered?.stage !== 'submitting') continue
+      const o = orphan(q.answered.requestId)
+      if (!o) continue
+      await this.updateQuestionReceipt(q.questionId, o.requestId, (cur) => {
+        if (cur.answered?.stage !== 'submitting') return undefined
+        if (o.lost) return { ...cur, answered: undefined, dispatchIssue: lostIssue(o), updatedAt: this.now() }
+        return { ...cur, answered: { ...cur.answered, ...questionReceipt(o.req?.outcome, o.req?.errorMessage) }, updatedAt: this.now() }
+      })
+    }
+    for (const t of this.store.listThreads()) {
+      const pending = t.itemCard?.pendingAction
+      if (pending?.stage !== 'submitting') continue
+      const o = orphan(pending.requestId)
+      if (!o) continue
+      await this.updateItemReceipt(t.conversationKey, (card) => {
+        if (card.pendingAction?.requestId !== o.requestId || card.pendingAction.stage !== 'submitting') return undefined
+        if (o.lost) return { ...card, pendingAction: undefined, actionIssue: lostIssue(o, pending.action) }
+        if (o.req?.outcome === 'failed' || o.req?.outcome === 'timeout') return itemIssueFor(card, o.req, this.now())
+        return { ...card, pendingAction: { ...card.pendingAction, stage: 'dispatched' } }
+      })
+    }
+  }
+
+  /**
+   * Beat 3: once a button request settled, its card says so (decision card: handled / failed /
+   * timed out; item card: a failed or timed-out press no longer reads 「已交给 Bot 处理」). A press
+   * still `submitting` is settled by its own press completion when that is still running (it waits
+   * for the ACK card first, and a failed dispatch reopens the card); only one lost to a restart
+   * settles here. Best effort: never fails the callback.
+   */
+  private async settleCardReceipt(record: BridgeRequestRecord, outcome: BridgeRequestOutcome): Promise<void> {
+    const action = record.cardAction
+    if (!action) return
+    const requestId = record.requestId
+    const handOverRunning = this.receiptsInFlight.has(requestId)
+    if (action.action === 'answer' && action.questionId) {
+      await this.updateQuestionReceipt(action.questionId, requestId, (cur) => {
+        if (!cur.answered || (cur.answered.stage === 'submitting' && handOverRunning)) return undefined
+        return { ...cur, answered: { ...cur.answered, ...questionReceipt(outcome, record.errorMessage) }, updatedAt: this.now() }
+      })
+      return
+    }
+    const key = record.threadKey ?? record.conversationKey
+    if (!this.store.getThread(key)?.itemCard) return
+    await this.updateItemReceipt(key, (card) => {
+      if (outcome === 'completed') {
+        // A late answer after a timeout: the timeout note no longer applies.
+        return card.actionIssue?.requestId === requestId ? { ...card, actionIssue: undefined } : undefined
+      }
+      if (card.pendingAction?.requestId !== requestId) {
+        // A late failure after a timeout replaces that press's timeout note, like a normal failure.
+        if (outcome !== 'failed' || card.actionIssue?.requestId !== requestId || card.actionIssue.kind !== 'timeout') return undefined
+        return { ...card, actionIssue: { ...card.actionIssue, kind: 'failed', at: this.now(), reason: shortReason(record.errorMessage) } }
+      }
+      if (card.pendingAction.stage === 'submitting' && handOverRunning) return undefined
+      return itemIssueFor(card, { outcome, errorMessage: record.errorMessage }, this.now())
     })
   }
 
@@ -2134,7 +2444,8 @@ export class BridgeEngine {
       progressHistory: [],
       createdAt: now,
       updatedAt: now,
-      deadlineAt: now + timeoutMs
+      deadlineAt: now + timeoutMs,
+      timeoutMs
     }
     return { record, timeoutMs }
   }
@@ -2357,6 +2668,22 @@ export class BridgeEngine {
         updatedAt: at
       }))
       if (posted && reply.messageId) await this.recordDmProbeDelivery(posted)
+      // The timeout card above now points at the result instead of contradicting it.
+      const timeoutCardId = existing.replyMessageId ?? existing.progressMessageId
+      if (timeoutCardId && timeoutCardId !== reply.messageId) {
+        const settledCard = buildLateSettledCard({
+          outcome,
+          botName: existing.targetBot,
+          botColor: this.botColorFor(existing.targetBot),
+          requestId,
+          promptPreview: existing.promptText,
+          lateByMs: existing.completedAt !== undefined ? at - existing.completedAt : undefined,
+          compact: existing.ackOnly ? true : undefined
+        })
+        await transport.patchCard(timeoutCardId, settledCard).catch((err) => {
+          this.log(`settling the timeout card of ${requestId} failed: ${errText(err)}`)
+        })
+      }
       const placement = posted ? await this.groupReplyOutcome(posted, reply) : {}
       this.log(`late ${outcome} for ${requestId} delivered as a new Feishu message`)
       this.emitSnapshot()
@@ -2476,12 +2803,14 @@ export class BridgeEngine {
    * Settles a request exactly once (checked inside its per-request queue, so competing terminal
    * callbacks / timeouts cannot both win) and delivers the terminal card.
    */
-  private transitionTerminal(
+  private async transitionTerminal(
     requestId: string,
     outcome: 'completed' | 'failed' | 'timeout',
     detail: (existing: BridgeRequestRecord) => TerminalDetail
   ): Promise<CallbackOutcome> {
-    return this.withRequestLock(requestId, async (): Promise<CallbackOutcome> => {
+    // A settled button request also settles its card's receipt, after the request queue is released.
+    let settled: { record: BridgeRequestRecord; outcome: BridgeRequestOutcome } | undefined
+    const result = await this.withRequestLock(requestId, async (): Promise<CallbackOutcome> => {
       const existing = this.store.getRequest(requestId)
       if (!existing || existing.kind === 'notify') {
         return { ok: false, code: 'not_found', message: `Unknown request_id: ${requestId}` }
@@ -2489,7 +2818,12 @@ export class BridgeEngine {
       // complete/fail after a timeout: deliver once as a new message instead of dropping it.
       // Runs inside the request queue, so it cannot race a pending timeout-card flush.
       if (existing.outcome === 'timeout' && outcome !== 'timeout' && !existing.deliveredLate) {
-        return this.deliverLateResult(existing, outcome, detail(existing))
+        const late = detail(existing)
+        const delivered = await this.deliverLateResult(existing, outcome, late)
+        if (delivered.ok && existing.cardAction) {
+          settled = { record: { ...existing, errorMessage: late.errorMessage }, outcome }
+        }
+        return delivered
       }
       if (existing.status === 'posted' || existing.outcome) return alreadySettled(existing)
 
@@ -2512,6 +2846,7 @@ export class BridgeEngine {
       // Only once the outcome is durable: a failed write above keeps the timeout armed and the
       // request unsettled (in memory and on disk), so a retried callback can still settle it.
       this.clearTimer(requestId)
+      if (staged.cardAction) settled = { record: staged, outcome }
       // A coalesced progress frame must never land on (or after) the terminal card.
       this.clearProgressThrottle(requestId)
 
@@ -2525,6 +2860,12 @@ export class BridgeEngine {
       this.emitSnapshot()
       return result
     })
+    if (settled) {
+      await this.settleCardReceipt(settled.record, settled.outcome).catch((err) => {
+        this.log(`settling the card receipt of ${requestId} failed: ${errText(err)}`)
+      })
+    }
+    return result
   }
 
   /**

@@ -3,6 +3,8 @@
 // values carry only opaque ids (conversation_key / question_id), never chat_id or open_id.
 import {
   ITEM_STATUSES,
+  type CardActionIssue,
+  type CardReceiptStage,
   type ItemAction,
   type ItemCardSpec,
   type ItemLink,
@@ -202,6 +204,20 @@ function grey(text: string): Record<string, unknown> {
   return { tag: 'markdown', content: `<font color="grey">${text}</font>` }
 }
 
+function red(text: string): Record<string, unknown> {
+  return { tag: 'markdown', content: `<font color="red">${text}</font>` }
+}
+
+/** Reason text safe inside a `<font>` line (one line, no markup). */
+function reasonText(reason: string | undefined, fallback: string): string {
+  return truncateRunes(plainInline(reason ?? '') || fallback, 60)
+}
+
+/** Red line for a press that never reached the Bot: the card is open again. */
+export function dispatchIssueLine(botName: string, reason: string | undefined): string {
+  return `⚠️ 没能交给 ${botName}（${reasonText(reason, '派发失败')}），请再点一次`
+}
+
 function callbackButton(
   text: string,
   type: string,
@@ -247,7 +263,9 @@ const ITEM_SUBTITLE_RUNES = 40
 export interface BuildItemCardParams {
   spec: ItemCardSpec
   botName: string
-  pendingAction?: { action: ItemAction; at: number }
+  pendingAction?: { action: ItemAction; at: number; stage?: CardReceiptStage }
+  /** Red note for the last press that did not go through (cleared by the next press / Bot update). */
+  actionIssue?: CardActionIssue
   /** Bot `text_tag` color (`botTagColor` in routes.ts); defaults to `indigo`. */
   botColor?: BotTagColor
 }
@@ -295,11 +313,17 @@ function renderItemCard(params: BuildItemCardParams, dropExtraLinks: boolean): R
     elements.push(grey(`其余 ${links.length - ITEM_VISIBLE_LINKS} 个链接过长，卡片放不下`))
   }
   if (params.pendingAction) {
+    const label = ITEM_ACTION_LABELS[params.pendingAction.action]
+    // Honest receipt: "submitting" until the Bot's webhook accepted the press.
     elements.push(
       grey(
-        `Owner 于 ${formatClock(params.pendingAction.at)} 点了「${ITEM_ACTION_LABELS[params.pendingAction.action]}」，等待 ${botName} 处理…`
+        params.pendingAction.stage === 'submitting'
+          ? `⏳ 正在提交：${label}…`
+          : `已交给 ${botName} 处理：${label}… · ${formatClock(params.pendingAction.at)}`
       )
     )
+  } else if (params.actionIssue) {
+    elements.push(red(itemIssueLine(params.actionIssue, botName)))
   }
   const folded: Record<string, unknown>[] = []
   if (longDescription) folded.push(grey(spec.description!))
@@ -349,6 +373,13 @@ function renderItemCard(params: BuildItemCardParams, dropExtraLinks: boolean): R
     },
     body: { elements }
   }
+}
+
+function itemIssueLine(issue: CardActionIssue, botName: string): string {
+  const label = issue.action ? `「${ITEM_ACTION_LABELS[issue.action]}」` : '上一次操作'
+  if (issue.kind === 'dispatch_failed') return dispatchIssueLine(botName, issue.reason)
+  if (issue.kind === 'timeout') return `⚠️ ${label}还没等到 ${botName} 回复（已超时），原来那轮可能仍在跑；需要的话再点一次`
+  return `⚠️ ${label}没处理成：${botName} 报告失败（${reasonText(issue.reason, '未知错误')}），可以再点一次`
 }
 
 /** `[<状态>] <标题> · <Bot>` within the summary cap: the title gives way first. */
@@ -417,10 +448,25 @@ function renderQuestionCard(params: { record: QuestionRecord; botName: string; b
   if (record.options.some((opt) => opt.detail) || record.recommendedIndex !== undefined) {
     elements.push({ tag: 'markdown', content: optionLines.join('\n') })
   }
-  const answered = record.answered
+  // Honest receipts: while the choice is being handed to the Bot the card stays open with its
+  // buttons disabled; it reads as answered only once the Bot's webhook accepted it.
+  const submitting = record.answered?.stage === 'submitting' ? record.answered : undefined
+  const answered = submitting ? undefined : record.answered
+  const chosenIndexes = new Set(submitting?.indexes ?? [])
+  const disabled = submitting ? { disabled: true, disabled_tips: { tag: 'plain_text', content: '正在提交，请稍候' } } : {}
+  if (submitting) {
+    elements.push(grey(`⏳ 正在交给 ${botName}…`))
+  } else if (record.dispatchIssue && !answered) {
+    elements.push(red(dispatchIssueLine(botName, record.dispatchIssue.reason)))
+  }
   if (answered) {
     const chosen = answered.labels.map((label) => `**${label}**`).join('、')
     elements.push({ tag: 'markdown', content: `✅ Owner 于 ${formatClock(answered.at)} 选择了：${chosen}` })
+    if (answered.stage === 'failed') {
+      elements.push(red(`⚠️ ${botName} 没能处理完这个选择（${reasonText(answered.reason, '未知错误')}），可以直接回复文字补充`))
+    } else if (answered.stage === 'timeout') {
+      elements.push(grey(`还没等到 ${botName} 回复：原来那轮可能仍在跑，结果晚到会自动送达`))
+    }
   } else if (record.multi) {
     elements.push({
       tag: 'form',
@@ -429,7 +475,8 @@ function renderQuestionCard(params: { record: QuestionRecord; botName: string; b
         ...record.options.map((opt, i) => ({
           tag: 'checker',
           name: `${ASK_OPTION_PREFIX}${i}`,
-          checked: false,
+          checked: chosenIndexes.has(i),
+          ...(submitting ? { disabled: true } : {}),
           text: {
             tag: 'plain_text',
             content: `${opt.label}${i === record.recommendedIndex ? '（推荐）' : ''}`
@@ -441,16 +488,20 @@ function renderQuestionCard(params: { record: QuestionRecord; botName: string; b
           type: 'primary_filled',
           size: 'medium',
           name: ASK_SUBMIT_NAME,
-          form_action_type: 'submit'
+          form_action_type: 'submit',
+          ...disabled
         }
       ]
     })
   } else {
+    // While submitting, the chosen option is the highlighted one.
+    const primary = (i: number) => (submitting ? chosenIndexes.has(i) : i === record.recommendedIndex)
     const optionButtons = record.options.map((opt, i) =>
       callbackButton(
         i === record.recommendedIndex ? `${opt.label}（推荐）` : opt.label,
-        i === record.recommendedIndex ? 'primary_filled' : 'default',
-        { kind: 'ask', q: record.questionId, i }
+        primary(i) ? 'primary_filled' : 'default',
+        { kind: 'ask', q: record.questionId, i },
+        disabled
       )
     )
     const stack =
@@ -464,24 +515,57 @@ function renderQuestionCard(params: { record: QuestionRecord; botName: string; b
     }
   }
   const questionHeadline = headline(record.question, 24) || '需要你决定'
-  const subtitle = answered
-    ? `${formatClock(answered.at)} 已回答`
-    : `${record.options.length} 个选项 · ${record.multi ? '可多选，选好后点「提交选择」' : '也可以直接回复文字'}`
+  const head = questionCardHead(record, botName, questionHeadline)
   return {
     schema: '2.0',
     config: {
       update_multi: true,
       summary: {
-        content: cardSummary(`${answered ? '[已回答]' : '[需要你决定]'} ${truncateRunes(botName, 12)}：`, [record.question], '需要你决定')
+        content: cardSummary(`${head.summaryTag} ${truncateRunes(botName, 12)}：`, [record.question], '需要你决定')
       }
     },
     header: {
-      template: answered ? 'green' : 'orange',
-      title: { tag: 'plain_text', content: `${answered ? '已回答' : '需要你决定'}：${questionHeadline}` },
-      subtitle: { tag: 'plain_text', content: subtitle },
+      template: head.template,
+      title: { tag: 'plain_text', content: head.title },
+      subtitle: { tag: 'plain_text', content: head.subtitle },
       text_tag_list: [botHeaderTag(botName, params.botColor)]
     },
     body: { elements }
+  }
+}
+
+/** Decision card header per receipt stage (open, submitting, with the Bot, handled, failed, timed out). */
+function questionCardHead(
+  record: QuestionRecord,
+  botName: string,
+  questionHeadline: string
+): { template: string; title: string; subtitle: string; summaryTag: string } {
+  const answered = record.answered
+  if (!answered) {
+    return {
+      template: 'orange',
+      title: `需要你决定：${questionHeadline}`,
+      subtitle: `${record.options.length} 个选项 · ${record.multi ? '可多选，选好后点「提交选择」' : '也可以直接回复文字'}`,
+      summaryTag: '[需要你决定]'
+    }
+  }
+  const choice = truncateRunes(plainInline(answered.labels.join('、')) || '已选择', 20)
+  const clock = formatClock(answered.at)
+  const bot = truncateRunes(botName, 12)
+  switch (answered.stage) {
+    case 'submitting':
+      return { template: 'orange', title: `需要你决定：${questionHeadline}`, subtitle: `已选择：${choice} · 提交中`, summaryTag: '[提交中]' }
+    case 'dispatched':
+      return { template: 'wathet', title: `已交给 ${bot}：${choice}`, subtitle: `${clock} · ${bot} 处理中`, summaryTag: '[已提交]' }
+    case 'handled':
+      return { template: 'green', title: `已决定：${choice} · ${bot} 已处理`, subtitle: `${clock} 已回答`, summaryTag: '[已回答]' }
+    case 'failed':
+      return { template: 'red', title: `已选择：${choice} · ${bot} 处理失败`, subtitle: `${clock} 已回答`, summaryTag: '[处理失败]' }
+    case 'timeout':
+      return { template: 'yellow', title: `已交给 ${bot}：${choice}`, subtitle: `${clock} · 还没等到 ${bot} 回复`, summaryTag: '[已提交]' }
+    default:
+      // Records from older versions: answered without a receipt stage.
+      return { template: 'green', title: `已回答：${questionHeadline}`, subtitle: `${clock} 已回答`, summaryTag: '[已回答]' }
   }
 }
 
