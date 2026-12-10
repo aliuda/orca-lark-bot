@@ -14,6 +14,7 @@ import type {
   DmProbeReceipt,
   OwnerPairingState,
   QuestionRecord,
+  ReplyHandleBinding,
   ThreadBinding
 } from './types'
 
@@ -22,6 +23,7 @@ export type { KeyValueStorage } from './bounded-storage'
 export const STORAGE_KEYS = {
   dedupe: 'bridge:dedupe:v1',
   bindings: 'bridge:bindings:v1',
+  replyHandles: 'bridge:reply-handles:v1',
   requests: 'bridge:requests:v1',
   owner: 'bridge:owner:v1',
   /** Setup wizard facts that survive restarts (MCP bridge last seen). */
@@ -105,12 +107,14 @@ function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
  */
 export class BridgeStore {
   private readonly bindings: BoundedCollection
+  private readonly replyHandles: BoundedCollection
   private readonly requests: BoundedCollection
   private readonly threads: BoundedCollection
   private readonly questions: BoundedCollection
   private loading?: Promise<void>
   private dedupeMap = new Map<string, number>()
   private bindingsMap = new Map<string, ConversationBinding>()
+  private replyHandlesMap = new Map<string, ReplyHandleBinding>()
   private requestsMap = new Map<string, BridgeRequestRecord>()
   private threadsMap = new Map<string, ThreadBinding>()
   private questionsMap = new Map<string, QuestionRecord>()
@@ -122,6 +126,7 @@ export class BridgeStore {
 
   constructor(private readonly storage: KeyValueStorage) {
     this.bindings = new BoundedCollection(storage, STORAGE_KEYS.bindings)
+    this.replyHandles = new BoundedCollection(storage, STORAGE_KEYS.replyHandles)
     this.requests = new BoundedCollection(storage, STORAGE_KEYS.requests)
     this.threads = new BoundedCollection(storage, STORAGE_KEYS.threads)
     this.questions = new BoundedCollection(storage, STORAGE_KEYS.questions)
@@ -145,10 +150,14 @@ export class BridgeStore {
   }
 
   private async loadState(): Promise<void> {
-    const [rawDedupe, rawBindings, rawRequests, rawOwner, rawThreads, rawQuestions, rawDiscovered, rawNames, rawDmProbe] =
+    const [
+      rawDedupe, rawBindings, rawReplyHandles, rawRequests, rawOwner, rawThreads, rawQuestions, rawDiscovered, rawNames,
+      rawDmProbe
+    ] =
       await Promise.all([
         this.storage.get(STORAGE_KEYS.dedupe),
         this.bindings.load(),
+        this.replyHandles.load(),
         this.requests.load(),
         this.storage.get(STORAGE_KEYS.owner),
         this.threads.load(),
@@ -197,6 +206,17 @@ export class BridgeStore {
     for (const item of rawBindings) {
       if (isObject(item) && typeof item.conversationKey === 'string') {
         this.bindingsMap.set(item.conversationKey, item as unknown as ConversationBinding)
+      }
+    }
+    this.replyHandlesMap.clear()
+    for (const item of rawReplyHandles) {
+      if (
+        isObject(item) && item.visibility === 'owner-dm' && typeof item.conversationKey === 'string' &&
+        typeof item.sourceChatId === 'string' && typeof item.ownerOpenId === 'string' &&
+        typeof item.pairingRevision === 'string' && typeof item.targetBot === 'string' &&
+        typeof item.lastMessageId === 'string' && typeof item.updatedAt === 'number'
+      ) {
+        this.replyHandlesMap.set(item.conversationKey, item as unknown as ReplyHandleBinding)
       }
     }
 
@@ -315,6 +335,10 @@ export class BridgeStore {
       .map((item) => structuredClone(item))
   }
 
+  countBindings(): number {
+    return this.bindingsMap.size + this.replyHandlesMap.size
+  }
+
   async upsertBinding(binding: ConversationBinding): Promise<ConversationBinding> {
     return this.enqueue(async () => {
       await this.load()
@@ -349,6 +373,50 @@ export class BridgeStore {
     }
     await this.bindings.save(Array.from(next.values()))
     this.bindingsMap = next
+  }
+
+  getReplyHandle(conversationKey: string): ReplyHandleBinding | undefined {
+    const handle = this.replyHandlesMap.get(conversationKey)
+    return handle && { ...handle }
+  }
+
+  async upsertReplyHandle(handle: ReplyHandleBinding): Promise<void> {
+    await this.enqueue(async () => {
+      await this.load()
+      const current = this.replyHandlesMap.get(handle.conversationKey)
+      if (current && current.updatedAt > handle.updatedAt) return
+      await this.commitReplyHandle(handle)
+    })
+  }
+
+  async touchReplyHandle(conversationKey: string, updatedAt: number, sourceChatName?: string): Promise<void> {
+    await this.enqueue(async () => {
+      await this.load()
+      const handle = this.replyHandlesMap.get(conversationKey)
+      if (!handle || (!sourceChatName && updatedAt <= handle.updatedAt)) return
+      await this.commitReplyHandle({
+        ...handle,
+        sourceChatName: sourceChatName || handle.sourceChatName,
+        updatedAt: Math.max(updatedAt, handle.updatedAt)
+      })
+    })
+  }
+
+  private async commitReplyHandle(handle: ReplyHandleBinding): Promise<void> {
+    const next = new Map(this.replyHandlesMap)
+    next.delete(handle.conversationKey)
+    next.set(handle.conversationKey, {
+      ...handle,
+      sourceChatName: handle.sourceChatName && truncateRunes(handle.sourceChatName, 120)
+    })
+    if (next.size > MAX_BINDING_ENTRIES) {
+      const oldest = Array.from(next.values())
+        .filter((item) => item.conversationKey !== handle.conversationKey)
+        .sort((a, b) => a.updatedAt - b.updatedAt)[0]
+      next.delete(oldest.conversationKey)
+    }
+    await this.replyHandles.save(Array.from(next.values()))
+    this.replyHandlesMap = next
   }
 
   getRequest(requestId: string): BridgeRequestRecord | undefined {

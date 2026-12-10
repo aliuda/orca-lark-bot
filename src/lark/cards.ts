@@ -358,6 +358,12 @@ function prependToFirstMarkdown(elements: Record<string, unknown>[], prefix: str
 
 export type CardStage = 'received' | 'processing' | 'completed' | 'failed' | 'timeout'
 
+export interface PrivateGroupSource {
+  chatId: string
+  chatName?: string
+  domain: string
+}
+
 export interface BuildProgressCardParams {
   stage: CardStage
   botName: string
@@ -369,7 +375,7 @@ export interface BuildProgressCardParams {
   /** Optional grey note shown above the body (e.g. late delivery after timeout). */
   note?: string
   /** Set for group requests answered in the Owner DM: adds a source note + jump-back button. */
-  source?: { chatId: string; domain: string }
+  source?: PrivateGroupSource
   /**
    * Compact reply (no header): used for group answers chosen by the Bot (inline quick answers and
    * replies inside a thread), so they read like ordinary messages rather than status cards.
@@ -400,11 +406,12 @@ const STAGE_META: Record<CardStage, { label: string; template: string; badge: st
 }
 
 /** Source note + AppLink jump-back button shown on cards delivered privately to the Owner DM. */
-function sourceElements(source: { chatId: string; domain: string }): Record<string, unknown>[] {
+export function privateGroupSourceElements(source: PrivateGroupSource): Record<string, unknown>[] {
+  const name = truncate(source.chatName?.replace(/\s+/g, ' ').trim() || '白名单群聊', 120)
   return [
     {
-      tag: 'markdown',
-      content: '<font color="grey">来源：白名单群聊 · 私密回复（群内不展示进度与结果）</font>'
+      tag: 'div',
+      text: { tag: 'plain_text', content: `来源：${name} · 私密回复，仅在 Owner 私聊中可见` }
     },
     {
       tag: 'button',
@@ -417,13 +424,13 @@ function sourceElements(source: { chatId: string; domain: string }): Record<stri
 }
 
 /** Minimal card for a private guard notice (e.g. empty prompt) sent to the Owner DM. */
-export function buildNoticeCard(text: string, source: { chatId: string; domain: string }): Record<string, unknown> {
+export function buildNoticeCard(text: string, source: PrivateGroupSource): Record<string, unknown> {
   // Plugin system notices never impersonate a Bot: no Bot tag, summary attributed to the assistant.
   const summary = cardSummary('Orca 助手：', [text], '提示')
   return fitCard(truncate(text, 2000), (content) => ({
     schema: '2.0',
     config: { update_multi: true, summary: { content: summary } },
-    body: { elements: [{ tag: 'markdown', content }, ...sourceElements(source)] }
+    body: { elements: [{ tag: 'markdown', content }, ...privateGroupSourceElements(source)] }
   }))
 }
 
@@ -541,7 +548,7 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
       elements.push(...main)
     }
     if (params.source) {
-      elements.push(...sourceElements(params.source))
+      elements.push(...privateGroupSourceElements(params.source))
     }
     const config = { update_multi: true, summary: { content: summary } }
     if (params.compact) {
@@ -579,6 +586,7 @@ export function buildLateSettledCard(params: {
   lateByMs?: number
   compact?: boolean
   botColor?: BotTagColor
+  source?: PrivateGroupSource
 }): Record<string, unknown> {
   const botName = truncate(params.botName, MAX_BOT_NAME_RUNES)
   const done = params.outcome === 'completed'
@@ -609,7 +617,8 @@ export function buildLateSettledCard(params: {
     body: {
       elements: [
         { tag: 'markdown', content: `${late} · ${status}，${pointer}` },
-        runDetailsPanel([`Bot: ${botName} · Request: \`${params.requestId}\` · Status: ${done ? 'DONE' : 'FAILED'} (LATE)`])
+        runDetailsPanel([`Bot: ${botName} · Request: \`${params.requestId}\` · Status: ${done ? 'DONE' : 'FAILED'} (LATE)`]),
+        ...(params.source ? privateGroupSourceElements(params.source) : [])
       ]
     }
   }
@@ -627,6 +636,7 @@ export function buildNotifyCard(params: {
   compact?: boolean
   /** Bot `text_tag` color (`botTagColor` in routes.ts); defaults to `indigo`. */
   botColor?: BotTagColor
+  source?: PrivateGroupSource
 }): Record<string, unknown> {
   const botName = truncate(params.botName, MAX_BOT_NAME_RUNES)
   const summary = cardSummary(`${summaryBotName(botName)}：`, [params.text], '新消息')
@@ -653,7 +663,8 @@ export function buildNotifyCard(params: {
     body: {
       elements: [
         ...foldedMarkdown(body),
-        runDetailsPanel([`Bot: ${botName} · Notify: \`${params.notifyId}\` · Status: NOTIFY`])
+        runDetailsPanel([`Bot: ${botName} · Notify: \`${params.notifyId}\` · Status: NOTIFY`]),
+        ...(params.source ? privateGroupSourceElements(params.source) : [])
       ]
     }
   }))

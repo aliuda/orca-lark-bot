@@ -384,8 +384,93 @@ test('step 2: open_thread refuses DMs, owner-dm requests and a refused thread wi
     introMarkdown: 'x'
   })
   assert.equal(forbidden.code, 'forbidden')
-  assert.match(forbidden.message ?? '', /groupReplyMode is currently owner-dm/)
+  assert.match(forbidden.message ?? '', /disabled for private Owner DM/)
   assert.equal(ownerDm.transport.cardReplies.length, 0)
+})
+
+test('a private decision card answer keeps the return address, read scope and per-group Bot route', async () => {
+  const transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+  transport.chatNames.set('oc_grp', '发布群')
+  const { worker, engine, dispatched, controller } = await setup({
+    settings: { groupReplyMode: 'owner-dm', allowedChatIds: 'oc_grp = https://orca.local/webhook/group' },
+    transport
+  })
+  await transport.simulateIncoming(at('请决定发版日期', { messageId: 'om_private_question', threadId: 'omt_source' }))
+  const source = dispatched[0].payload
+  const conversationKey = source.conversation_key
+  assert.match(conversationKey, /^priv_[0-9a-f]{32}$/)
+  assert.equal(source.thread_bound, undefined)
+  const asked = await engine.handleBotAsk({
+    conversationKey, args: { question: '何时发版？', options: ['周五', '周一'] }
+  })
+  assert.equal(asked.ok, true, asked.message)
+  assert.equal(asked.conversation_key, conversationKey)
+  const question = transport.sentCards.at(-1)!
+  assert.deepEqual(question.target, { receiveIdType: 'chat_id', receiveId: 'oc_owner_dm' })
+  assert.match(JSON.stringify(question.card), /发布群 · 私密回复/)
+  const value = buttons(question.card).find((button) => button.text === '周五')!.value!
+  const choice = action({ messageId: asked.message_id, chatId: 'oc_owner_dm', value })
+  assert.equal((await transport.simulateCardAction({ ...choice, chatId: 'oc_grp' })).toast?.type, 'error')
+  assert.equal((await transport.simulateCardAction({ ...choice, operatorOpenId: 'ou_stranger' })).toast?.type, 'warning')
+  assert.equal(dispatched.length, 1)
+
+  await worker.request('bridge.updateSettings', { groupReplyMode: 'in-place' })
+  const accepted = await transport.simulateCardAction(choice)
+  assert.equal(accepted.toast?.type, 'info')
+  assert.match(JSON.stringify(accepted.card?.data), /发布群 · 私密回复/)
+  const { payload, webhookUrl } = dispatched[1]
+  assert.equal(webhookUrl, 'https://orca.local/webhook/group')
+  assert.equal(payload.conversation_key, conversationKey)
+  assert.equal(payload.source, 'card_action')
+  assert.equal(payload.action, 'answer')
+  assert.deepEqual(payload.option_labels, ['周五'])
+  assert.equal(payload.chat_type, 'group')
+  assert.equal(payload.chat_name, '发布群')
+  assert.equal(payload.thread_id, 'omt_source')
+  assert.equal(payload.thread_bound, undefined)
+  const requestId = payload.request_id
+  const progress = transport.sentCards.at(-1)!
+  assert.equal(controller.store.getRequest(requestId)?.progressMessageId, progress.messageId)
+  assert.equal((await engine.handleBotProgress({ requestId, text: '正在更新' })).ok, true)
+  const final = await engine.handleBotComplete({ requestId, answer: '确认周五', replyMode: 'thread' })
+  assert.equal(final.ok, true, final.message)
+  assert.equal(final.thread_id, undefined)
+  assert.equal(controller.store.getRequest(requestId)?.replyMessageId, progress.messageId)
+  assert.match(JSON.stringify(transport.cardPatches.filter((p) => p.messageId === progress.messageId).at(-1)?.card), /确认周五/)
+  assert.equal((await engine.handleBotOpenThread({ requestId: source.request_id, introMarkdown: '跟进' })).code, 'forbidden')
+  const item = await engine.handleBotItemCard({ conversationKey, card: { title: '发版', status: 'planned' } })
+  assert.equal(item.code, 'forbidden')
+  assert.match(item.message ?? '', /Threads and item cards live in public groups/)
+  assert.ok(transport.sentCards.every(({ target }) => target.receiveId === 'oc_owner_dm'))
+  assert.equal(transport.cardReplies.length + transport.textReplies.length + transport.reactions.length, 0)
+  assert.ok(transport.cardPatches.every((patch) => transport.sentCards.some((sent) => sent.messageId === patch.messageId)))
+})
+
+test('private questions accept open_id-delivered cards and refuse answers after the Owner re-pairs', async () => {
+  const { transport, engine, dispatched } = await setup({
+    settings: { groupReplyMode: 'owner-dm' },
+    owner: { ownerOpenId: 'ou_owner', pairedAt: NOW }
+  })
+  await transport.simulateIncoming(at('验证私聊按钮', { messageId: 'om_legacy_private' }))
+  const conversationKey = dispatched[0].payload.conversation_key
+  const args = { question: '选一个', options: ['甲', '乙'] }
+  const ask = async () => {
+    const asked = await engine.handleBotAsk({ conversationKey, args })
+    assert.equal(asked.ok, true, asked.message)
+    const sent = transport.sentCards.at(-1)!
+    assert.deepEqual(sent.target, { receiveIdType: 'open_id', receiveId: 'ou_owner' })
+    return action({ messageId: asked.message_id, chatId: 'oc_owner_dm', value: buttons(sent.card).find((button) => button.text === '甲')!.value! })
+  }
+  const first = await ask()
+  const stale = await ask()
+  assert.equal((await transport.simulateCardAction(first)).toast?.type, 'info')
+  assert.equal(dispatched[1].payload.conversation_key, conversationKey)
+  await engine.revokeOwnerPairing()
+  const { code } = await engine.createPairingCode()
+  await transport.simulateIncoming(msg({ messageId: 'om_repair', chatId: 'oc_owner_dm', chatType: 'p2p', text: `/pair ${code}` }))
+  assert.equal((await transport.simulateCardAction(stale)).toast?.type, 'error')
+  assert.equal(dispatched.length, 2)
+  assert.equal(transport.cardReplies.length + transport.reactions.length, 0)
 })
 
 test('switching to owner-dm blocks writes to existing Bot-opened threads and new public threads', async () => {

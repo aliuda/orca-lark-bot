@@ -23,6 +23,8 @@ import {
   markdownLead,
   MAX_CARD_BYTES,
   plainInline,
+  privateGroupSourceElements,
+  type PrivateGroupSource,
   SUMMARY_MAX_RUNES
 } from './cards'
 import { truncateRunes } from './message-content'
@@ -397,12 +399,15 @@ function itemSummary(statusLabel: string, title: string, botName: string): strin
  * buttons. Long question context is folded (the multi-select `form` always stays outside any
  * `collapsible_panel`: Feishu does not allow a form inside one).
  */
-export function buildQuestionCard(params: {
+interface BuildQuestionCardParams {
   record: QuestionRecord
   botName: string
   /** Bot `text_tag` color (`botTagColor` in routes.ts); defaults to `indigo`. */
   botColor?: BotTagColor
-}): Record<string, unknown> {
+  source?: PrivateGroupSource
+}
+
+export function buildQuestionCard(params: BuildQuestionCardParams): Record<string, unknown> {
   const { record } = params
   // 28 KB budget: the question text, then option details give way; labels, buttons and callback
   // values are never edited.
@@ -419,10 +424,10 @@ export function buildQuestionCard(params: {
   )
 }
 
-function renderQuestionCard(params: { record: QuestionRecord; botName: string; botColor?: BotTagColor }): Record<string, unknown> {
+function renderQuestionCard(params: BuildQuestionCardParams): Record<string, unknown> {
   const { record } = params
   const botName = truncateRunes(params.botName, 64)
-  const elements: Record<string, unknown>[] = []
+  const elements = params.source ? privateGroupSourceElements(params.source) : []
   const foldQuestion =
     record.question.split('\n').length > ASK_VISIBLE_QUESTION_LINES ||
     Array.from(record.question).length > ASK_VISIBLE_QUESTION_RUNES
