@@ -13,6 +13,7 @@ import type {
   DiscoveredGroup,
   DmProbeReceipt,
   OwnerPairingState,
+  RouteVerification,
   QuestionRecord,
   ReplyHandleBinding,
   ThreadBinding
@@ -29,6 +30,8 @@ export const STORAGE_KEYS = {
   /** Setup wizard facts that survive restarts (MCP bridge last seen). */
   setup: 'bridge:setup:v1',
   dmProbe: 'bridge:dm-probe:v1',
+  /** Latest delivered Bot reply per (app scope, route fingerprint); outlives request history. */
+  routeVerified: 'bridge:route-verified:v1',
   /** Threads opened by the Bot (thread bindings + item card state). */
   threads: 'bridge:threads:v1',
   /** Decision cards posted with lark_bridge_ask. */
@@ -42,6 +45,9 @@ export const STORAGE_KEYS = {
 export const MAX_THREAD_ENTRIES = 300
 export const MAX_QUESTION_ENTRIES = 200
 export const MAX_DISCOVERED_GROUPS = 20
+export const MAX_ROUTE_VERIFICATIONS = 64
+/** Marks a `bridge:route-verified:v1` read that failed at load (distinct from a missing key). */
+const ROUTE_VERIFIED_UNREAD = Symbol('route-verified-unread')
 const MAX_CHAT_NAMES = 200
 
 export interface ChatNameEntry {
@@ -122,6 +128,10 @@ export class BridgeStore {
   private chatNames = new Map<string, ChatNameEntry>()
   private ownerState: OwnerPairingState = {}
   private dmProbeReceipt?: DmProbeReceipt
+  /** Newest first, at most `MAX_ROUTE_VERIFICATIONS`. */
+  private routeVerifications: RouteVerification[] = []
+  /** The index could not be read at load: re-read before any write so it is never overwritten unread. */
+  private routeVerificationsUnread = false
   private writeChain: Promise<unknown> = Promise.resolve()
 
   constructor(private readonly storage: KeyValueStorage) {
@@ -152,7 +162,7 @@ export class BridgeStore {
   private async loadState(): Promise<void> {
     const [
       rawDedupe, rawBindings, rawReplyHandles, rawRequests, rawOwner, rawThreads, rawQuestions, rawDiscovered, rawNames,
-      rawDmProbe
+      rawDmProbe, rawRouteVerified
     ] =
       await Promise.all([
         this.storage.get(STORAGE_KEYS.dedupe),
@@ -164,7 +174,8 @@ export class BridgeStore {
         this.questions.load(),
         this.storage.get(STORAGE_KEYS.discoveredGroups),
         this.storage.get(STORAGE_KEYS.chatNames),
-        this.storage.get(STORAGE_KEYS.dmProbe).catch(() => null)
+        this.storage.get(STORAGE_KEYS.dmProbe).catch(() => null),
+        this.storage.get(STORAGE_KEYS.routeVerified).catch(() => ROUTE_VERIFIED_UNREAD)
       ])
 
     this.threadsMap.clear()
@@ -247,6 +258,9 @@ export class BridgeStore {
         verifiedAt: rawDmProbe.verifiedAt
       }
     }
+    // A failed read only hides verification badges until it succeeds; it never fails startup.
+    this.routeVerificationsUnread = rawRouteVerified === ROUTE_VERIFIED_UNREAD
+    this.routeVerifications = this.routeVerificationsUnread ? [] : parseRouteVerifications(rawRouteVerified)
   }
 
   /**
@@ -310,6 +324,45 @@ export class BridgeStore {
       await this.load()
       await writeBoundedValue(this.storage, STORAGE_KEYS.dmProbe, receipt)
       this.dmProbeReceipt = { ...receipt }
+    })
+  }
+
+  /** Durable route verifications, newest first (copies). */
+  listRouteVerifications(): RouteVerification[] {
+    return this.routeVerifications.map((entry) => ({ ...entry }))
+  }
+
+  /** Records one delivered reply (see `recordRouteVerifications`). */
+  async recordRouteVerification(entry: RouteVerification): Promise<void> {
+    await this.recordRouteVerifications([entry])
+  }
+
+  /**
+   * Records delivered replies by `key`. An older time never replaces a newer one; the oldest
+   * entries are evicted past `MAX_ROUTE_VERIFICATIONS`; nothing is written when nothing changes.
+   * Durable first: a failed write leaves memory on the previous (still persisted) index. An index
+   * that could not be read at load is read again first, and a failed read refuses the write.
+   */
+  async recordRouteVerifications(entries: readonly RouteVerification[]): Promise<void> {
+    await this.enqueue(async () => {
+      await this.load()
+      if (this.routeVerificationsUnread) {
+        this.routeVerifications = parseRouteVerifications(await this.storage.get(STORAGE_KEYS.routeVerified))
+        this.routeVerificationsUnread = false
+      }
+      const byKey = new Map(this.routeVerifications.map((e) => [e.key, e]))
+      for (const entry of entries) {
+        const at = Date.parse(entry.verifiedAt)
+        const existing = byKey.get(entry.key)
+        if (!entry.key || !Number.isFinite(at) || (existing && Date.parse(existing.verifiedAt) >= at)) continue
+        byKey.set(entry.key, { ...entry })
+      }
+      const next = Array.from(byKey.values())
+        .sort((a, b) => Date.parse(b.verifiedAt) - Date.parse(a.verifiedAt))
+        .slice(0, MAX_ROUTE_VERIFICATIONS)
+      if (JSON.stringify(next) === JSON.stringify(this.routeVerifications)) return
+      await writeBoundedValue(this.storage, STORAGE_KEYS.routeVerified, next)
+      this.routeVerifications = next
     })
   }
 
@@ -662,4 +715,23 @@ export class BridgeStore {
       this.chatNames = new Map(entries.map((e) => [e.chatId, e]))
     })
   }
+}
+
+/** Valid route verification entries from storage, newest first; anything malformed is dropped. */
+function parseRouteVerifications(raw: unknown): RouteVerification[] {
+  if (!Array.isArray(raw)) return []
+  const byKey = new Map<string, RouteVerification>()
+  for (const item of raw) {
+    if (
+      !isObject(item) || typeof item.key !== 'string' || !item.key ||
+      typeof item.verifiedAt !== 'string' || !Number.isFinite(Date.parse(item.verifiedAt))
+    ) continue
+    const entry: RouteVerification = { key: item.key, verifiedAt: item.verifiedAt }
+    if (typeof item.botName === 'string') entry.botName = item.botName
+    const prev = byKey.get(entry.key)
+    if (!prev || Date.parse(prev.verifiedAt) < Date.parse(entry.verifiedAt)) byKey.set(entry.key, entry)
+  }
+  return Array.from(byKey.values())
+    .sort((a, b) => Date.parse(b.verifiedAt) - Date.parse(a.verifiedAt))
+    .slice(0, MAX_ROUTE_VERIFICATIONS)
 }

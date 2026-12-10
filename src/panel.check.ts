@@ -1,10 +1,22 @@
 // Scenarios rendered by `orca plugin check` (each runs on a fresh host with the real worker).
 // `autoConnect: false` keeps offline checks deterministic without dialing open.feishu.cn.
 import { defineCheck } from 'orca/testing'
+import { dmRouteRevision, ownerPairingRevision } from './bridge-engine'
 import { STORAGE_KEYS } from './store'
 import { SECRET_APP_SECRET } from './worker'
 
 const NOW = Date.now()
+
+// multi_bot_routes: the Owner's real state. A delivered DM reply verified the effective default
+// (anna, URL overridden by botRoutes) before per-route fingerprints existed; ayuta/Rotta have none.
+const MULTI_APP = { domain: 'https://open.feishu.cn', appId: 'cli_example_app_id' }
+const MULTI_OWNER = { ownerOpenId: 'ou_example_owner', ownerDmChatId: 'oc_example_dm', pairedAt: NOW - 7_200_000 }
+const MULTI_DM_RECEIPT = {
+  revision: dmRouteRevision('anna', 'https://hooks.example.test/anna-override'),
+  pairingRevision: ownerPairingRevision(MULTI_APP, MULTI_OWNER) ?? '',
+  verifiedAt: new Date(NOW - 3_540_000).toISOString(),
+  botName: 'anna'
+}
 
 export default defineCheck({
   unconfigured: {
@@ -150,11 +162,11 @@ export default defineCheck({
   }
   ,
   multi_bot_routes: {
-    // PR-UX2: route table with provenance, a group override, and botRoutes lines that did not take effect.
+    // Route table with provenance, a group override, botRoutes lines that did not take effect, and
+    // honest verification: anna ★ 已验证 via its DM receipt (same as the 默认 Bot tile), others 待验证.
     settings: {
       autoConnect: false,
-      appId: 'cli_example_app_id',
-      domain: 'https://open.feishu.cn',
+      ...MULTI_APP,
       targetBot: 'anna',
       webhookUrl: 'https://hooks.example.test/anna',
       botRoutes: [
@@ -170,11 +182,9 @@ export default defineCheck({
       [SECRET_APP_SECRET]: 'example_placeholder_secret'
     },
     storage: {
-      [STORAGE_KEYS.owner]: {
-        ownerOpenId: 'ou_example_owner',
-        ownerDmChatId: 'oc_example_dm',
-        pairedAt: NOW - 600_000
-      },
+      [STORAGE_KEYS.owner]: MULTI_OWNER,
+      [STORAGE_KEYS.dmProbe]: MULTI_DM_RECEIPT,
+      [STORAGE_KEYS.setup]: { mcpLastSeenAt: NOW - 600_000 },
       [STORAGE_KEYS.chatNames]: [{ chatId: 'oc_group_alpha', name: '研发群', fetchedAt: NOW - 60_000 }]
     }
   },

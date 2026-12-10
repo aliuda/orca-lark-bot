@@ -7,32 +7,34 @@ import {
   Box,
   Button,
   Callout,
-  Card,
   Code,
   CodeView,
   Collapsible,
   EmptyState,
   Field,
+  Grid,
   Heading,
   Input,
-  KeyValue,
   Link,
   List,
   ListItem,
+  Markdown,
   plugin,
   read,
   RelativeTime,
   Row,
   Select,
+  Separator,
   set,
   shell,
   Spinner,
   Stack,
   Switch,
+  Tab,
   Table,
+  Tabs,
   Text,
   Textarea,
-  type KeyValueItem,
   type OrcaNode,
   type PanelContext,
   type TableRow,
@@ -83,6 +85,36 @@ const wizardWebhookDraftAtom = atom('wizardWebhookDraft', '')
 const registrationDismissedAtom = atom<number | null>(null)
 /** Launcher link + manual steps for the group-item scopes / card callback (fetched on demand). */
 const scopeHelperAtom = atom<ScopeHelper | null>(null)
+
+/** The sidebar's four tabs; in memory, so a fresh panel run opens on 概览. */
+type PanelTab = 'overview' | 'settings' | 'requests' | 'guide'
+const PANEL_TABS: readonly string[] = ['overview', 'settings', 'requests', 'guide']
+const activeTabAtom = atom<PanelTab>('overview')
+/**
+ * 接入向导 expanded by hand (or by 打开接入向导). It only applies while setup stays as complete or
+ * incomplete as it was then; otherwise the wizard follows the checklist (open while incomplete).
+ */
+const wizardOpenAtom = atom<{ open: boolean; complete: boolean } | null>(null)
+
+function wizardOpen(remaining: number): boolean {
+  const override = read(wizardOpenAtom)
+  return override && override.complete === (remaining === 0) ? override.open : remaining > 0
+}
+
+function setWizardOpen(open: boolean): void {
+  const snap = read(snapshotAtom)
+  set(wizardOpenAtom, { open, complete: snap ? setupRemaining(snap) === 0 : false })
+}
+
+function isPanelTab(value: string): value is PanelTab {
+  return PANEL_TABS.includes(value)
+}
+
+/** Switches to 使用说明; `openWizard` also expands the setup checklist. */
+function openGuide(openWizard: boolean): void {
+  set(activeTabAtom, 'guide')
+  if (openWizard) setWizardOpen(true)
+}
 
 /** Route editor under the route table: add a new Bot, or edit the selected one (by name). */
 type RouteEditor = { mode: 'add' } | { mode: 'edit'; name: string }
@@ -378,7 +410,7 @@ async function handleProbeDm(): Promise<void> {
     set(
       noticeAtom,
       res.ok
-        ? { tone: 'success', text: '自检卡已发到你的飞书私聊：点卡片上的「我收到了」，健康条会显示往返用时。' }
+        ? { tone: 'success', text: '自检卡已发到你的飞书私聊：点卡片上的「我收到了」，「飞书卡片自检」会显示往返用时。' }
         : { tone: 'warning', text: res.error }
     )
   })
@@ -490,15 +522,15 @@ function connectionTone(
 function connectionLabel(state: ConnectionState): string {
   switch (state) {
     case 'connected':
-      return 'Online'
+      return '在线'
     case 'connecting':
-      return 'Connecting'
+      return '连接中'
     case 'error':
-      return 'Error'
+      return '异常'
     case 'offline':
-      return 'Offline'
+      return '离线'
     case 'unconfigured':
-      return 'Setup Required'
+      return '待配置'
   }
 }
 
@@ -554,7 +586,7 @@ function renderRegistrationResult(reg: AppRegistrationSnapshot, configured: bool
           <Text size="sm">
             {reg.ownerPrebound
               ? '已记下创建者的飞书账号：你第一次私聊机器人时，只有账号核对一致才会自动认主，其他账号不会被认主。'
-              : '没有拿到创建者账号，请用下方「生成配对码」，在私聊中发送 /pair <配对码> 认主。'}
+              : '没有拿到创建者账号，请到「配置 → Owner 认主」点「生成配对码」，在私聊中发送 /pair <配对码> 认主。'}
           </Text>
           <Text size="xs" muted>
             如果机器人收不到消息：在开发者后台确认「事件与回调」的订阅方式是「长连接」且已添加 im.message.receive_v1，或打开
@@ -562,7 +594,12 @@ function renderRegistrationResult(reg: AppRegistrationSnapshot, configured: bool
             一次补齐权限和事件；部分企业还需要管理员审核发布。
             {reg.consoleUrl ? <Link href={reg.consoleUrl}>打开开发者后台</Link> : null}
           </Text>
-          <Row gap="xs">
+          <Row gap="xs" wrap>
+            {reg.ownerPrebound ? null : (
+              <Button size="sm" icon="settings" onPress={() => set(activeTabAtom, 'settings')}>
+                前往配置认主
+              </Button>
+            )}
             <Button size="sm" variant="outline" onPress={() => handleDismissRegistration(reg.finishedAt)}>
               知道了
             </Button>
@@ -601,85 +638,96 @@ function renderRegistrationResult(reg: AppRegistrationSnapshot, configured: bool
   )
 }
 
-function renderOneClickCard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
+/** On top (`framed`) while unconfigured or busy; otherwise a section inside the credentials card. */
+function renderOneClickCard(snap: BridgeSnapshot, busy: string | null, framed: boolean): OrcaNode {
   const reg = snap.registration
   const configured = Boolean(snap.appId && snap.hasAppSecret)
   const waiting = reg.state === 'waiting' && Boolean(reg.verificationUrl)
-  return (
-    <Card
-      title="一键创建飞书机器人"
-      description="在飞书里确认一次：自动建应用、开机器人、只申请必需权限、订阅收消息事件，凭证自动写入并连接"
-    >
-      <Stack gap="sm">
-        {waiting && reg.verificationUrl ? (
-          <Callout tone="accent" icon="bot" title="等待在飞书中确认">
-            <Stack gap="xs">
-              <Text size="sm">
-                在浏览器（已登录飞书）或飞书里打开确认页，核对应用名称和权限后点创建：
-              </Text>
-              <Row gap="xs" wrap>
-                <Button size="sm" icon="open-external" onPress={() => void handleOpenExternal(reg.verificationUrl!)}>
-                  在浏览器打开
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={busy !== null}
-                  onPress={() => void handleCancelRegistration()}
-                >
-                  取消
-                </Button>
-              </Row>
-              <CodeView code={reg.verificationUrl} label="飞书确认链接" wrap />
-              {reg.expiresAt ? (
-                <Text size="xs" muted>
-                  链接 <RelativeTime at={reg.expiresAt} /> 失效，只能用一次；确认后这里会自动更新。
-                </Text>
-              ) : null}
-              <Spinner label="等待飞书确认" labelHidden />
-            </Stack>
-          </Callout>
-        ) : null}
-        {registrationResultVisible(reg) ? renderRegistrationResult(reg, configured, busy) : null}
-        {!waiting ? (
+  const body = (
+    <Stack gap="sm">
+      <Stack gap="none">
+        <Text size="sm" weight="semibold">
+          一键创建飞书应用
+        </Text>
+        <Text size="xs" muted>
+          在飞书里确认一次：自动建应用、开机器人、订阅收消息事件，凭证自动写入并连接。
+        </Text>
+      </Stack>
+      {waiting && reg.verificationUrl ? (
+        <Callout tone="accent" icon="bot" title="等待在飞书中确认">
           <Stack gap="xs">
-            <Text size="xs" muted>
-              只申请插件用到的权限：{MINIMAL_SCOPE_SUMMARY}；事件 im.message.receive_v1（长连接接收）。需要你在飞书里确认一次，企业可能还要管理员审核。
+            <Text size="sm">
+              在浏览器（已登录飞书）或飞书里打开确认页，核对应用名称和权限后点创建：
             </Text>
-            {configured ? (
-              <Stack gap="xs">
-                <Text size="xs" muted>
-                  当前已配置 App ID <Code>{snap.appId}</Code>。改用一键新建的应用会替换当前 App ID / Secret，并重置 Owner 认主。
-                </Text>
-                <Row gap="xs">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    tone="warning"
-                    disabled={busy !== null}
-                    onPress={() => void handleStartRegistration(true)}
-                  >
-                    一键新建并替换当前应用
-                  </Button>
-                </Row>
-              </Stack>
-            ) : (
+            <Row gap="xs" wrap>
+              <Button size="sm" icon="open-external" onPress={() => void handleOpenExternal(reg.verificationUrl!)}>
+                在浏览器打开
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy !== null}
+                onPress={() => void handleCancelRegistration()}
+              >
+                取消
+              </Button>
+            </Row>
+            <CodeView code={reg.verificationUrl} label="飞书确认链接" wrap />
+            {reg.expiresAt ? (
+              <Text size="xs" muted>
+                链接 <RelativeTime at={reg.expiresAt} /> 失效，只能用一次；确认后这里会自动更新。
+              </Text>
+            ) : null}
+            <Spinner label="等待飞书确认" labelHidden />
+          </Stack>
+        </Callout>
+      ) : null}
+      {registrationResultVisible(reg) ? renderRegistrationResult(reg, configured, busy) : null}
+      {!waiting ? (
+        <Stack gap="xs">
+          <Text size="xs" muted>
+            只申请插件用到的权限：{MINIMAL_SCOPE_SUMMARY}；事件 im.message.receive_v1（长连接接收）。需要你在飞书里确认一次，企业可能还要管理员审核。
+          </Text>
+          {configured ? (
+            <Stack gap="xs">
+              <Text size="xs" muted>
+                当前已配置 App ID <Code>{snap.appId}</Code>。改用一键新建的应用会替换当前 App ID / Secret，并重置 Owner 认主。
+              </Text>
               <Row gap="xs">
                 <Button
                   size="sm"
-                  variant="solid"
-                  icon="rocket"
+                  variant="outline"
+                  tone="warning"
                   disabled={busy !== null}
-                  onPress={() => void handleStartRegistration(false)}
+                  onPress={() => void handleStartRegistration(true)}
                 >
-                  一键创建飞书机器人
+                  一键新建并替换当前应用
                 </Button>
               </Row>
-            )}
-          </Stack>
-        ) : null}
-      </Stack>
-    </Card>
+            </Stack>
+          ) : (
+            <Row gap="xs">
+              <Button
+                size="sm"
+                variant="solid"
+                icon="rocket"
+                disabled={busy !== null}
+                onPress={() => void handleStartRegistration(false)}
+              >
+                一键创建飞书机器人
+              </Button>
+            </Row>
+          )}
+        </Stack>
+      ) : null}
+    </Stack>
+  )
+  return framed ? (
+    <Box key="one-click" border background="card" radius="md" padding="sm">
+      {body}
+    </Box>
+  ) : (
+    body
   )
 }
 
@@ -733,142 +781,219 @@ function renderScopeHelper(helper: ScopeHelper): OrcaNode {
   )
 }
 
+/** Uniform section surface: a hairline card with crisp sidebar density (no host Card py-6 padding). */
+function sectionCard(key: string, header: OrcaNode, body: OrcaNode): OrcaNode {
+  return (
+    <Box key={key} border background="card" radius="md" padding="sm" gap="sm">
+      {header}
+      {body}
+    </Box>
+  )
+}
+
+function sectionHeader(title: string, aside?: OrcaNode): OrcaNode {
+  return (
+    <Row justify="between" align="center" wrap gap="xs">
+      <Heading level={2}>{title}</Heading>
+      {aside ?? null}
+    </Row>
+  )
+}
+
+function diagnosticRow(label: string, badge: OrcaNode): OrcaNode {
+  return (
+    <Row justify="between" align="center" gap="xs">
+      <Text size="sm" muted>
+        {label}
+      </Text>
+      {badge}
+    </Row>
+  )
+}
+
 function renderGroupsCard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
   const allowed = snap.allowedGroups ?? snap.allowedChatIds.map((chatId) => ({ chatId, ownWebhook: false }))
   const discovered = snap.discoveredGroups ?? []
   const signals = snap.signals ?? {}
   const helper = read(scopeHelperAtom)
-  return (
-    <Card
-      title="群白名单与话题事项"
-      description="每个群可绑定自己的 webhook（固定到一个 Orca 聊天）；Bot 开的话题就是事项的侧边栏"
-    >
-      <Stack gap="sm">
-        <Text size="sm" weight="semibold">{`白名单群（${allowed.length}）`}</Text>
-        {allowed.length === 0 ? (
-          <Text size="xs" muted>
-            还没有白名单群：把机器人拉进群并 @ 它一次，群会出现在下面的「发现的群」里，点「加入白名单」即可。
-          </Text>
-        ) : (
-          <List label="白名单群">
-            {allowed.map((group) => (
-              <ListItem
-                key={group.chatId}
-                icon="agent"
-                title={('name' in group && group.name) || '（未读到群名）'}
-                description={group.chatId}
-              >
-                <Badge tone={group.ownWebhook ? 'accent' : 'neutral'}>
-                  {group.ownWebhook
-                    ? `独立 webhook${'webhookUrlPreview' in group && group.webhookUrlPreview ? ` ${group.webhookUrlPreview}` : ''}`
-                    : '默认 webhook'}
-                </Badge>
-              </ListItem>
-            ))}
-          </List>
-        )}
+  const summary = `${allowed.length} 个白名单群 · 免@ ${snap.allowGroupPrefixWithoutMention ? '开' : '关'} · ${
+    snap.groupReplyMode === 'owner-dm' ? '私密回复' : '群内回复'
+  } · 上下文 ${snap.groupRecentContextMessages} 条`
+  return sectionCard(
+    'card-groups',
+    sectionHeader(
+      '群聊与话题事项',
+      <Text size="xs" muted>
+        {summary}
+      </Text>
+    ),
+    <Stack gap="sm">
+      <Switch
+        label="Owner 免 @机器人 直接 /<BotName> 触发"
+        checked={snap.allowGroupPrefixWithoutMention}
+        disabled={busy !== null}
+        onChange={(checked) =>
+          void handleGroupSetting(
+            { allowGroupPrefixWithoutMention: checked },
+            checked ? '已开启：白名单群内 Owner 可直接发送 /<BotName> 触发。' : '已关闭：白名单群需 @机器人 触发。'
+          )
+        }
+      />
+      <Select
+        label="群聊回复方式"
+        value={snap.groupReplyMode}
+        disabled={busy !== null}
+        options={[
+          { value: 'in-place', label: '群内回复（默认）' },
+          { value: 'owner-dm', label: '私密回复到 Owner 私聊' }
+        ]}
+        onChange={(value) => {
+          if (!isGroupReplyMode(value) || value === snap.groupReplyMode) return
+          void handleGroupSetting(
+            { groupReplyMode: value },
+            value === 'owner-dm' ? '群聊请求的进度与结果将私信给 Owner。' : '群聊请求将在群内回复。'
+          )
+        }}
+      />
+      <Input
+        label="最近群聊上下文（条，0 表示关闭）"
+        placeholder="40"
+        value={read(recentDraftAtom)}
+        onChange={(val) => set(recentDraftAtom, val)}
+      />
+      <Textarea
+        label="按群设置（可选，每行 oc_xxx = 条数）"
+        placeholder={'oc_xxxx = 20\noc_yyyy = 0'}
+        rows={3}
+        value={read(recentOverridesDraftAtom) ?? ''}
+        disabled={busy !== null}
+        onChange={(val) => set(recentOverridesDraftAtom, val)}
+      />
+      <Row gap="xs" wrap>
+        <Button size="sm" variant="outline" disabled={busy !== null} onPress={() => void handleSaveRecentContext()}>
+          保存最近群聊设置
+        </Button>
+        <Button size="xs" variant="ghost" icon="book" onPress={() => openGuide(false)}>
+          查看群聊权限与上下文说明
+        </Button>
+      </Row>
+
+      <Separator />
+      <Text size="sm" weight="semibold">{`白名单群（${allowed.length}）`}</Text>
+      {allowed.length === 0 ? (
         <Text size="xs" muted>
-          插件设置 allowedChatIds 每行一条：<Code>oc_xxx</Code> 用默认 webhook，<Code>oc_xxx = https://…</Code> 把该群发给默认 Bot
-          的消息送到这个 webhook（每个群一个自动化）；<Code>{'/<BotName>'}</Code> 仍走 botRoutes。
+          还没有白名单群：把机器人拉进群并 @ 它一次，再在下面「发现的群」点「加入白名单」。
         </Text>
-        {discovered.length > 0 ? (
-          <Stack gap="xs">
-            <Text size="sm" weight="semibold">{`发现的群（${discovered.length}）：@了机器人但不在白名单，飞书里没有回应`}</Text>
-            {discovered.map((group) => (
-              <Stack key={group.chatId} gap="xs">
-                <Row justify="between" align="center" wrap>
-                  <Text size="sm">{group.name || '（未读到群名，需要 im:chat:readonly）'}</Text>
-                  <Row gap="xs" align="center">
-                    {group.ownerMentioned ? <Badge tone="accent">Owner @过</Badge> : null}
-                    <Badge tone="neutral">{`@ ${group.mentions} 次`}</Badge>
-                  </Row>
+      ) : (
+        <List label="白名单群">
+          {allowed.map((group) => (
+            <ListItem
+              key={group.chatId}
+              icon="agent"
+              title={('name' in group && group.name) || '（未读到群名）'}
+              description={group.chatId}
+            >
+              <Badge tone={group.ownWebhook ? 'accent' : 'neutral'}>
+                {group.ownWebhook
+                  ? `独立 webhook${'webhookUrlPreview' in group && group.webhookUrlPreview ? ` ${group.webhookUrlPreview}` : ''}`
+                  : '默认 webhook'}
+              </Badge>
+            </ListItem>
+          ))}
+        </List>
+      )}
+      {discovered.length > 0 ? (
+        <Stack gap="xs">
+          <Text size="sm" weight="semibold">{`发现的群（${discovered.length}）：@了机器人但不在白名单，飞书里没有回应`}</Text>
+          {discovered.map((group) => (
+            <Box key={group.chatId} border radius="md" padding="sm" gap="xs">
+              <Row justify="between" align="center" wrap>
+                <Text size="sm">{group.name || '（未读到群名，需要 im:chat:readonly）'}</Text>
+                <Row gap="xs" align="center">
+                  {group.ownerMentioned ? <Badge tone="accent">Owner @过</Badge> : null}
+                  <Badge tone="neutral">{`@ ${group.mentions} 次`}</Badge>
                 </Row>
-                <Text size="xs" muted>
-                  <Code>{group.chatId}</Code> · 最近 <RelativeTime at={group.lastSeenAt} />
-                </Text>
-                <Row gap="xs">
-                  <Button size="sm" disabled={busy !== null} onPress={() => void handleAllowGroup(group.chatId)}>
-                    加入白名单
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={busy !== null}
-                    onPress={() => void handleDismissGroup(group.chatId)}
-                  >
-                    忽略
-                  </Button>
-                </Row>
-              </Stack>
-            ))}
-          </Stack>
-        ) : null}
-        <Row justify="between" align="center">
-          <Text size="sm" muted>
-            话题粘性（im:message.group_msg）
-          </Text>
-          {signalBadge(signals.groupMsgSeenAt, '已检测到', '未检测到')}
-        </Row>
+              </Row>
+              <Text size="xs" muted>
+                <Code>{group.chatId}</Code> · 最近 <RelativeTime at={group.lastSeenAt} />
+              </Text>
+              <Row gap="xs">
+                <Button size="sm" disabled={busy !== null} onPress={() => void handleAllowGroup(group.chatId)}>
+                  加入白名单
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={busy !== null}
+                  onPress={() => void handleDismissGroup(group.chatId)}
+                >
+                  忽略
+                </Button>
+              </Row>
+            </Box>
+          ))}
+        </Stack>
+      ) : null}
+
+      <Separator />
+      <Text size="sm" weight="semibold">
+        权限与回调诊断
+      </Text>
+      {diagnosticRow('话题粘性（im:message.group_msg）', signalBadge(signals.groupMsgSeenAt, '已检测到', '未检测到'))}
+      {diagnosticRow('卡片按钮回调（card.action.trigger）', signalBadge(signals.cardActionSeenAt, '收到过', '还没收到'))}
+      {diagnosticRow(
+        '群名（im:chat:readonly）',
+        signals.chatNameReadAt
+          ? signalBadge(signals.chatNameReadAt, '可读取', '')
+          : signals.chatNameErrorAt
+            ? <Badge tone="warning">读取失败</Badge>
+            : signalBadge(undefined, '', '未读取')
+      )}
+      {diagnosticRow(
+        '最近群聊上下文（im:message.group_msg）',
+        latestOutcomeBadge(
+          signals.recentChatReadAt,
+          signals.recentChatErrorAt,
+          '可读取',
+          RECENT_CHAT_ERROR_LABELS[signals.recentChatError ?? 'error']
+        )
+      )}
+      {signals.recentChatError === 'permission' &&
+      signals.recentChatErrorAt &&
+      (!signals.recentChatReadAt || signals.recentChatErrorAt > signals.recentChatReadAt) ? (
         <Text size="xs" muted>
-          Owner 在 Bot 开的话题里直接回复（不 @、不写 /Bot名）需要这个权限；没有它时话题里仍可用 @机器人 或 @机器人 /&lt;BotName&gt;。
-          本次运行收到过未 @ 机器人的白名单群消息才算检测到。
+          最近一次读取群聊被飞书拒绝：请求里只附了一行说明。给应用开通 im:message.group_msg 并发布新版本（「生成补配置链接」可一次补齐）。
         </Text>
-        <Row justify="between" align="center">
-          <Text size="sm" muted>
-            卡片按钮回调（card.action.trigger）
-          </Text>
-          {signalBadge(signals.cardActionSeenAt, '收到过', '还没收到')}
-        </Row>
-        <Row justify="between" align="center">
-          <Text size="sm" muted>
-            群名（im:chat:readonly）
-          </Text>
-          {signals.chatNameReadAt
-            ? signalBadge(signals.chatNameReadAt, '可读取', '')
-            : signals.chatNameErrorAt
-              ? <Badge tone="warning">读取失败</Badge>
-              : signalBadge(undefined, '', '未读取')}
-        </Row>
-        <Row justify="between" align="center">
-          <Text size="sm" muted>
-            最近群聊上下文（im:message.group_msg）
-          </Text>
-          {latestOutcomeBadge(
-            signals.recentChatReadAt,
-            signals.recentChatErrorAt,
-            '可读取',
-            RECENT_CHAT_ERROR_LABELS[signals.recentChatError ?? 'error']
-          )}
-        </Row>
-        {signals.recentChatError === 'permission' &&
-        signals.recentChatErrorAt &&
-        (!signals.recentChatReadAt || signals.recentChatErrorAt > signals.recentChatReadAt) ? (
-          <Text size="xs" muted>
-            最近一次读取群聊被飞书拒绝：请求里只附了一行说明。给应用开通 im:message.group_msg 并发布新版本（「生成补配置链接」可一次补齐）。
-          </Text>
-        ) : null}
-        <Row justify="between" align="center">
-          <Text size="sm" muted>
-            发言人名字（im:chat:readonly）
-          </Text>
-          {latestOutcomeBadge(signals.memberNamesReadAt, signals.memberNamesErrorAt, '可读取', '读取失败，显示 User N')}
-        </Row>
-        <Row gap="xs">
-          <Button size="sm" variant="outline" icon="link" disabled={busy !== null} onPress={() => void handleScopeHelper()}>
-            生成补配置链接
-          </Button>
-        </Row>
-        {helper ? renderScopeHelper(helper) : null}
-      </Stack>
-    </Card>
+      ) : null}
+      {diagnosticRow(
+        '发言人名字（im:chat:readonly）',
+        latestOutcomeBadge(signals.memberNamesReadAt, signals.memberNamesErrorAt, '可读取', '读取失败，显示 User N')
+      )}
+      <Row gap="xs">
+        <Button size="sm" variant="outline" icon="link" disabled={busy !== null} onPress={() => void handleScopeHelper()}>
+          生成补配置链接
+        </Button>
+      </Row>
+      {helper ? renderScopeHelper(helper) : null}
+      {renderThreadsSection(snap)}
+    </Stack>
   )
 }
 
-function renderThreadsCard(snap: BridgeSnapshot): OrcaNode {
+function renderThreadsSection(snap: BridgeSnapshot): OrcaNode {
   const threads = snap.threads ?? []
   if (threads.length === 0) return null
   return (
-    <Card title="话题事项" description={`Bot 开的话题 ${snap.stats.threadsCount ?? threads.length} 个（显示最近 10 个）`}>
+    <Stack gap="xs">
+      <Separator />
+      <Row justify="between" align="center" wrap gap="xs">
+        <Text size="sm" weight="semibold">
+          话题事项
+        </Text>
+        <Text size="xs" muted>
+          {`Bot 开的话题 ${snap.stats.threadsCount ?? threads.length} 个（显示最近 10 个）`}
+        </Text>
+      </Row>
       <List label="Bot 开的话题">
         {threads.map((thread) => (
           <ListItem
@@ -889,7 +1014,7 @@ function renderThreadsCard(snap: BridgeSnapshot): OrcaNode {
           </ListItem>
         ))}
       </List>
-    </Card>
+    </Stack>
   )
 }
 
@@ -897,20 +1022,39 @@ function setupRemaining(snap: BridgeSnapshot): number {
   return buildSetupChecklist(snap).filter((step) => !step.done).length
 }
 
-/** Open on top while setup is incomplete; once complete it collapses into the bottom fold. */
+/** The live six-step checklist and its one-time commands (使用说明 tab). Open while incomplete. */
 function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
   const steps = buildSetupChecklist(snap)
   const remaining = steps.filter((step) => !step.done).length
+  const open = wizardOpen(remaining)
   const mcpDone = steps.some((step) => step.id === 'mcp' && step.done)
   const webhookDone = snap.defaultWebhookConfigured
+  const needsSettings = steps.some((step) => (step.id === 'credentials' || step.id === 'owner') && !step.done)
   const setupInfo = snap.setup
-  return (
-    <Collapsible
-      key={remaining === 0 ? 'wizard-done' : 'wizard-open'}
-      title="接入向导"
-      description={remaining === 0 ? '全部完成，可以在飞书里聊了' : `还差 ${remaining} 项`}
-      defaultOpen={remaining > 0}
-    >
+  return sectionCard(
+    'card-wizard',
+    <Stack gap="xs">
+      <Row justify="between" align="center" wrap gap="xs">
+        <Row align="center" gap="xs">
+          <Heading level={2}>接入向导</Heading>
+          <Badge tone={remaining === 0 ? 'success' : 'warning'}>{remaining === 0 ? '全部完成' : `还差 ${remaining} 项`}</Badge>
+        </Row>
+        <Button
+          size="xs"
+          variant="ghost"
+          icon={open ? 'collapse' : 'expand'}
+          onPress={() => setWizardOpen(!open)}
+        >
+          {open ? '收起' : '展开'}
+        </Button>
+      </Row>
+      {remaining === 0 ? (
+        <Text size="xs" muted>
+          全部完成，可以在飞书里聊了
+        </Text>
+      ) : null}
+    </Stack>,
+    open ? (
       <Stack gap="sm">
         <List label="接入检查清单">
           {steps.map((step) => (
@@ -931,6 +1075,13 @@ function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode 
             </ListItem>
           ))}
         </List>
+        {needsSettings ? (
+          <Row gap="xs" wrap>
+            <Button size="xs" variant="outline" icon="settings" onPress={() => set(activeTabAtom, 'settings')}>
+              去「配置」填凭证 / 认主
+            </Button>
+          </Row>
+        ) : null}
         <Collapsible title="第 3 步：给 Bot 挂回传工具（一次性）" defaultOpen={!mcpDone}>
           <Stack gap="xs">
             <Text size="xs" muted>
@@ -1005,10 +1156,67 @@ function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode 
           </Stack>
         </Collapsible>
         <Text size="xs" muted>
-          一键创建者首次私聊会核对账号并认主。其他账号可在「Owner 认主」生成配对码，再发送 /pair。
+          一键创建者首次私聊会核对账号并认主。其他账号可在「配置 → Owner 认主」生成配对码，再发送 /pair。
         </Text>
       </Stack>
-    </Collapsible>
+    ) : null
+  )
+}
+
+/** A Bot name inside Markdown inline code (a backtick would close it). */
+function mdName(name: string): string {
+  return `\`${name.replace(/`/g, '')}\``
+}
+
+function commandGuideMarkdown(snap: BridgeSnapshot): string {
+  const others = snap.routes.filter((route) => !route.isDefault).slice(0, 2)
+  const examples = others.length > 0 ? `，如 ${others.map((r) => mdName(`/${r.name} …`)).join('、')}` : ''
+  return [
+    '**私聊**',
+    `- 直接发消息：交给默认 Bot ${mdName(snap.targetBot)}`,
+    `- \`/<Bot名> <需求>\`：交给其他已配置的 Bot${examples}`,
+    '',
+    '**白名单群**',
+    '- `@机器人 <需求>`：交给默认 Bot；该群配了独立 Webhook 时交给该群的自动化',
+    '- `@机器人 /<Bot名> <需求>`：指定 Bot',
+    `- 开启「Owner 免 @」后（当前${snap.allowGroupPrefixWithoutMention ? '已开启' : '未开启'}），Owner 发 \`/<Bot名> <需求>\` 可省略 \`@机器人\`；在 Bot 开的话题里，Owner 可直接回复`,
+    '',
+    '**认主**',
+    '- 私聊机器人发 `/pair <6位配对码>`（配对码在「配置 → Owner 认主」生成，10 分钟内有效）',
+    '- 一键创建者第一次私聊机器人时自动核对账号并认主',
+    '',
+    '**路由编辑**',
+    '- 在「概览 → 多 Bot 路由」点选一行即可编辑、设为默认或删除；「添加 Bot」新增一个 `/<Bot名>`',
+    '- 状态：`✓ 已验证` 收到过经当前地址送达的回复；`○ 待验证` 地址有效但还没有送达记录；`⚠ 地址无效` 不是 HTTP(S)；`— 未配置` 没填地址',
+    '- Orca 设置里 `botRoutes` 每行 `Bot名=地址`；`allowedChatIds` 每行 `oc_xxx`（用默认 webhook）或 `oc_xxx = https://…`（该群发给默认 Bot 的消息走这个 webhook，每个群一个自动化），`/<Bot名>` 仍走 botRoutes'
+  ].join('\n')
+}
+
+const GROUP_REFERENCE_MARKDOWN = [
+  '**群内回复 vs 私密回复到 Owner 私聊**',
+  '- 群内回复（默认）：进度和结果回在群里或话题里，完成时加表情。',
+  '- 私密回复：群聊请求的进度和结果只发到 Owner 私聊，卡片附「回到来源群聊」按钮；群内不加表情，`notify`、`ask`、`open_thread` 和 `item_card` 均不可向群聊或话题写入。',
+  '',
+  '**最近群聊上下文与引用**',
+  '- Owner 在白名单群（或话题）里触发 Bot 时，插件现拉触发消息之前最近 N 条群聊（不含触发消息本身，不限时间；在话题里只拉这个话题），作为 `[Recent group chat]` 参考区块附在请求里；Bot 不够时可用 `lark_bridge_chat_history` 往前翻。',
+  '- 每条最多 500 字、整块最多 8000 字（超出先丢最老的）；引用消息与合并转发合计最多 6000 字。读不到时只附一行说明，不耽误派发。',
+  '- 群聊内容只在派发时使用，不缓存、不落盘。条数为 0 表示关闭；按群设置每行 `oc_xxx = 条数`，全局关闭时写了条数的群仍会附上。',
+  '- 群聊「引用消息」上下文同样依赖 `im:message.group_msg`：仅开通 @ 消息权限时，引用内容降级为一行提示；私聊引用与合并转发不受影响。',
+  '',
+  '**飞书权限与回调**',
+  '- `im:message.group_msg`（敏感权限，接收群内全部消息）：Owner 免 @、话题粘性（在 Bot 开的话题里直接回复）、最近群聊上下文与群聊引用都需要它；非 Owner 未 @ 的消息一律静默忽略。',
+  '- `im:chat:readonly`：读取群名和发言人名字，读不到时显示 User N。',
+  '- `card.action.trigger`：在开发者后台「事件与回调」里用长连接接收回调，事项卡和决策卡的按钮才会生效。',
+  '- 改完权限或回调后要在「版本管理与发布」发布新版本（企业可能还要管理员审核），再点「重连」。「配置 → 群聊与话题事项 → 生成补配置链接」可一次补齐。'
+].join('\n')
+
+function renderGuideTab(snap: BridgeSnapshot, busy: string | null): OrcaNode {
+  return (
+    <Stack gap="sm">
+      {sectionCard('card-commands', sectionHeader('命令速查与路由规则'), <Markdown content={commandGuideMarkdown(snap)} />)}
+      {renderSetupWizard(snap, busy)}
+      {sectionCard('card-group-reference', sectionHeader('群聊模式、上下文与权限说明'), <Markdown content={GROUP_REFERENCE_MARKDOWN} />)}
+    </Stack>
   )
 }
 
@@ -1031,64 +1239,126 @@ function selfCheckHealth(selfCheck: SelfCheckSnapshot | undefined): { value: str
   if (!selfCheck) return { value: '未自检', tone: 'neutral' }
   switch (selfCheck.state) {
     case 'confirmed':
-      return { value: `✓ ${((selfCheck.latencyMs ?? 0) / 1000).toFixed(1)} s`, tone: 'success' }
+      return { value: `已确认 · ${((selfCheck.latencyMs ?? 0) / 1000).toFixed(1)} s`, tone: 'success' }
     case 'sent':
-      return { value: '已发出，等你在飞书点「我收到了」', tone: 'accent' }
+      return { value: '等待私聊点击', tone: 'accent' }
     case 'failed':
       return { value: `发送失败${selfCheck.error ? `：${selfCheck.error}` : ''}`, tone: 'danger' }
   }
 }
 
-/** Top fold: one muted box answering "does it work right now?". */
-function renderHealthBar(snap: BridgeSnapshot, busy: string | null): OrcaNode {
-  const conn = snap.connection
-  const link = connectionHealth(conn.state)
-  const selfCheck = selfCheckHealth(snap.selfCheck)
-  const items: KeyValueItem[] = [
-    { label: '飞书长连接', value: link.value, tone: link.tone },
-    { label: '本地回环', value: conn.callbackUrl ? '● 就绪' : '未启动', tone: conn.callbackUrl ? 'success' : 'neutral' },
-    {
-      label: '默认 Bot',
-      value: snap.defaultWebhookConfigured ? snap.targetBot : `${snap.targetBot} · 未配 Webhook`,
-      tone: snap.defaultWebhookConfigured ? 'accent' : 'warning'
-    },
-    {
-      label: 'Bot 回复验证',
-      value: snap.dmProbeVerified ? '✓ 已验证' : '待验证（私聊发「测试」）',
-      tone: snap.dmProbeVerified ? 'success' : 'warning'
-    },
-    { label: '私聊自检', value: selfCheck.value, tone: selfCheck.tone }
-  ]
-  const confirmedAt = snap.selfCheck?.state === 'confirmed' ? snap.selfCheck.confirmedAt : undefined
-  const verifiedAt = snap.dmProbeVerified && snap.dmProbeVerifiedAt ? Date.parse(snap.dmProbeVerifiedAt) : undefined
+/** Route status as one honest label; the default row and the 默认 Bot tile share it. */
+function routeVerification(route: Pick<BotRouteSummary, 'webhookConfigured' | 'webhookInvalid' | 'verifiedAt'>): {
+  label: string
+  tone: Tone
+  at?: number
+} {
+  if (!route.webhookConfigured) return { label: '— 未配置', tone: 'warning' }
+  if (route.webhookInvalid) return { label: '⚠ 地址无效', tone: 'danger' }
+  const at = route.verifiedAt ? Date.parse(route.verifiedAt) : NaN
+  if (Number.isFinite(at)) return { label: '✓ 已验证', tone: 'success', at }
+  return { label: '○ 待验证', tone: 'neutral' }
+}
+
+function routeStatus(route: BotRouteSummary): string {
+  return routeVerification(route).label
+}
+
+function statusTile(key: string, label: string, body: OrcaNode): OrcaNode {
   return (
-    <Box background="muted" padding="sm" radius="md" gap="xs">
-      <KeyValue label="健康状态" items={items} />
-      {confirmedAt || verifiedAt ? (
-        <Text size="xs" muted>
-          {confirmedAt ? <>私聊自检 <RelativeTime at={confirmedAt} /></> : null}
-          {confirmedAt && verifiedAt ? ' · ' : null}
-          {verifiedAt ? <>Bot 回复验证 <RelativeTime at={verifiedAt} /></> : null}
-        </Text>
-      ) : null}
-      {conn.error ? (
-        <Callout tone="danger" icon="error" title="连接异常">
-          <Text size="xs">{conn.error}</Text>
-        </Callout>
-      ) : null}
-      <Row gap="xs" wrap>
-        <Button size="sm" variant="outline" icon="bot" disabled={busy !== null} onPress={() => void handleProbeDm()}>
-          发一张自检卡到我的私聊
-        </Button>
-      </Row>
+    <Box key={key} border background="card" radius="md" padding="sm" gap="xs">
+      <Text size="xs" muted>
+        {label}
+      </Text>
+      {body}
     </Box>
   )
 }
 
-function routeStatus(route: BotRouteSummary): string {
-  if (!route.webhookConfigured) return '— 未配置'
-  if (route.webhookInvalid) return '⚠ 地址无效'
-  return route.verifiedAt ? '✓ 已验证' : '⚠ 未打通'
+/** 概览 status grid: link, default Bot (same evidence as the route table's ★ row), card self-check, requests. */
+function renderStatusTiles(snap: BridgeSnapshot, busy: string | null): OrcaNode {
+  const conn = snap.connection
+  const link = connectionHealth(conn.state)
+  const selfCheck = selfCheckHealth(snap.selfCheck)
+  const confirmedAt = snap.selfCheck?.state === 'confirmed' ? snap.selfCheck.confirmedAt : undefined
+  const defaultRoute = snap.routes.find((route) => route.isDefault)
+  const verification = routeVerification(
+    defaultRoute ?? { webhookConfigured: snap.defaultWebhookConfigured, verifiedAt: snap.dmProbeVerifiedAt }
+  )
+  const latest = snap.recentRequests[0]
+  return (
+    <Grid minItemWidth="sm" gap="xs">
+      {statusTile(
+        'tile-connection',
+        '连接状态',
+        <Stack gap="none">
+          <Text weight="semibold" tone={link.tone}>
+            {link.value}
+          </Text>
+          <Text size="xs" muted>
+            {conn.callbackUrl ? '本地回环就绪' : '回环未就绪'}
+          </Text>
+        </Stack>
+      )}
+      {statusTile(
+        'tile-default-bot',
+        '默认 Bot',
+        <Stack gap="none">
+          <Text weight="semibold" truncate>
+            {snap.targetBot}
+          </Text>
+          <Text size="xs" tone={verification.tone === 'neutral' ? undefined : verification.tone} muted={verification.tone === 'neutral' || undefined}>
+            {verification.label === '— 未配置' ? '未配 Webhook' : verification.label}
+            {verification.at !== undefined ? <> · <RelativeTime at={verification.at} /></> : null}
+          </Text>
+          {verification.label === '○ 待验证' ? (
+            <Text size="xs" muted>
+              私聊发「测试」验证
+            </Text>
+          ) : null}
+        </Stack>
+      )}
+      {statusTile(
+        'tile-self-check',
+        '飞书卡片自检',
+        <Stack gap="xs">
+          <Text size="sm" weight="semibold" tone={selfCheck.tone}>
+            {selfCheck.value}
+            {confirmedAt ? <> · <RelativeTime at={confirmedAt} muted /></> : null}
+          </Text>
+          <Row>
+            <Button
+              size="xs"
+              variant="outline"
+              icon="bot"
+              tooltip="向已认主的飞书私聊发送交互自检卡，验证飞书消息与按钮回调链路"
+              disabled={busy !== null}
+              onPress={() => void handleProbeDm()}
+            >
+              发自检卡
+            </Button>
+          </Row>
+        </Stack>
+      )}
+      {statusTile(
+        'tile-requests',
+        '请求概览',
+        <Stack gap="none">
+          <Text weight="semibold">
+            {`共 ${snap.stats.totalRequests} 条`}
+            {snap.stats.inFlight > 0 ? (
+              <Text tone="accent">{` · 进行中 ${snap.stats.inFlight}`}</Text>
+            ) : snap.stats.notifications > 0 ? (
+              <Text muted>{` · 主动推送 ${snap.stats.notifications}`}</Text>
+            ) : null}
+          </Text>
+          <Text size="xs" muted>
+            {latest ? <>最近 <RelativeTime at={latest.createdAt} /></> : '暂无记录'}
+          </Text>
+        </Stack>
+      )}
+    </Grid>
+  )
 }
 
 const ROUTE_COLUMNS = [
@@ -1118,7 +1388,7 @@ function routeRows(snap: BridgeSnapshot): TableRow[] {
         bot: `${group.name || group.chatId} → ${snap.targetBot}`,
         webhook: group.webhookUrlPreview ?? '已配置',
         source: `群 ${group.chatId} 独立`,
-        status: group.verifiedAt ? '✓ 已验证' : '—'
+        status: group.webhookInvalid ? '⚠ 地址无效' : group.verifiedAt ? '✓ 已验证' : '○ 待验证'
       }
     })
   }
@@ -1130,6 +1400,31 @@ function findRoute(snap: BridgeSnapshot, name: string): BotRouteSummary | undefi
   return snap.routes.find((route) => route.name.toLowerCase() === target)
 }
 
+/** The editor's status line: same order as the table (`routeVerification`), plus the time. */
+function renderRouteVerification(route: BotRouteSummary): OrcaNode {
+  const status = routeVerification(route)
+  if (!route.webhookConfigured) return null
+  if (route.webhookInvalid) {
+    return (
+      <Text size="xs" tone="danger">
+        ⚠ 地址无效：不是 HTTP(S) 地址，派发会失败
+      </Text>
+    )
+  }
+  if (status.at !== undefined) {
+    return (
+      <Text size="xs" tone="success">
+        ✓ 已验证 · 最近一次回复送达 <RelativeTime at={status.at} />
+      </Text>
+    )
+  }
+  return (
+    <Text size="xs" muted>
+      ○ 待验证：还没有经这个地址送达的 Bot 回复
+    </Text>
+  )
+}
+
 function renderRouteEditor(snap: BridgeSnapshot, editor: RouteEditor, busy: string | null): OrcaNode {
   const route = editor.mode === 'edit' ? findRoute(snap, editor.name) : undefined
   if (editor.mode === 'edit' && !route) return null
@@ -1137,10 +1432,13 @@ function renderRouteEditor(snap: BridgeSnapshot, editor: RouteEditor, busy: stri
   const armed = read(deleteArmedAtom)
   const deleteArmed = Boolean(route && armed && armed.name === route.name)
   return (
-    <Box border radius="md" padding="sm" gap="xs">
-      <Text size="sm" weight="semibold">
-        {route ? `编辑 ${route.name}${route.isDefault ? '（默认 Bot）' : ''}` : '添加 Bot'}
-      </Text>
+    <Box border background="muted" radius="md" padding="sm" gap="sm">
+      <Stack gap="none">
+        <Text size="sm" weight="semibold">
+          {route ? `编辑 ${route.name}${route.isDefault ? '（默认 Bot）' : ''}` : '添加 Bot'}
+        </Text>
+        {route ? renderRouteVerification(route) : null}
+      </Stack>
       <Field
         label="Bot 名"
         description={route ? `来源：${route.provenance}` : '飞书里用 /<Bot名> 指定它，不能有空格'}
@@ -1214,14 +1512,43 @@ function renderRouteEditor(snap: BridgeSnapshot, editor: RouteEditor, busy: stri
   )
 }
 
-/** Middle fold: every effective route (with provenance and status), its diagnostics and editor. */
-function renderRoutesZone(snap: BridgeSnapshot, busy: string | null): OrcaNode {
+/** 概览 route card: every effective route (provenance + honest status), diagnostics and the editor. */
+function renderRoutesCard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
   const editor = read(routeEditorAtom)
   const selectedRoute = editor?.mode === 'edit' ? findRoute(snap, editor.name) : undefined
   const issues = snap.routeIssues ?? []
-  return (
+  return sectionCard(
+    'card-routes',
+    <Row justify="between" align="center" wrap gap="xs">
+      <Row align="center" gap="xs">
+        <Heading level={2}>多 Bot 路由</Heading>
+        <Badge tone="neutral">{snap.routes.length}</Badge>
+      </Row>
+      <Row align="center" gap="xs">
+        <Button size="xs" variant="ghost" icon="book" onPress={() => openGuide(false)}>
+          命令速查
+        </Button>
+        <Button size="sm" variant="outline" icon="add" disabled={busy !== null} onPress={() => startAddRoute()}>
+          添加 Bot
+        </Button>
+      </Row>
+    </Row>,
     <Stack gap="sm">
-      <Heading level={3}>多 Bot 路由</Heading>
+      {issues.length > 0 ? (
+        <Callout tone="warning" icon="warning" title={`botRoutes 有 ${issues.length} 行需要处理`}>
+          <Stack gap="xs">
+            {issues.map((issue, index) => (
+              // One compact JSON line can carry several issues of the same kind: keys need the index.
+              <Text key={`${issue.line}-${issue.kind}-${index}`} size="xs">
+                第 {issue.line} 行 <Code>{issue.preview}</Code>：{issue.reason}
+              </Text>
+            ))}
+            <Text size="xs" muted>
+              在这里保存、设为默认或删除 Bot 时，botRoutes 会按每行 Bot名=地址 写回；没生效的行改成「# 无效（原因）：原文」注释留在设置里，不会被删掉。
+            </Text>
+          </Stack>
+        </Callout>
+      ) : null}
       <Table
         label="Bot 路由"
         columns={ROUTE_COLUMNS}
@@ -1235,31 +1562,285 @@ function renderRoutesZone(snap: BridgeSnapshot, busy: string | null): OrcaNode {
           selectRoute(key?.startsWith('route:') ? key.slice('route:'.length) : undefined)
         }}
       />
-      {issues.length > 0 ? (
-        <Callout tone="warning" icon="warning" title={`botRoutes 有 ${issues.length} 行需要处理`}>
-          <Stack gap="xs">
-            {issues.map((issue) => (
-              <Text key={`${issue.line}-${issue.kind}`} size="xs">
-                第 {issue.line} 行 <Code>{issue.preview}</Code>：{issue.reason}
-              </Text>
-            ))}
+      {editor ? renderRouteEditor(snap, editor, busy) : null}
+    </Stack>
+  )
+}
+
+function renderOverviewTab(snap: BridgeSnapshot, busy: string | null): OrcaNode {
+  return (
+    <Stack gap="sm">
+      {renderStatusTiles(snap, busy)}
+      {renderRoutesCard(snap, busy)}
+    </Stack>
+  )
+}
+
+function ownerStatus(snap: BridgeSnapshot): { text: string; tone: Tone } {
+  const owner = snap.ownerPairing
+  if (owner.ownerOpenId) return { text: '已配对', tone: 'success' }
+  if (owner.pendingCode) return { text: `配对码 ${owner.pendingCode.code} 待使用`, tone: 'accent' }
+  if (owner.expectedOwnerOpenId) return { text: '等创建者第一次私聊', tone: 'accent' }
+  return { text: '未配对', tone: 'warning' }
+}
+
+function renderCredentialsCard(snap: BridgeSnapshot, busy: string | null, oneClickOnTop: boolean): OrcaNode {
+  const conn = snap.connection
+  const appIdSummary = snap.appId ? `${snap.appId.slice(0, 7)}…` : '未填 App ID'
+  return sectionCard(
+    'card-credentials',
+    sectionHeader(
+      '飞书凭证与基础配置',
+      <Text size="xs" muted>
+        {`${appIdSummary} · Secret ${snap.hasAppSecret ? '已存' : '未存'} · 超时 ${snap.requestTimeoutSec}s`}
+      </Text>
+    ),
+    <Stack gap="sm">
+      <Row justify="between" align="center">
+        <Text size="sm" muted>
+          App Secret
+        </Text>
+        <Badge tone={snap.hasAppSecret ? 'success' : 'warning'}>
+          {snap.hasAppSecret ? 'Saved in Keyring' : 'Missing'}
+        </Badge>
+      </Row>
+      <Input
+        label="Feishu App Secret"
+        type="password"
+        placeholder="输入自建应用 App Secret（保存后自动清空输入框）"
+        value={read(secretDraftAtom)}
+        onChange={(val) => set(secretDraftAtom, val)}
+        onSubmit={() => void handleSaveSecret()}
+      />
+      <Row gap="xs">
+        <Button size="sm" disabled={busy !== null} onPress={() => void handleSaveSecret()}>
+          保存 Secret
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          tone="danger"
+          disabled={busy !== null || !snap.hasAppSecret}
+          onPress={() => void handleClearSecret()}
+        >
+          清除 Secret
+        </Button>
+      </Row>
+      <Separator />
+      <Input
+        label="Feishu App ID"
+        placeholder="cli_xxxxxxxxxxxx"
+        value={read(appIdDraftAtom)}
+        onChange={(val) => set(appIdDraftAtom, val)}
+      />
+      <Input
+        label="Target Orca Bot"
+        placeholder="MyBot"
+        value={read(targetBotDraftAtom)}
+        onChange={(val) => set(targetBotDraftAtom, val)}
+      />
+      <Input
+        label="Orca Bot Webhook URL"
+        type="password"
+        placeholder={
+          snap.defaultRouteOverriddenByBotRoutes
+            ? '同名 botRoutes 当前优先，留空保持不变'
+            : snap.defaultWebhookConfigured
+              ? `已配置（${snap.webhookUrlPreview}），留空保持不变`
+              : '粘贴 Bot 自动化卡片 Copy URL'
+        }
+        value={read(webhookDraftAtom)}
+        onChange={(val) => set(webhookDraftAtom, val)}
+      />
+      <Input
+        label="Request Timeout (s)"
+        placeholder="600"
+        value={read(timeoutDraftAtom)}
+        onChange={(val) => set(timeoutDraftAtom, val)}
+      />
+      <Text size="xs" muted>
+        5–3600 秒，默认 600；只对新请求生效。
+      </Text>
+      <Row gap="xs">
+        <Button size="sm" variant="outline" disabled={busy !== null} onPress={() => void handleSaveQuickConfig()}>
+          保存基础配置
+        </Button>
+      </Row>
+      <Separator />
+      <Row justify="between" align="center">
+        <Text size="sm" muted>
+          传输模式 / 回调服务
+        </Text>
+        <Text size="xs" muted>
+          {conn.transportKind} · {conn.callbackUrl ? 'Loopback Ready' : 'Idle'}
+        </Text>
+      </Row>
+      {conn.lastEventAt ? (
+        <Row justify="between" align="center">
+          <Text size="sm" muted>
+            最近入站事件
+          </Text>
+          <RelativeTime at={conn.lastEventAt} muted />
+        </Row>
+      ) : null}
+      {!oneClickOnTop ? (
+        <Stack gap="sm">
+          <Separator />
+          {renderOneClickCard(snap, busy, false)}
+        </Stack>
+      ) : null}
+    </Stack>
+  )
+}
+
+function renderOwnerCard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
+  const owner = snap.ownerPairing
+  const pendingCode = owner.pendingCode
+  const expectedOwner = !owner.ownerOpenId ? owner.expectedOwnerOpenId : undefined
+  const status = ownerStatus(snap)
+  return sectionCard(
+    'card-owner',
+    sectionHeader('Owner 认主', <Badge tone={status.tone}>{status.text}</Badge>),
+    <Stack gap="sm">
+      {expectedOwner ? (
+        <Text size="xs" muted>
+          一键创建者 open_id：<Code>{expectedOwner}</Code>。只有该账号第一次私聊机器人时才会自动认主，此前不算已认主。
+        </Text>
+      ) : null}
+      {expectedOwner && owner.expectedOwnerMismatchAt ? (
+        <Callout tone="warning" icon="warning" title="私聊账号与一键创建者不一致">
+          <Text size="xs">
+            <RelativeTime at={owner.expectedOwnerMismatchAt} /> 有其他飞书账号私聊了机器人，已保持未认主。如需绑定该账号，请点「生成配对码」，再在私聊里发送 /pair 配对码。
+          </Text>
+        </Callout>
+      ) : null}
+      {owner.ownerOpenId ? (
+        <Stack gap="xs">
+          <Text size="xs" muted>
+            Owner open_id（已脱敏）: <Code>{owner.ownerOpenId}</Code>
+          </Text>
+          {owner.pairedAt ? (
             <Text size="xs" muted>
-              在这里保存、设为默认或删除 Bot 时，botRoutes 会按每行 Bot名=地址 写回；没生效的行改成「# 无效（原因）：原文」注释留在设置里，不会被删掉。
+              配对时间：<RelativeTime at={owner.pairedAt} muted />
+            </Text>
+          ) : null}
+        </Stack>
+      ) : null}
+      {pendingCode ? (
+        <Callout tone="accent" icon="bot" title="当前 6 位配对码">
+          <Stack gap="xs">
+            <Text size="sm" weight="semibold">
+              <Code>{pendingCode.code}</Code>
+            </Text>
+            <Text size="xs" muted>
+              私聊机器人发送 <Code>{`/pair ${pendingCode.code}`}</Code>（剩余尝试{' '}
+              {pendingCode.maxAttempts - pendingCode.attempts} 次，过期时间{' '}
+              <RelativeTime at={pendingCode.expiresAt} />）
             </Text>
           </Stack>
         </Callout>
       ) : null}
-      {editor ? renderRouteEditor(snap, editor, busy) : null}
-      <Row gap="xs" wrap>
-        <Button size="sm" variant="outline" icon="add" disabled={busy !== null} onPress={() => startAddRoute()}>
-          + 添加 Bot
+      <Row gap="xs">
+        <Button size="sm" variant="solid" disabled={busy !== null} onPress={() => void handleGeneratePairingCode()}>
+          生成配对码
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          tone="danger"
+          disabled={busy !== null || (!owner.ownerOpenId && !pendingCode && !expectedOwner)}
+          onPress={() => void handleRevokePairing()}
+        >
+          解除绑定
         </Button>
       </Row>
+    </Stack>
+  )
+}
+
+function renderSettingsTab(snap: BridgeSnapshot, busy: string | null, oneClickOnTop: boolean): OrcaNode {
+  return (
+    <Stack gap="sm">
+      {renderCredentialsCard(snap, busy, oneClickOnTop)}
+      {renderOwnerCard(snap, busy)}
+      {renderGroupsCard(snap, busy)}
+    </Stack>
+  )
+}
+
+const RECENT_REQUESTS_SHOWN = 12
+
+function metricTile(key: string, label: string, value: number, tone?: Tone): OrcaNode {
+  return (
+    <Box key={key} border background="card" radius="md" padding="sm" gap="none">
       <Text size="xs" muted>
-        选中一行即可编辑。私聊默认交给 {snap.targetBot}，发 <Code>{'/<Bot名> <需求>'}</Code> 指定 Bot；白名单群里 Owner 发{' '}
-        <Code>{'@机器人 <需求>'}</Code>（群配了独立 webhook 时交给该群的自动化），<Code>{'@机器人 /<Bot名> <需求>'}</Code> 指定 Bot
-        {snap.allowGroupPrefixWithoutMention ? '（Owner 可省略 @机器人）' : ''}。
+        {label}
       </Text>
+      <Text weight="semibold" tone={tone}>
+        {value}
+      </Text>
+    </Box>
+  )
+}
+
+function renderRequestsTab(snap: BridgeSnapshot): OrcaNode {
+  const stats = snap.stats
+  const shown = Math.min(snap.recentRequests.length, RECENT_REQUESTS_SHOWN)
+  return (
+    <Stack gap="sm">
+      <Grid minItemWidth="xs" gap="xs">
+        {metricTile('metric-total', '最近请求', stats.totalRequests)}
+        {metricTile('metric-inflight', '进行中', stats.inFlight, stats.inFlight > 0 ? 'accent' : undefined)}
+        {metricTile('metric-notify', '主动推送', stats.notifications)}
+        {metricTile('metric-deduped', '已去重', stats.dedupedMessages)}
+      </Grid>
+      {sectionCard(
+        'card-requests',
+        sectionHeader(
+          '最近记录',
+          <Text size="xs" muted>
+            {`显示最新 ${shown} / ${snap.recentRequests.length} 条`}
+          </Text>
+        ),
+        snap.recentRequests.length === 0 ? (
+          <EmptyState
+            icon="activity"
+            title="暂无飞书请求"
+            description="完成配对并连上飞书长连接后，来自私聊或白名单群的请求（以及 Bot 通过 lark_bridge_notify 主动推送的消息）会显示在这里。"
+          />
+        ) : (
+          <List label="Recent Feishu requests">
+            {snap.recentRequests.slice(0, RECENT_REQUESTS_SHOWN).map((req) => (
+              <ListItem
+                key={req.requestId}
+                icon={req.chatType === 'p2p' ? 'bot' : 'agent'}
+                title={req.promptSummary}
+                description={req.deliveryError ?? req.errorMessage ?? req.answerPreview ?? req.requestId}
+              >
+                <Row gap="xs" align="center" justify="between">
+                  <Row gap="xs" align="center" wrap>
+                    <Badge tone={requestTone(req)}>{requestLabel(req)}</Badge>
+                    {deliveryPending(req) ? <Badge tone="warning">待送达</Badge> : null}
+                    {req.kind === 'notify' ? <Badge tone="accent">Notify</Badge> : null}
+                    {req.deliveredLate ? <Badge tone="warning">Late</Badge> : null}
+                    {req.cardAction ? <Badge tone="accent">按钮</Badge> : null}
+                    {req.replyMode === 'thread' || req.threadBound ? (
+                      <Badge tone="neutral">话题</Badge>
+                    ) : req.replyMode === 'inline' ? (
+                      <Badge tone="neutral">群内</Badge>
+                    ) : null}
+                    <Badge tone="accent">{req.targetBot}</Badge>
+                    <Badge tone="neutral">
+                      {req.chatType === 'p2p' ? 'DM' : req.repliedToOwnerDm ? 'Group → DM' : 'Group'}
+                    </Badge>
+                  </Row>
+                  <RelativeTime at={req.createdAt} muted />
+                </Row>
+              </ListItem>
+            ))}
+          </List>
+        )
+      )}
     </Stack>
   )
 }
@@ -1313,33 +1894,23 @@ export default function LarkBotPanel() {
   }
 
   const conn = snap.connection
-  const owner = snap.ownerPairing
-  const pendingCode = owner.pendingCode
-  const expectedOwner = !owner.ownerOpenId ? owner.expectedOwnerOpenId : undefined
+  const tab = read(activeTabAtom)
   const configured = Boolean(snap.appId && snap.hasAppSecret)
   // Keep one-click creation on top while setting up or while it has something to show.
   const oneClickOnTop =
     !configured || snap.registration.state === 'waiting' || registrationResultVisible(snap.registration)
-
   const remaining = setupRemaining(snap)
-  const groupsCount = (snap.allowedGroups ?? snap.allowedChatIds).length
-  const appIdSummary = snap.appId ? `${snap.appId.slice(0, 7)}…` : '未填 App ID'
-  const ownerSummary = owner.ownerOpenId
-    ? '已配对'
-    : pendingCode
-      ? `配对码 ${pendingCode.code} 待使用`
-      : expectedOwner
-        ? '等创建者第一次私聊'
-        : '未配对'
 
   return (
-    <Stack gap="md">
-      <Row justify="between" align="center" wrap>
-        <Heading level={2}>Lark Bot</Heading>
-        <Row gap="xs" align="center">
+    <Stack gap="sm">
+      <Row key="header" justify="between" align="center" wrap gap="sm">
+        <Row align="center" gap="xs">
+          <Heading level={1}>Lark Bot</Heading>
           <Badge tone={connectionTone(conn.state)}>{connectionLabel(conn.state)}</Badge>
-          <Button size="xs" icon="refresh" disabled={busy !== null} onPress={() => void handleReconnect()}>
-            Reconnect
+        </Row>
+        <Row align="center" gap="xs">
+          <Button size="xs" variant="outline" icon="refresh" disabled={busy !== null} onPress={() => void handleReconnect()}>
+            重连
           </Button>
           <Button
             size="xs"
@@ -1348,319 +1919,51 @@ export default function LarkBotPanel() {
             disabled={busy !== null || conn.state === 'offline' || conn.state === 'unconfigured'}
             onPress={() => void handleDisconnect()}
           >
-            Disconnect
+            断开
           </Button>
         </Row>
       </Row>
 
       {notice ? (
-        <Callout tone={notice.tone} icon={notice.tone === 'danger' ? 'error' : 'info'}>
+        <Callout key="notice" tone={notice.tone} icon={notice.tone === 'danger' ? 'error' : 'info'}>
           <Text size="sm">{notice.text}</Text>
         </Callout>
       ) : null}
 
-      {renderHealthBar(snap, busy)}
+      {conn.error ? (
+        <Callout key="connection-error" tone="danger" icon="error" title="连接异常">
+          <Text size="xs">{conn.error}</Text>
+        </Callout>
+      ) : null}
 
-      {oneClickOnTop ? renderOneClickCard(snap, busy) : null}
-
-      {remaining > 0 ? renderSetupWizard(snap, busy) : null}
-
-      {renderRoutesZone(snap, busy)}
-
-      <Collapsible
-        key="credentials"
-        title="飞书凭证与基础配置"
-        description={`${appIdSummary} · Secret ${snap.hasAppSecret ? '已存' : '未存'} · 超时 ${snap.requestTimeoutSec}s`}
-      >
-        <Stack gap="sm">
-          <Row justify="between" align="center">
-            <Text size="sm" muted>
-              App Secret
-            </Text>
-            <Badge tone={snap.hasAppSecret ? 'success' : 'warning'}>
-              {snap.hasAppSecret ? 'Saved in Keyring' : 'Missing'}
-            </Badge>
-          </Row>
-          <Input
-            label="Feishu App Secret"
-            type="password"
-            placeholder="输入自建应用 App Secret（保存后自动清空输入框）"
-            value={read(secretDraftAtom)}
-            onChange={(val) => set(secretDraftAtom, val)}
-            onSubmit={() => void handleSaveSecret()}
-          />
-          <Row gap="xs">
-            <Button
-              size="sm"
-              disabled={busy !== null}
-              onPress={() => void handleSaveSecret()}
-            >
-              保存 Secret
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              tone="danger"
-              disabled={busy !== null || !snap.hasAppSecret}
-              onPress={() => void handleClearSecret()}
-            >
-              清除 Secret
+      {remaining > 0 && tab !== 'guide' ? (
+        <Callout key="setup-banner" tone="warning" icon="warning" title="尚未完成接入">
+          <Row justify="between" align="center" wrap gap="xs">
+            <Text size="sm">{`还差 ${remaining} 项配置`}</Text>
+            <Button size="xs" variant="outline" icon="book" onPress={() => openGuide(true)}>
+              打开接入向导
             </Button>
           </Row>
+        </Callout>
+      ) : null}
 
-          <Input
-            label="Feishu App ID"
-            placeholder="cli_xxxxxxxxxxxx"
-            value={read(appIdDraftAtom)}
-            onChange={(val) => set(appIdDraftAtom, val)}
-          />
-          <Input
-            label="Target Orca Bot"
-            placeholder="MyBot"
-            value={read(targetBotDraftAtom)}
-            onChange={(val) => set(targetBotDraftAtom, val)}
-          />
-          <Input
-            label="Orca Bot Webhook URL"
-            type="password"
-            placeholder={
-              snap.defaultRouteOverriddenByBotRoutes
-                ? '同名 botRoutes 当前优先，留空保持不变'
-                : snap.defaultWebhookConfigured
-                  ? `已配置（${snap.webhookUrlPreview}），留空保持不变`
-                  : '粘贴 Bot 自动化卡片 Copy URL'
-            }
-            value={read(webhookDraftAtom)}
-            onChange={(val) => set(webhookDraftAtom, val)}
-          />
-          <Input
-            label="Request Timeout (s)"
-            placeholder="600"
-            value={read(timeoutDraftAtom)}
-            onChange={(val) => set(timeoutDraftAtom, val)}
-          />
-          <Text size="xs" muted>
-            Bot 未回调时超过该秒数即标记超时并更新飞书卡片（5–3600，默认 600 秒 = 10 分钟；仅对新请求生效）。
-          </Text>
-          <Row gap="xs">
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={busy !== null}
-              onPress={() => void handleSaveQuickConfig()}
-            >
-              保存基础配置
-            </Button>
-          </Row>
-          <Row justify="between" align="center">
-            <Text size="sm" muted>
-              传输模式 / 回调服务
-            </Text>
-            <Text size="xs" muted>
-              {conn.transportKind} · {conn.callbackUrl ? 'Loopback Ready' : 'Idle'}
-            </Text>
-          </Row>
-          {conn.lastEventAt ? (
-            <Row justify="between" align="center">
-              <Text size="sm" muted>
-                最近入站事件
-              </Text>
-              <RelativeTime at={conn.lastEventAt} muted />
-            </Row>
-          ) : null}
-          {!oneClickOnTop ? renderOneClickCard(snap, busy) : null}
-        </Stack>
-      </Collapsible>
+      {oneClickOnTop ? renderOneClickCard(snap, busy, true) : null}
 
-      <Collapsible
-        key="groups"
-        title="群聊与话题事项"
-        description={`${groupsCount} 个白名单群 · 免@ ${snap.allowGroupPrefixWithoutMention ? '开' : '关'} · ${
-          snap.groupReplyMode === 'owner-dm' ? '私密回复' : '群内回复'
-        } · 上下文 ${snap.groupRecentContextMessages} 条`}
-      >
-        <Stack gap="md">
-            <Stack gap="sm">
-              <Switch
-                label="Owner 免 @机器人 直接 /<BotName> 触发"
-                checked={snap.allowGroupPrefixWithoutMention}
-                disabled={busy !== null}
-                onChange={(checked) =>
-                  void handleGroupSetting(
-                    { allowGroupPrefixWithoutMention: checked },
-                    checked ? '已开启：白名单群内 Owner 可直接发送 /<BotName> 触发。' : '已关闭：白名单群需 @机器人 触发。'
-                  )
-                }
-              />
-              <Text size="xs" muted>
-                需飞书敏感权限 <Code>im:message.group_msg</Code>（接收群内全部消息）；非 Owner 未 @ 的消息一律静默忽略。
-              </Text>
-              <Select
-                label="群聊回复方式"
-                value={snap.groupReplyMode}
-                disabled={busy !== null}
-                options={[
-                  { value: 'in-place', label: '群内回复（默认）' },
-                  { value: 'owner-dm', label: '私密回复到 Owner 私聊' }
-                ]}
-                onChange={(value) => {
-                  if (!isGroupReplyMode(value) || value === snap.groupReplyMode) return
-                  void handleGroupSetting(
-                    { groupReplyMode: value },
-                    value === 'owner-dm' ? '群聊请求的进度与结果将私信给 Owner。' : '群聊请求将在群内回复。'
-                  )
-                }}
-              />
-              <Text size="xs" muted>
-                私密模式下，群聊请求的进度和结果只发到 Owner 私聊，卡片附「回到来源群聊」按钮。群内不加表情，notify、ask、open_thread 和 item_card 均不可向群聊或话题写入。
-              </Text>
-              <Text size="xs" muted>
-                群聊「引用消息」上下文同样依赖 <Code>im:message.group_msg</Code>：仅开通 @ 消息权限时，引用内容降级为一行提示；私聊引用与合并转发不受影响。
-              </Text>
-              <Input
-                label="最近群聊上下文（条，0 表示关闭）"
-                placeholder="40"
-                value={read(recentDraftAtom)}
-                onChange={(val) => set(recentDraftAtom, val)}
-              />
-              <Textarea
-                label="按群设置（可选，每行 oc_xxx = 条数）"
-                placeholder={'oc_xxxx = 20\noc_yyyy = 0'}
-                rows={3}
-                value={read(recentOverridesDraftAtom) ?? ''}
-                disabled={busy !== null}
-                onChange={(val) => set(recentOverridesDraftAtom, val)}
-              />
-              <Row gap="xs">
-                <Button size="sm" variant="outline" disabled={busy !== null} onPress={() => void handleSaveRecentContext()}>
-                  保存最近群聊设置
-                </Button>
-              </Row>
-              <Text size="xs" muted>
-                Owner 在白名单群（或话题）里触发 Bot 时，插件现拉触发消息之前最近 N 条群聊（不含触发消息本身，不限时间；在话题里只拉这个话题），作为 <Code>[Recent group chat]</Code> 参考区块附在请求里，Bot 不够时可用 <Code>lark_bridge_chat_history</Code> 往前翻。每条最多 500 字、整块最多 8000 字（超出先丢最老的）；读不到时只附一行说明，不耽误派发。群聊内容不缓存、不落盘。需要 <Code>im:message.group_msg</Code>；发言人显示飞书名字需要 <Code>im:chat:readonly</Code>，读不到时显示 User N。
-              </Text>
-            </Stack>
-          {renderGroupsCard(snap, busy)}
-          {renderThreadsCard(snap)}
-        </Stack>
-      </Collapsible>
-
-      <Collapsible key="owner" title="Owner 认主" description={ownerSummary}>
-        <Stack gap="sm">
-          <Row justify="between" align="center">
-            <Text size="sm" muted>
-              Owner 绑定状态
-            </Text>
-            <Badge tone={owner.ownerOpenId ? 'success' : expectedOwner ? 'accent' : 'warning'}>
-              {owner.ownerOpenId ? 'Paired' : expectedOwner ? 'Awaiting First DM' : 'Unpaired'}
-            </Badge>
-          </Row>
-          {expectedOwner ? (
-            <Text size="xs" muted>
-              一键创建者 open_id：<Code>{expectedOwner}</Code>。只有该账号第一次私聊机器人时才会自动认主，此前不算已认主。
-            </Text>
-          ) : null}
-          {expectedOwner && owner.expectedOwnerMismatchAt ? (
-            <Callout tone="warning" icon="warning" title="私聊账号与一键创建者不一致">
-              <Text size="xs">
-                <RelativeTime at={owner.expectedOwnerMismatchAt} /> 有其他飞书账号私聊了机器人，已保持未认主。如需绑定该账号，请点「生成配对码」，再在私聊里发送 /pair 配对码。
-              </Text>
-            </Callout>
-          ) : null}
-          {owner.ownerOpenId ? (
-            <Stack gap="xs">
-              <Text size="xs" muted>
-                Owner open_id（已脱敏）: <Code>{owner.ownerOpenId}</Code>
-              </Text>
-              {owner.pairedAt ? (
-                <Text size="xs" muted>
-                  配对时间：<RelativeTime at={owner.pairedAt} muted />
-                </Text>
-              ) : null}
-            </Stack>
-          ) : null}
-          {pendingCode ? (
-            <Callout tone="accent" icon="bot" title="当前 6 位配对码">
-              <Stack gap="xs">
-                <Text size="sm" weight="semibold">
-                  <Code>{pendingCode.code}</Code>
-                </Text>
-                <Text size="xs" muted>
-                  私聊机器人发送 <Code>{`/pair ${pendingCode.code}`}</Code>（剩余尝试{' '}
-                  {pendingCode.maxAttempts - pendingCode.attempts} 次，过期时间{' '}
-                  <RelativeTime at={pendingCode.expiresAt} />）
-                </Text>
-              </Stack>
-            </Callout>
-          ) : null}
-          <Row gap="xs">
-            <Button
-              size="sm"
-              variant="solid"
-              disabled={busy !== null}
-              onPress={() => void handleGeneratePairingCode()}
-            >
-              生成配对码
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              tone="danger"
-              disabled={busy !== null || (!owner.ownerOpenId && !pendingCode && !expectedOwner)}
-              onPress={() => void handleRevokePairing()}
-            >
-              核销配对
-            </Button>
-          </Row>
-        </Stack>
-      </Collapsible>
-
-      {remaining === 0 ? renderSetupWizard(snap, busy) : null}
-
-      <Collapsible
-        key="requests"
-        title={`最近请求 (${snap.recentRequests.length})`}
-        description={`共 ${snap.stats.totalRequests} 条 · 进行中 ${snap.stats.inFlight} · 主动推送 ${snap.stats.notifications} 条 · 已去重消息 ${snap.stats.dedupedMessages} 条`}
-      >
-        {snap.recentRequests.length === 0 ? (
-          <EmptyState
-            icon="activity"
-            title="暂无飞书请求"
-            description="完成配对并连上飞书长连接后，来自私聊或白名单群的请求（以及 Bot 通过 lark_bridge_notify 主动推送的消息）会显示在这里。"
-          />
-        ) : (
-          <List label="Recent Feishu requests">
-            {snap.recentRequests.slice(0, 12).map((req) => (
-              <ListItem
-                key={req.requestId}
-                icon={req.chatType === 'p2p' ? 'bot' : 'agent'}
-                title={req.promptSummary}
-                description={req.deliveryError ?? req.errorMessage ?? req.answerPreview ?? req.requestId}
-              >
-                <Row gap="xs" align="center" justify="between">
-                  <Row gap="xs" align="center" wrap>
-                    <Badge tone={requestTone(req)}>{requestLabel(req)}</Badge>
-                    {deliveryPending(req) ? <Badge tone="warning">待送达</Badge> : null}
-                    {req.kind === 'notify' ? <Badge tone="accent">Notify</Badge> : null}
-                    {req.deliveredLate ? <Badge tone="warning">Late</Badge> : null}
-                    {req.cardAction ? <Badge tone="accent">按钮</Badge> : null}
-                    {req.replyMode === 'thread' || req.threadBound ? (
-                      <Badge tone="neutral">话题</Badge>
-                    ) : req.replyMode === 'inline' ? (
-                      <Badge tone="neutral">群内</Badge>
-                    ) : null}
-                    <Badge tone="accent">{req.targetBot}</Badge>
-                    <Badge tone="neutral">
-                      {req.chatType === 'p2p' ? 'DM' : req.repliedToOwnerDm ? 'Group → DM' : 'Group'}
-                    </Badge>
-                  </Row>
-                  <RelativeTime at={req.createdAt} muted />
-                </Row>
-              </ListItem>
-            ))}
-          </List>
-        )}
-      </Collapsible>
+      <Tabs key="tabs" label="Lark Bot" value={tab} onChange={(value) => set(activeTabAtom, isPanelTab(value) ? value : 'overview')}>
+        {/* Only the selected tab is built; drafts live in atoms, so switching never drops edits. */}
+        <Tab value="overview" label="概览" icon="gauge">
+          {tab === 'overview' ? renderOverviewTab(snap, busy) : null}
+        </Tab>
+        <Tab value="settings" label="配置" icon="settings">
+          {tab === 'settings' ? renderSettingsTab(snap, busy, oneClickOnTop) : null}
+        </Tab>
+        <Tab value="requests" label="请求" icon="activity">
+          {tab === 'requests' ? renderRequestsTab(snap) : null}
+        </Tab>
+        <Tab value="guide" label="使用说明" icon="book">
+          {tab === 'guide' ? renderGuideTab(snap, busy) : null}
+        </Tab>
+      </Tabs>
     </Stack>
   )
 }
