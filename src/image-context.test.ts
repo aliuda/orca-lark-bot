@@ -4,8 +4,10 @@
 // lark_bridge_read_file), voice / video / links / forwards in history, raw card text, member-name
 // permission hints, the shipped prompt, and the MCP plumbing.
 import { spawn } from 'node:child_process'
+import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { deflateSync } from 'node:zlib'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import { LocalCallbackServer, toMcpToolResult, type CallbackHandlers, type CallbackOutcome } from './bot/callback-server'
@@ -32,7 +34,7 @@ import {
 import { FeishuNodeSdkTransport } from './lark/node-sdk-transport'
 import type { LarkIncomingMessage, LarkMessageItem } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
-import { AUTOMATION_PROMPT, buildGroupAutomationPrompt } from './setup-guide'
+import { AUTOMATION_PROMPT, buildAutomationPrompt, buildGroupAutomationPrompt, PROTOCOL_DOC_RELATIVE_PATH } from './setup-guide'
 import type { OwnerPairingState } from './types'
 import * as main from './worker'
 import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
@@ -524,10 +526,8 @@ test('card messages: raw card JSON (card_msg_content_type=user_card_content) bec
     }
   })
   const text = describeMessageContent('interactive', card2)
-  assert.equal(
-    text,
-    '[卡片]\nTimo · 处理完成\n明天 **10:00** 评审，@张三 主持\n记得带电脑\n回到来源群聊\nBot: Timo · Request: `req_1` · Status: DONE'
-  )
+  // Buttons and the generated grey run footer are not content (same rules as quoting a card).
+  assert.equal(text, '[卡片]\nTimo · 处理完成\n明天 **10:00** 评审，@张三 主持\n记得带电脑')
   const card1 = JSON.stringify({
     header: { title: { tag: 'plain_text', content: '告警' } },
     elements: [
@@ -610,15 +610,27 @@ test('labelRequestImages / extractImageKeys: order, typed placeholders, and a fa
   assert.equal(classifyImageError(Object.assign(new Error('x'), { feishuCode: 234038 })), 'restricted')
 })
 
-test('shipped prompts tell the Bot to look at images (screenshots first) and stay shell-safe', () => {
-  for (const prompt of [AUTOMATION_PROMPT, buildGroupAutomationPrompt('研发群')]) {
-    assert.ok(prompt.includes('[图片 img_xxxx]'))
-    assert.match(prompt, /上下文或需求里有图时，回答前先用 lark_bridge_get_images\(request_id\) 看一遍（不传句柄就从最近的看起）/)
-    assert.match(prompt, /翻历史遇到的图也传句柄去看/)
-    assert.match(prompt, /主人提到截图、图片、这张图、刚发的之类时，必须先看触发消息之前最近的相关图片（优先主人发的）再回答，不能只凭 \[图片\] 说看不到/)
-    assert.ok(prompt.includes('lark_bridge_read_file'))
-    assert.ok([...prompt].length < 2800, String([...prompt].length))
-    assert.equal(/["`$\\]/.test(prompt), false)
+test('shipped prompts tell the Bot to look at images (screenshots first); the protocol reference has the details', async () => {
+  for (const prompt of [AUTOMATION_PROMPT, buildGroupAutomationPrompt('研发群'), buildAutomationPrompt('/opt/orca/plugins/lark')]) {
+    // Both Owner rules sit in the prompt itself: a direct message never opens the protocol reference.
+    assert.ok(prompt.includes('有 [图片 img_xxxx] 时默认先看：回答前用 lark_bridge_get_images(request_id) 看最近几张'))
+    assert.ok(prompt.includes('主人提到截图、图片、刚发的等，必须先看触发消息前最近的相关图片，不能只凭 [图片] 说看不到'))
+    assert.ok(prompt.includes('细节见该文档'))
+    assert.equal(/["'`$\\]/.test(prompt), false)
+  }
+  const doc = await readFile(fileURLToPath(new URL(`../${PROTOCOL_DOC_RELATIVE_PATH}`, import.meta.url).href), 'utf8')
+  for (const rule of [
+    'lark_bridge_get_images(request_id, images?, limit?)',
+    '不传 `images` 时取这次上下文里最近的几张',
+    '翻历史（`lark_bridge_chat_history`）遇到的图，把句柄传进 `images` 去看',
+    '先看触发消息之前最近的相关图片（优先主人发的）',
+    '不能只凭 `[图片]` 就说看不到',
+    'lark_bridge_read_file(request_id, file)',
+    'lark_bridge_get_image(request_id, image)',
+    '之后的轮次用 `conversation_key` 代替 `request_id`',
+    '`not_attached`'
+  ]) {
+    assert.ok(doc.includes(rule), rule)
   }
 })
 

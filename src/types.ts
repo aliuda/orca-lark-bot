@@ -161,6 +161,33 @@ export interface BotRouteEntry {
   name: string
   webhookUrl: string
   isDefault: boolean
+  /**
+   * 1-based `botRoutes` line that set this route's URL (for the default Bot: a same-name line that
+   * overrides `webhookUrl`). Absent when the URL comes from `webhookUrl` (default Bot).
+   */
+  line?: number
+  /** `botRoutes` was a JSON object; `line` is then the line the key appears on. */
+  fromJson?: boolean
+}
+
+export type RouteIssueKind =
+  | 'missing_eq'
+  | 'invalid_name'
+  | 'missing_url'
+  | 'invalid_url'
+  | 'json_fallback'
+  | 'duplicate'
+  | 'overrides_default'
+
+/**
+ * One `botRoutes` line that did not take effect as written (or silently changed another route).
+ * `preview` is the line with every URL masked to protocol + host: never the raw webhook URL.
+ */
+export interface RouteIssue {
+  line: number
+  kind: RouteIssueKind
+  preview: string
+  reason: string
 }
 
 export interface BotRouteSummary {
@@ -168,12 +195,51 @@ export interface BotRouteSummary {
   webhookConfigured: boolean
   webhookUrlPreview: string
   isDefault: boolean
+  /** Where the route comes from: `默认`, `botRoutes 第 N 行`, `botRoutes 第 N 行（覆盖默认）`. */
+  provenance: string
+  /**
+   * Latest delivered completed reply through this Bot's current URL under the current Feishu app
+   * (ISO time); cleared on URL or app change. The effective default also counts the Owner-DM receipt.
+   */
+  verifiedAt?: string
+  /** The URL is set but is not an HTTP(S) address (dispatch will fail). */
+  webhookInvalid?: boolean
+}
+
+/** Owner-DM self-check card (`bridge.probeDm`): memory only, per worker run. */
+export interface SelfCheckSnapshot {
+  state: 'sent' | 'confirmed' | 'failed'
+  sentAt: number
+  confirmedAt?: number
+  /** Card sent -> Owner tapped the button (ms). */
+  latencyMs?: number
+  error?: string
 }
 
 export interface ProgressEntry {
   at: number
   stage?: string
   text: string
+}
+
+/** The effective DM route and Owner pairing under which the request was accepted. */
+export interface DmProbeScope {
+  revision: string
+  pairingRevision: string
+}
+
+export interface DmProbeReceipt extends DmProbeScope {
+  verifiedAt: string
+  botName: string
+}
+
+/** One delivered Bot reply in the durable route index (`bridge:route-verified:v1`). */
+export interface RouteVerification {
+  /** SHA-256 of `[app scope, routeFingerprint(Bot, URL)]`: never shared across Feishu apps. */
+  key: string
+  /** When the reply was posted to Feishu (ISO). */
+  verifiedAt: string
+  botName?: string
 }
 
 export interface BridgeRequestRecord {
@@ -192,6 +258,12 @@ export interface BridgeRequestRecord {
   rawText: string
   promptText: string
   targetBot: string
+  /** Only present on post-pairing Owner DMs addressed to the effective default Bot. */
+  dmProbeScope?: DmProbeScope
+  /** Fingerprint of the Bot name + webhook URL the request was dispatched with (`routeFingerprint`). */
+  routeRevision?: string
+  /** Feishu app scope (`buildAppScope`) the request was accepted under; absent on older records. */
+  routeAppScope?: string
   status: BridgeRequestStatus
   outcome?: BridgeRequestOutcome
   progressMessageId?: string
@@ -199,7 +271,7 @@ export interface BridgeRequestRecord {
   repliedInThread?: boolean
   reactionId?: string
   /** Present when a group request is answered privately in the Owner DM (`groupReplyMode: owner-dm`). */
-  ownerDm?: { chatId?: string; openId: string }
+  ownerDm?: { chatId?: string; openId: string; pairingRevision?: string }
   progressHistory: ProgressEntry[]
   finalAnswer?: string
   errorMessage?: string
@@ -230,6 +302,11 @@ export interface BridgeRequestRecord {
   completedAt?: number
   postedAt?: number
   deadlineAt: number
+  /**
+   * Response window this request was dispatched with (ms). Later settings changes never alter the
+   * window (or the timeout card's wording) of a request already in flight. Absent on older records.
+   */
+  timeoutMs?: number
 }
 
 export interface ConversationBinding {
@@ -242,6 +319,22 @@ export interface ConversationBinding {
   lastRequestId: string
   lastMessageId: string
   createdAt: number
+  updatedAt: number
+}
+
+/** A private return address with an independent group or thread read scope. */
+export interface ReplyHandleBinding {
+  conversationKey: string
+  visibility: 'owner-dm'
+  sourceChatId: string
+  sourceChatName?: string
+  sourceThreadId?: string
+  ownerOpenId: string
+  ownerDmChatId?: string
+  /** Opaque revision of the paired Owner and configured Feishu app. */
+  pairingRevision: string
+  targetBot: string
+  lastMessageId: string
   updatedAt: number
 }
 
@@ -269,8 +362,28 @@ export interface ItemCardState {
   messageId: string
   spec: ItemCardSpec
   updatedAt: number
-  /** Last Owner button press not yet followed by a Bot card update (shown on the card). */
-  pendingAction?: { action: ItemAction; at: number; requestId?: string }
+  /**
+   * Last Owner button press not yet followed by a Bot card update (shown on the card). `stage` is
+   * `submitting` until the Bot's webhook accepts it, then `dispatched` (absent on older records).
+   */
+  pendingAction?: { action: ItemAction; at: number; requestId?: string; stage?: CardReceiptStage }
+  /** A press the Bot never got or did not finish (dispatch failed / request failed or timed out). */
+  actionIssue?: CardActionIssue
+  /** The last receipt PATCH of this card did not go through; retried on reconnect. */
+  receiptPatchPending?: boolean
+}
+
+/** Honest button receipt: the press is being handed to the Bot, or the Bot has it. */
+export type CardReceiptStage = 'submitting' | 'dispatched'
+
+/** Why a button press did not go through, shown as a red line on its card until the next press. */
+export interface CardActionIssue {
+  kind: 'dispatch_failed' | 'failed' | 'timeout'
+  at: number
+  /** Short reason (already bounded). */
+  reason?: string
+  action?: ItemAction
+  requestId?: string
 }
 
 /**
@@ -302,7 +415,8 @@ export interface QuestionRecord {
   questionId: string
   conversationKey: string
   tenantAppScope: string
-  chatId: string
+  /** Unavailable for a private card sent via open_id; the callback is still bound to its message. */
+  chatId?: string
   chatType: FeishuChatType
   /** The card message; a button press is only accepted from this message. */
   messageId: string
@@ -311,7 +425,24 @@ export interface QuestionRecord {
   options: QuestionOption[]
   recommendedIndex?: number
   multi: boolean
-  answered?: { at: number; indexes: number[]; labels: string[]; requestId?: string }
+  /**
+   * The Owner's choice. `stage`: `submitting` (handing it to the Bot; the card stays open but its
+   * buttons are disabled), `dispatched` (the Bot has it), `handled` (its request completed),
+   * `failed` / `timeout` (its request did not finish). Absent on older records (shown as answered).
+   */
+  answered?: {
+    at: number
+    indexes: number[]
+    labels: string[]
+    requestId?: string
+    stage?: CardReceiptStage | 'handled' | 'failed' | 'timeout'
+    /** Short reason when `stage` is `failed`. */
+    reason?: string
+  }
+  /** Last press whose hand-off to the Bot failed; the card is reopened with a red note. */
+  dispatchIssue?: CardActionIssue
+  /** The last receipt PATCH of this card did not go through; retried on reconnect. */
+  receiptPatchPending?: boolean
   createdAt: number
   updatedAt: number
 }
@@ -339,6 +470,8 @@ export interface OwnerPairingState {
   ownerOpenId?: string
   ownerDmChatId?: string
   pairedAt?: number
+  /** Distinguishes separate pairings even when the account and timestamp match. */
+  pairingId?: string
   pendingCode?: PendingPairingCode
   /**
    * open_id of the person who confirmed one-click app creation. It is NOT an Owner: it only
@@ -382,7 +515,7 @@ export interface SetupSnapshot {
   /** Absolute path of scripts/mcp-bridge.mjs, or null when unresolved. */
   mcpBridgePath: string | null
   pluginDirSource: 'module' | 'cwd' | 'unresolved'
-  /** Last time the Bot's MCP bridge reached the authenticated callback server. */
+  /** Last authenticated MCP activity, shared across all Bots. */
   mcpLastSeenAt?: number
 }
 
@@ -452,6 +585,10 @@ export interface AllowedGroupSummary {
   /** This group's default-Bot messages go to its own webhook (`oc_xxx = https://...`). */
   ownWebhook: boolean
   webhookUrlPreview?: string
+  /** Latest delivered completed reply through this group's own webhook (ISO time). */
+  verifiedAt?: string
+  /** The group's own URL is set but is not an HTTP(S) address (dispatch will fail). */
+  webhookInvalid?: boolean
 }
 
 export interface ThreadSummary {
@@ -497,9 +634,19 @@ export interface BridgeSnapshot {
   appId: string
   domain: string
   hasAppSecret: boolean
+  /** Any Bot or group webhook is configured. */
   webhookConfigured: boolean
+  defaultWebhookConfigured: boolean
+  defaultRouteOverriddenByBotRoutes: boolean
+  defaultRouteRevision: string
+  dmProbeVerified: boolean
+  dmProbeVerifiedAt?: string
   webhookUrlPreview: string
   routes: BotRouteSummary[]
+  /** `botRoutes` lines that did not take effect as written (URLs masked). */
+  routeIssues: RouteIssue[]
+  /** Latest Owner-DM self-check card of this worker run. */
+  selfCheck?: SelfCheckSnapshot
   allowedChatIds: string[]
   requestTimeoutSec: number
   allowGroupPrefixWithoutMention: boolean

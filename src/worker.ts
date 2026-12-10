@@ -25,8 +25,19 @@ import {
 import { createLarkTransport } from './lark/node-sdk-transport'
 import type { LarkTransport, LarkTransportStatus } from './lark/types'
 import { currentModuleUrl, resolvePluginDir, UNRESOLVED_PLUGIN_DIR, type PluginDirInfo } from './plugin-dir'
-import type { ScopeHelper, SettingsPatch } from './protocol'
-import { appendAllowedChatId, findBotRouteByName, parseAllowedGroups, resolveBotRoutes } from './routes'
+import type { RouteEditResult, ScopeHelper, SettingsPatch } from './protocol'
+import {
+  appendAllowedChatId,
+  findBotRouteByName,
+  isHttpWebhookUrl,
+  parseAllowedGroups,
+  planRemoveRoute,
+  planSetDefaultRoute,
+  planUpsertRoute,
+  resolveBotRoutes,
+  WEBHOOK_URL_HELP,
+  type RouteEditPlan
+} from './routes'
 import { BridgeStore, STORAGE_KEYS } from './store'
 import {
   DEFAULT_CONTEXT_IMAGES,
@@ -60,6 +71,8 @@ export interface WorkerTestOverrides {
   runtimeFilePath?: string | null
   startCallbackServer?: boolean
   now?: () => number
+  /** Follow-up PATCH delay after a card button press (`RECEIPT_PATCH_DELAY_MS` by default). */
+  receiptPatchDelayMs?: number
   /** Mock fetch/sleep/clock for the one-click app creation client. */
   registrationClient?: AppRegistrationClientOptions
   /** Skips on-disk plugin folder detection. */
@@ -165,6 +178,8 @@ export class BridgeWorkerController {
   private callbackServer: LocalCallbackServer | null = null
   private stopped = false
   private updatingSettingsFromPanel = false
+  /** Serializes route edits (`withRouteLock`). */
+  private routeEditChain: Promise<unknown> = Promise.resolve()
   private reconnectInFlight: Promise<{
     ok: boolean
     state: ConnectionSnapshot['state']
@@ -226,6 +241,7 @@ export class BridgeWorkerController {
         void this.orca.host.call('notifications.show', { title, body }).catch(() => undefined)
       },
       now: overrides?.now,
+      receiptPatchDelayMs: overrides?.receiptPatchDelayMs,
       log: (msg) => this.orca.log(msg)
     })
   }
@@ -310,7 +326,7 @@ export class BridgeWorkerController {
     return { ...this.pluginDirInfo, mcpLastSeenAt: this.mcpLastSeenAt }
   }
 
-  /** Any authenticated request from the Bot's MCP bridge proves the tool is wired up. */
+  /** Authenticated MCP activity is tracked once for the bridge, shared across all Bots. */
   private markMcpActivity(): void {
     const now = this.nowMs()
     const first = this.mcpLastSeenAt === undefined
@@ -454,6 +470,8 @@ export class BridgeWorkerController {
       this.coalescedSnapshotTimer = null
     }
     this.engine.dispose()
+    // A progress PATCH already on the wire must land before a replacement worker delivers results.
+    await this.engine.drainProgressFlushes()
     if (this.transport) {
       await this.transport.stop().catch(() => undefined)
       this.transport = null
@@ -648,6 +666,12 @@ export class BridgeWorkerController {
       requestTimeoutSec = checked.value
     }
     // Validate before persisting anything so a bad value never leaves a half-applied patch.
+    if (
+      patch.webhookUrl !== undefined &&
+      (typeof patch.webhookUrl !== 'string' || (patch.webhookUrl.trim() && !isHttpWebhookUrl(patch.webhookUrl)))
+    ) {
+      throw new Error(WEBHOOK_URL_HELP)
+    }
     if (patch.groupReplyMode !== undefined && !isGroupReplyMode(patch.groupReplyMode)) {
       throw new Error('groupReplyMode must be "in-place" or "owner-dm"')
     }
@@ -739,6 +763,76 @@ export class BridgeWorkerController {
       this.triggerAutoReconnect()
     }
     return snap
+  }
+
+  /**
+   * Applies a planned route edit (`planUpsertRoute` / `planRemoveRoute` / `planSetDefaultRoute`)
+   * as one settings patch. Routing switches only when the worker reloads the settings after the
+   * whole patch is written, so no message is ever routed by a half-applied swap. Planned against
+   * freshly read settings, so an edit made in Orca Settings meanwhile is not overwritten blindly.
+   */
+  private async applyRouteEdit(plan: (settings: BridgeSettings) => RouteEditPlan): Promise<RouteEditResult> {
+    return this.withRouteLock(async () => {
+      await this.reloadConfig()
+      const planned = plan(this.settings)
+      if (!planned.ok) return planned
+      await this.writeRouteSettings(planned)
+      return { ok: true, snapshot: await this.applyConfigChange(false) }
+    })
+  }
+
+  /** Route edits (and panel settings saves) run one at a time: each plans against what the last wrote. */
+  private withRouteLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.routeEditChain.then(fn, fn)
+    this.routeEditChain = run.catch(() => undefined)
+    return run
+  }
+
+  /**
+   * Writes a planned route edit key by key, in an order where every intermediate state still holds
+   * every webhook URL: the staged `botRoutes` (set as default: the old default's line added), then
+   * `webhookUrl`, `targetBot`, and the final `botRoutes`. When a write fails, the keys already
+   * written are restored best-effort (`botRoutes` last, so the old default's line survives a
+   * failed restore) and the edit is reported as failed.
+   */
+  private async writeRouteSettings(planned: Extract<RouteEditPlan, { ok: true }>): Promise<void> {
+    const steps: Array<['targetBot' | 'webhookUrl' | 'botRoutes', string]> = []
+    if (planned.stagedBotRoutes !== undefined) steps.push(['botRoutes', planned.stagedBotRoutes])
+    if (planned.patch.webhookUrl !== undefined) steps.push(['webhookUrl', planned.patch.webhookUrl])
+    if (planned.patch.targetBot !== undefined) steps.push(['targetBot', planned.patch.targetBot])
+    if (planned.patch.botRoutes !== undefined) steps.push(['botRoutes', planned.patch.botRoutes])
+    if (steps.length === 0) return
+    if (planned.patch.webhookUrl && !isHttpWebhookUrl(planned.patch.webhookUrl)) throw new Error(WEBHOOK_URL_HELP)
+
+    const raw = await this.orca.settings.get()
+    const previous = (key: 'targetBot' | 'webhookUrl' | 'botRoutes'): string => {
+      const value = raw[key]
+      return typeof value === 'string' ? value : this.settings[key]
+    }
+    const written: Array<'targetBot' | 'webhookUrl' | 'botRoutes'> = []
+    this.updatingSettingsFromPanel = true
+    try {
+      for (const [key, value] of steps) {
+        await this.orca.settings.set(key, value)
+        if (!written.includes(key)) written.push(key)
+      }
+    } catch (err) {
+      // botRoutes is restored last and only when the keys before it were: if putting webhookUrl back
+      // failed, the staged botRoutes still holds the only other copy of the old default URL.
+      let restoreFailed = false
+      for (const key of [...written].reverse()) {
+        if (key === 'botRoutes' && restoreFailed) continue
+        await this.orca.settings.set(key, previous(key)).catch(() => {
+          restoreFailed = true
+        })
+      }
+      const reason = err instanceof Error ? err.message : String(err)
+      this.orca.log(`route edit could not be saved; previous settings restored best-effort: ${reason}`)
+      throw new Error(`路由没有保存成功，已尽量恢复原来的设置：${reason}`)
+    } finally {
+      this.updatingSettingsFromPanel = false
+      await this.reloadConfig()
+    }
   }
 
   private setRegistration(next: AppRegistrationSnapshot): void {
@@ -941,14 +1035,17 @@ export class BridgeWorkerController {
         return { ok: true as const }
       }),
 
-      this.orca.panels.handle('bridge.updateSettings', async (patch: SettingsPatch) => {
-        const prevAppId = this.settings.appId
-        const prevDomain = this.settings.domain
-        await this.writeSettingsPatch(patch)
-        return this.applyConfigChange(
-          this.settings.appId !== prevAppId || this.settings.domain !== prevDomain
-        )
-      }),
+      this.orca.panels.handle('bridge.updateSettings', async (patch: SettingsPatch) =>
+        // Same lock as route edits: it can write targetBot / webhookUrl / botRoutes too.
+        this.withRouteLock(async () => {
+          const prevAppId = this.settings.appId
+          const prevDomain = this.settings.domain
+          await this.writeSettingsPatch(patch)
+          return this.applyConfigChange(
+            this.settings.appId !== prevAppId || this.settings.domain !== prevDomain
+          )
+        })
+      ),
 
       this.orca.panels.handle('bridge.sweepTimeouts', async () => {
         const timedOutIds = await this.engine.sweepTimeouts()
@@ -981,7 +1078,27 @@ export class BridgeWorkerController {
       this.orca.panels.handle('bridge.getScopeHelper', async () => {
         await this.reloadConfig()
         return this.buildScopeHelper()
-      })
+      }),
+
+      this.orca.panels.handle('bridge.upsertRoute', async (input) =>
+        this.applyRouteEdit((settings) =>
+          planUpsertRoute(settings, {
+            originalName: input?.originalName,
+            botName: input?.botName,
+            webhookUrl: input?.webhookUrl
+          })
+        )
+      ),
+
+      this.orca.panels.handle('bridge.removeRoute', async (input) =>
+        this.applyRouteEdit((settings) => planRemoveRoute(settings, input?.botName))
+      ),
+
+      this.orca.panels.handle('bridge.setDefaultRoute', async (input) =>
+        this.applyRouteEdit((settings) => planSetDefaultRoute(settings, input?.botName))
+      ),
+
+      this.orca.panels.handle('bridge.probeDm', async () => this.engine.sendSelfCheck())
     )
   }
 
@@ -998,7 +1115,7 @@ export class BridgeWorkerController {
         '开发者后台 → 你的应用 → 权限管理：开通 im:message.group_msg（获取群组中所有消息，敏感权限；用于话题粘性、群里的引用消息和最近群聊上下文）和 im:chat:readonly（获取群组信息；群名和发言人名字都靠它。只想要发言人名字时，开 im:chat.members:read 也行，但群名仍要 im:chat:readonly）。看图片用已有的 im:message，不用另开权限。',
         '事件与回调 → 回调配置：订阅方式选「使用长连接接收回调」，添加回调「卡片回传交互」card.action.trigger（决策卡和事项卡按钮要用）。',
         '版本管理与发布：创建新版本并发布；企业开启了审核时需要管理员通过。',
-        '回到 Lark Bot 面板点 Reconnect，让长连接按新配置重连。'
+        '回到 Lark Bot 面板点右上角「重连」，让长连接按新配置重连。'
       ]
     }
   }

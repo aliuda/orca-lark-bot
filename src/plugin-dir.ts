@@ -1,5 +1,5 @@
 // Locates this plugin's folder from inside the running worker, for the setup wizard's
-// `orca bot tools add "node '<dir>/scripts/mcp-bridge.mjs'"` command.
+// `orca bot tools add 'node '\''<dir>/scripts/mcp-bridge.mjs'\'''` command.
 //
 // Orca loads `.ts` workers through a module loader that keeps ES module semantics, so
 // `import.meta.url` normally points at this very file (`<dir>/src/plugin-dir.ts`). Because a host

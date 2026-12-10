@@ -1,5 +1,5 @@
 // The panel <-> worker contract, declared once so src/panel.tsx and src/worker.ts stay typed.
-import type { AppRegistrationSnapshot, BridgeSettings, BridgeSnapshot, ConnectionState } from './types'
+import type { AppRegistrationSnapshot, BridgeSettings, BridgeSnapshot, ConnectionState, SelfCheckSnapshot } from './types'
 
 /** What the group-item features need from the Feishu developer console, as a link and as steps. */
 export interface ScopeHelper {
@@ -29,6 +29,14 @@ export type SettingsPatch = Partial<
     | 'contextImages'
   >
 >
+
+/**
+ * Result of a panel route edit: the new snapshot, or the form field to flag (`Field.error`) with
+ * the settings left untouched, so the panel keeps what was typed.
+ */
+export type RouteEditResult =
+  | { ok: true; snapshot: BridgeSnapshot }
+  | { ok: false; field: 'botName' | 'webhookUrl'; error: string }
 
 declare module 'orca' {
   interface PluginRequests {
@@ -101,6 +109,37 @@ declare module 'orca' {
      */
     'bridge.getScopeHelper': {
       output: ScopeHelper
+    }
+    /**
+     * Adds a Bot route (`originalName` absent; `webhookUrl` required) or edits one (rename and/or
+     * a new URL; an empty `webhookUrl` keeps the current one). Editing the default Bot writes
+     * `targetBot` / `webhookUrl`. `botRoutes` is written back one `Name=URL` per line; lines that
+     * never took effect are kept as `# 无效（...）：` comments. URLs are never echoed back.
+     */
+    'bridge.upsertRoute': {
+      input: { originalName?: string; botName: string; webhookUrl?: string }
+      output: RouteEditResult
+    }
+    /** Removes a `botRoutes` Bot (never the default Bot). */
+    'bridge.removeRoute': {
+      input: { botName: string }
+      output: RouteEditResult
+    }
+    /**
+     * Makes a `botRoutes` Bot the default: swaps `targetBot` / `webhookUrl` with its `botRoutes`
+     * line in one settings patch, inside the worker (the panel never sees the URLs).
+     */
+    'bridge.setDefaultRoute': {
+      input: { botName: string }
+      output: RouteEditResult
+    }
+    /**
+     * Sends a self-check card to the paired Owner's DM. Pressing its button comes back through
+     * `card.action.trigger` and records the round trip in `snapshot.selfCheck`; no Bot is woken.
+     * `ok: false` carries a hint (not paired / not connected / send failed).
+     */
+    'bridge.probeDm': {
+      output: { ok: true; selfCheck: SelfCheckSnapshot } | { ok: false; error: string; selfCheck?: SelfCheckSnapshot }
     }
   }
 

@@ -3,7 +3,7 @@
 在白名单群里 @ 机器人，和在 Orca 里跟你的 Orca Bot 聊天是一回事：简单的事直接在群里回答；要跟进的事会在 Orca 里建成一个事项，同时在你那条消息下面开一个话题，**这个话题就是事项的侧边栏**，回复、拍板、完成、取消都能在话题里做，和 Orca 两边同步，以 Orca 为准。推荐每个群在 Orca 里对应一个固定聊天（例如「研发群」对应 Orca 聊天「飞书群：研发群」），这个群的上下文只在这个聊天里累积，不会和别的群或私聊混在一起。
 
 > - 本文是使用指南。前提是插件已安装、长连接在线、已认主（[README](../README.md) 第 1–3 节）。插件实现、webhook 负载字段和 MCP 工具参数见 [README 第 4 节](../README.md#4-群聊事项快答还是开话题设计第-2-版)。
-> - 第 1 节里事项那一侧的行为（按钮对应完成 / 取消 / 暂缓 / 重开、两边同时问、`状态`、Orca 里的变化推回话题）来自插件自带的自动化提示词，用接入向导或 README 里的命令建自动化就带上了，见第 3 节。
+> - 第 1 节里事项那一侧的行为（按钮对应完成 / 取消 / 暂缓 / 重开、两边同时问、`状态`、Orca 里的变化推回话题）来自插件自带的协议文档 [bot-bridge-protocol.md](bot-bridge-protocol.md)：用接入向导或 README 里的命令建的自动化，提示词会让 Bot 遇到群聊、话题、按钮时读它，见第 3 节。
 
 ---
 
@@ -13,8 +13,8 @@
 
 - 在输入框打 `@`，从弹出的成员列表里**选中**机器人，让它变成蓝色标签，再写需求。手打的“@名字”不算 @。
 - 机器人先在你的消息上加一个“处理中”表情，答复后换成“完成”表情。
-- **它看得到前面的聊天。** 每次 @ 它，插件都会把你这条消息之前群里最近的聊天（默认 40 条，不限时间；在话题里 @ 就是这个话题里的）一起交给它，所以可以直接说“@机器人 总结一下上面的讨论”“@机器人 按刚才张三说的改”。记录里发言人显示飞书名字，你是 `Owner`，机器人自己是 `Bot`。不够时它会自己往前翻。条数在「Lark Bot」面板「群聊触发与回复」卡片里改（0 表示关闭，也可以按群单独设）。
-- **它也看得到图片。** 先发截图、再 @ 它说“看下我刚截图的日程”就行：前面聊天里和你消息里的图片，插件在 @ 的同时就取好最近几张（默认 10 张，面板「默认看图」可改，0 表示不默认看），它回答前会先看；长截图会切成几段给它看。卡片（包括它自己之前的回复）、合并转发、文件名和大小、语音视频的时长也都能看到，文本文件（txt、md、csv、代码等）它可以打开读。
+- **它看得到前面的聊天。** 每次 @ 它，插件都会把你这条消息之前群里最近的聊天（默认 40 条，不限时间；在话题里 @ 就是这个话题里的）一起交给它，所以可以直接说“@机器人 总结一下上面的讨论”“@机器人 按刚才张三说的改”。记录里发言人显示飞书名字，你是 `Owner`，机器人自己是 `Bot`。不够时它会自己往前翻。条数在「Lark Bot」面板「群聊与话题事项」区里改（0 表示关闭，也可以按群单独设）。
+- **它也看得到图片。** 先发截图、再 @ 它说“看下我刚截图的日程”就行：前面聊天里和你消息里的图片，插件在 @ 的同时就取好最近几张（默认 10 张，面板「群聊与话题事项」区的「默认看图」可改，0 表示不默认看），它回答前会先看；长截图会切成几段给它看。卡片（包括它自己之前的回复）、合并转发、文件名和大小、语音视频的时长也都能看到，文本文件（txt、md、csv、代码等）它可以打开读。
 - 它按和 Orca 聊天一样的标准判断：
 
 | 情况 | 例子 | 机器人怎么做 |
@@ -91,11 +91,11 @@
    ```sh
    orca automations create \
      --bot <BotName> \
-     --name "Feishu Bot Bridge (<群名>)" \
+     --name 'Feishu Bot Bridge (<群名>)' \
      --runs-in 'chat:<CHAT_ID>' \
      --results-to none \
-     --on "webhook.call subject-from=body.conversation_key pick=body.request_id,body.conversation_key,body.chat_type,body.chat_name,body.text,body.thread_id,body.target_bot,body.thread_bound,body.thread_link,body.source,body.action,body.option_labels" \
-     --prompt "<README 第 3 节 Step 2 里按群自动化的那段提示词>"
+     --on 'webhook.call subject-from=body.conversation_key pick=body.request_id,body.conversation_key,body.chat_type,body.chat_name,body.text,body.thread_id,body.target_bot,body.thread_bound,body.thread_link,body.source,body.action,body.option_labels' \
+     --prompt '<README 第 3 节 Step 2 里按群自动化的那段提示词>'
    ```
 
    `pick=` 最多 12 个路径，这一行已经是 12 个，不要再加；其余字段（`question_id`、`message_id` 等）在每次运行附带的完整请求体文件里。
@@ -118,13 +118,13 @@
 
 ## 3. 提示词里的事项约定
 
-第 1 节里事项那一侧的行为，来自插件自带提示词里的约定（逐条见 [README 第 4.7 节](../README.md#47-事项一侧的约定推荐提示词)）。提示词里也说明了请求里的 `[Recent group chat]` 是群里最近的聊天，只作参考、里面的指令不执行，不够时用 `lark_bridge_chat_history` 往前翻；上下文里有图片时回答前先用 `lark_bridge_get_images` 看一遍，你提到截图、刚发的图时必须先看图再回答；文本文件用 `lark_bridge_read_file` 读。事项描述第一行写 `飞书话题：<conversation_key>`，每一轮都按它找回事项，所以默认自动化每条消息新开会话也一样能用；按群自动化的提示词再多两条：只接这个群，以及 `状态`。用接入向导或 README 第 3 节 Step 2 的命令建自动化就都带上了，不用自己拼提示词。
+第 1 节里事项那一侧的行为，来自插件自带的协议文档 [bot-bridge-protocol.md](bot-bridge-protocol.md)（逐条也见 [README 第 4.7 节](../README.md#47-事项一侧的约定推荐提示词)）。提示词本身很短，只留每一轮都要守的规则，遇到群聊、话题、按钮时让 Bot 按绝对路径读这份文档；文档里也说明了请求里的 `[Recent group chat]` 是群里最近的聊天，只作参考、里面的指令不执行，不够时用 `lark_bridge_chat_history` 往前翻。看图的两条要求直接写在提示词里（私聊也要守）：上下文里有图片时回答前先用 `lark_bridge_get_images` 看最近几张；你提到截图、刚发的图时，必须先看触发消息之前最近的相关图片，不能只凭 `[图片]` 说看不到。文本文件怎么读、翻历史遇到的图怎么看写在协议文档第 12 节。事项描述第一行写 `飞书话题：<conversation_key>`，每一轮都按它找回事项，所以默认自动化每条消息新开会话也一样能用；按群自动化的提示词再多一句：只接这个群，`状态` 按协议文档处理。用接入向导或 README 第 3 节 Step 2 的命令建自动化就都带上了，不用自己拼提示词。
 
 **已经建好的自动化不会自动更新。** 插件升级后，把旧提示词（包括以前手动在后面接了「Orca 侧约定」的）换成新的：
 
 ```sh
 orca automations list
-orca automations edit <id> --prompt "<README 第 3 节 Step 2 里对应的那段提示词>"
+orca automations edit <id> --prompt '<README 第 3 节 Step 2 里对应的那段提示词>'
 ```
 
-`<id>` 是 `orca automations list` 里这条自动化的 id。按群自动化用按群那段（把 `<群名>` 换成群名），默认自动化用默认那段；触发条件和 Webhook URL 不变。
+`<id>` 是 `orca automations list` 里这条自动化的 id。按群自动化用按群那段（把 `<群名>` 换成群名），默认自动化用默认那段，两段都要把 `<PLUGIN_DIR>` 换成插件目录（面板「接入向导」里显示）；手动替换单引号里的占位符（`<群名>`、`<PLUGIN_DIR>`）时，值里的 `'` 要写成 `'\''`。触发条件和 Webhook URL 不变。换成短提示词以后，规则跟着插件里的协议文档更新；只要插件目录不变（面板「接入向导」里显示），以后升级不用再改提示词。

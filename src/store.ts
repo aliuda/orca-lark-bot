@@ -11,8 +11,11 @@ import type {
   BridgeRequestRecord,
   ConversationBinding,
   DiscoveredGroup,
+  DmProbeReceipt,
   OwnerPairingState,
+  RouteVerification,
   QuestionRecord,
+  ReplyHandleBinding,
   ThreadBinding
 } from './types'
 
@@ -21,10 +24,14 @@ export type { KeyValueStorage } from './bounded-storage'
 export const STORAGE_KEYS = {
   dedupe: 'bridge:dedupe:v1',
   bindings: 'bridge:bindings:v1',
+  replyHandles: 'bridge:reply-handles:v1',
   requests: 'bridge:requests:v1',
   owner: 'bridge:owner:v1',
   /** Setup wizard facts that survive restarts (MCP bridge last seen). */
   setup: 'bridge:setup:v1',
+  dmProbe: 'bridge:dm-probe:v1',
+  /** Latest delivered Bot reply per (app scope, route fingerprint); outlives request history. */
+  routeVerified: 'bridge:route-verified:v1',
   /** Threads opened by the Bot (thread bindings + item card state). */
   threads: 'bridge:threads:v1',
   /** Decision cards posted with lark_bridge_ask. */
@@ -38,6 +45,9 @@ export const STORAGE_KEYS = {
 export const MAX_THREAD_ENTRIES = 300
 export const MAX_QUESTION_ENTRIES = 200
 export const MAX_DISCOVERED_GROUPS = 20
+export const MAX_ROUTE_VERIFICATIONS = 64
+/** Marks a `bridge:route-verified:v1` read that failed at load (distinct from a missing key). */
+const ROUTE_VERIFIED_UNREAD = Symbol('route-verified-unread')
 const MAX_CHAT_NAMES = 200
 
 export interface ChatNameEntry {
@@ -103,22 +113,30 @@ function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
  */
 export class BridgeStore {
   private readonly bindings: BoundedCollection
+  private readonly replyHandles: BoundedCollection
   private readonly requests: BoundedCollection
   private readonly threads: BoundedCollection
   private readonly questions: BoundedCollection
   private loading?: Promise<void>
   private dedupeMap = new Map<string, number>()
   private bindingsMap = new Map<string, ConversationBinding>()
+  private replyHandlesMap = new Map<string, ReplyHandleBinding>()
   private requestsMap = new Map<string, BridgeRequestRecord>()
   private threadsMap = new Map<string, ThreadBinding>()
   private questionsMap = new Map<string, QuestionRecord>()
   private discovered: DiscoveredGroup[] = []
   private chatNames = new Map<string, ChatNameEntry>()
   private ownerState: OwnerPairingState = {}
+  private dmProbeReceipt?: DmProbeReceipt
+  /** Newest first, at most `MAX_ROUTE_VERIFICATIONS`. */
+  private routeVerifications: RouteVerification[] = []
+  /** The index could not be read at load: re-read before any write so it is never overwritten unread. */
+  private routeVerificationsUnread = false
   private writeChain: Promise<unknown> = Promise.resolve()
 
   constructor(private readonly storage: KeyValueStorage) {
     this.bindings = new BoundedCollection(storage, STORAGE_KEYS.bindings)
+    this.replyHandles = new BoundedCollection(storage, STORAGE_KEYS.replyHandles)
     this.requests = new BoundedCollection(storage, STORAGE_KEYS.requests)
     this.threads = new BoundedCollection(storage, STORAGE_KEYS.threads)
     this.questions = new BoundedCollection(storage, STORAGE_KEYS.questions)
@@ -142,16 +160,22 @@ export class BridgeStore {
   }
 
   private async loadState(): Promise<void> {
-    const [rawDedupe, rawBindings, rawRequests, rawOwner, rawThreads, rawQuestions, rawDiscovered, rawNames] =
+    const [
+      rawDedupe, rawBindings, rawReplyHandles, rawRequests, rawOwner, rawThreads, rawQuestions, rawDiscovered, rawNames,
+      rawDmProbe, rawRouteVerified
+    ] =
       await Promise.all([
         this.storage.get(STORAGE_KEYS.dedupe),
         this.bindings.load(),
+        this.replyHandles.load(),
         this.requests.load(),
         this.storage.get(STORAGE_KEYS.owner),
         this.threads.load(),
         this.questions.load(),
         this.storage.get(STORAGE_KEYS.discoveredGroups),
-        this.storage.get(STORAGE_KEYS.chatNames)
+        this.storage.get(STORAGE_KEYS.chatNames),
+        this.storage.get(STORAGE_KEYS.dmProbe).catch(() => null),
+        this.storage.get(STORAGE_KEYS.routeVerified).catch(() => ROUTE_VERIFIED_UNREAD)
       ])
 
     this.threadsMap.clear()
@@ -195,6 +219,17 @@ export class BridgeStore {
         this.bindingsMap.set(item.conversationKey, item as unknown as ConversationBinding)
       }
     }
+    this.replyHandlesMap.clear()
+    for (const item of rawReplyHandles) {
+      if (
+        isObject(item) && item.visibility === 'owner-dm' && typeof item.conversationKey === 'string' &&
+        typeof item.sourceChatId === 'string' && typeof item.ownerOpenId === 'string' &&
+        typeof item.pairingRevision === 'string' && typeof item.targetBot === 'string' &&
+        typeof item.lastMessageId === 'string' && typeof item.updatedAt === 'number'
+      ) {
+        this.replyHandlesMap.set(item.conversationKey, item as unknown as ReplyHandleBinding)
+      }
+    }
 
     this.requestsMap.clear()
     for (const item of rawRequests) {
@@ -208,6 +243,24 @@ export class BridgeStore {
     } else {
       this.ownerState = {}
     }
+    if (
+      isObject(rawDmProbe) &&
+      typeof rawDmProbe.revision === 'string' &&
+      typeof rawDmProbe.pairingRevision === 'string' &&
+      typeof rawDmProbe.botName === 'string' &&
+      typeof rawDmProbe.verifiedAt === 'string' &&
+      Number.isFinite(Date.parse(rawDmProbe.verifiedAt))
+    ) {
+      this.dmProbeReceipt = {
+        revision: rawDmProbe.revision,
+        pairingRevision: rawDmProbe.pairingRevision,
+        botName: rawDmProbe.botName,
+        verifiedAt: rawDmProbe.verifiedAt
+      }
+    }
+    // A failed read only hides verification badges until it succeeds; it never fails startup.
+    this.routeVerificationsUnread = rawRouteVerified === ROUTE_VERIFIED_UNREAD
+    this.routeVerifications = this.routeVerificationsUnread ? [] : parseRouteVerifications(rawRouteVerified)
   }
 
   /**
@@ -262,6 +315,57 @@ export class BridgeStore {
     return structuredClone(this.ownerState)
   }
 
+  getDmProbeReceipt(): DmProbeReceipt | undefined {
+    return this.dmProbeReceipt && { ...this.dmProbeReceipt }
+  }
+
+  async saveDmProbeReceipt(receipt: DmProbeReceipt): Promise<void> {
+    await this.enqueue(async () => {
+      await this.load()
+      await writeBoundedValue(this.storage, STORAGE_KEYS.dmProbe, receipt)
+      this.dmProbeReceipt = { ...receipt }
+    })
+  }
+
+  /** Durable route verifications, newest first (copies). */
+  listRouteVerifications(): RouteVerification[] {
+    return this.routeVerifications.map((entry) => ({ ...entry }))
+  }
+
+  /** Records one delivered reply (see `recordRouteVerifications`). */
+  async recordRouteVerification(entry: RouteVerification): Promise<void> {
+    await this.recordRouteVerifications([entry])
+  }
+
+  /**
+   * Records delivered replies by `key`. An older time never replaces a newer one; the oldest
+   * entries are evicted past `MAX_ROUTE_VERIFICATIONS`; nothing is written when nothing changes.
+   * Durable first: a failed write leaves memory on the previous (still persisted) index. An index
+   * that could not be read at load is read again first, and a failed read refuses the write.
+   */
+  async recordRouteVerifications(entries: readonly RouteVerification[]): Promise<void> {
+    await this.enqueue(async () => {
+      await this.load()
+      if (this.routeVerificationsUnread) {
+        this.routeVerifications = parseRouteVerifications(await this.storage.get(STORAGE_KEYS.routeVerified))
+        this.routeVerificationsUnread = false
+      }
+      const byKey = new Map(this.routeVerifications.map((e) => [e.key, e]))
+      for (const entry of entries) {
+        const at = Date.parse(entry.verifiedAt)
+        const existing = byKey.get(entry.key)
+        if (!entry.key || !Number.isFinite(at) || (existing && Date.parse(existing.verifiedAt) >= at)) continue
+        byKey.set(entry.key, { ...entry })
+      }
+      const next = Array.from(byKey.values())
+        .sort((a, b) => Date.parse(b.verifiedAt) - Date.parse(a.verifiedAt))
+        .slice(0, MAX_ROUTE_VERIFICATIONS)
+      if (JSON.stringify(next) === JSON.stringify(this.routeVerifications)) return
+      await writeBoundedValue(this.storage, STORAGE_KEYS.routeVerified, next)
+      this.routeVerifications = next
+    })
+  }
+
   async saveOwnerState(nextState: OwnerPairingState): Promise<OwnerPairingState> {
     return this.enqueue(async () => {
       await this.load()
@@ -282,6 +386,10 @@ export class BridgeStore {
     return Array.from(this.bindingsMap.values())
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .map((item) => structuredClone(item))
+  }
+
+  countBindings(): number {
+    return this.bindingsMap.size + this.replyHandlesMap.size
   }
 
   async upsertBinding(binding: ConversationBinding): Promise<ConversationBinding> {
@@ -318,6 +426,50 @@ export class BridgeStore {
     }
     await this.bindings.save(Array.from(next.values()))
     this.bindingsMap = next
+  }
+
+  getReplyHandle(conversationKey: string): ReplyHandleBinding | undefined {
+    const handle = this.replyHandlesMap.get(conversationKey)
+    return handle && { ...handle }
+  }
+
+  async upsertReplyHandle(handle: ReplyHandleBinding): Promise<void> {
+    await this.enqueue(async () => {
+      await this.load()
+      const current = this.replyHandlesMap.get(handle.conversationKey)
+      if (current && current.updatedAt > handle.updatedAt) return
+      await this.commitReplyHandle(handle)
+    })
+  }
+
+  async touchReplyHandle(conversationKey: string, updatedAt: number, sourceChatName?: string): Promise<void> {
+    await this.enqueue(async () => {
+      await this.load()
+      const handle = this.replyHandlesMap.get(conversationKey)
+      if (!handle || (!sourceChatName && updatedAt <= handle.updatedAt)) return
+      await this.commitReplyHandle({
+        ...handle,
+        sourceChatName: sourceChatName || handle.sourceChatName,
+        updatedAt: Math.max(updatedAt, handle.updatedAt)
+      })
+    })
+  }
+
+  private async commitReplyHandle(handle: ReplyHandleBinding): Promise<void> {
+    const next = new Map(this.replyHandlesMap)
+    next.delete(handle.conversationKey)
+    next.set(handle.conversationKey, {
+      ...handle,
+      sourceChatName: handle.sourceChatName && truncateRunes(handle.sourceChatName, 120)
+    })
+    if (next.size > MAX_BINDING_ENTRIES) {
+      const oldest = Array.from(next.values())
+        .filter((item) => item.conversationKey !== handle.conversationKey)
+        .sort((a, b) => a.updatedAt - b.updatedAt)[0]
+      next.delete(oldest.conversationKey)
+    }
+    await this.replyHandles.save(Array.from(next.values()))
+    this.replyHandlesMap = next
   }
 
   getRequest(requestId: string): BridgeRequestRecord | undefined {
@@ -462,6 +614,10 @@ export class BridgeStore {
     return found ? structuredClone(found) : undefined
   }
 
+  listQuestions(): QuestionRecord[] {
+    return Array.from(this.questionsMap.values()).map((item) => structuredClone(item))
+  }
+
   findQuestionByMessage(messageId: string): QuestionRecord | undefined {
     for (const item of this.questionsMap.values()) {
       if (item.messageId === messageId) return structuredClone(item)
@@ -559,4 +715,23 @@ export class BridgeStore {
       this.chatNames = new Map(entries.map((e) => [e.chatId, e]))
     })
   }
+}
+
+/** Valid route verification entries from storage, newest first; anything malformed is dropped. */
+function parseRouteVerifications(raw: unknown): RouteVerification[] {
+  if (!Array.isArray(raw)) return []
+  const byKey = new Map<string, RouteVerification>()
+  for (const item of raw) {
+    if (
+      !isObject(item) || typeof item.key !== 'string' || !item.key ||
+      typeof item.verifiedAt !== 'string' || !Number.isFinite(Date.parse(item.verifiedAt))
+    ) continue
+    const entry: RouteVerification = { key: item.key, verifiedAt: item.verifiedAt }
+    if (typeof item.botName === 'string') entry.botName = item.botName
+    const prev = byKey.get(entry.key)
+    if (!prev || Date.parse(prev.verifiedAt) < Date.parse(entry.verifiedAt)) byKey.set(entry.key, entry)
+  }
+  return Array.from(byKey.values())
+    .sort((a, b) => Date.parse(b.verifiedAt) - Date.parse(a.verifiedAt))
+    .slice(0, MAX_ROUTE_VERIFICATIONS)
 }

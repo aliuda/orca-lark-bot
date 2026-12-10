@@ -163,6 +163,23 @@ function extractPostText(parsed: Record<string, unknown>, opts?: DescribeOptions
   return chunks.join('\n').trim()
 }
 
+/**
+ * Feishu `card_msg_content_type` value that makes `GET /im/v1/messages[/:id]` return the card JSON
+ * as it was sent (default: a lossy "received" structure that, for most schema 2.0 cards, is only
+ * "请升级至最新版本客户端，以查看内容").
+ */
+export const CARD_MSG_CONTENT_TYPE = 'user_card_content'
+
+/** Inner text of a whole-string grey line (`<font color="grey">…</font>`), else null. */
+const GREY_ONLY_RE = /^<font\s+color\s*=\s*["']?gr[ae]y["']?\s*>([\s\S]*)<\/font>$/i
+/**
+ * Metadata this plugin writes in grey (current and older card versions): run details / footers
+ * (`Bot: … · Request:` / `Notify:`), `事项卡 · …`, `运行详情`, the Owner-DM source note, and any
+ * line ending in a request / notify / question id. Other grey text (an item description, a late
+ * delivery note) is prose and is kept.
+ */
+const META_FOOTER_RE = /^(?:Bot: [^\n]*·\s*(?:Request|Notify):|事项卡 · |运行详情\s*(?:·|$)|来源：白名单群聊)|·\s*`?(?:req|ntf|q)_[\w-]+`?\s*$/
+
 /** Card keys that hold no reader-facing text (button payloads, links, dialogs, input hints, config). */
 const CARD_SKIPPED_KEYS = new Set(['value', 'behaviors', 'config', 'placeholder', 'confirm', 'alt', 'multi_url', 'card_link', 'url'])
 
@@ -170,15 +187,16 @@ const CARD_SKIPPED_KEYS = new Set(['value', 'behaviors', 'config', 'placeholder'
 const CARD_UPGRADE_PLACEHOLDER = /请升级至最新版本客户端[，,]?\s*以查看内容/g
 
 /**
- * Card markdown as plain text: `<at>` / `<person>` become `@名字` (their ids dropped), formatting
- * tags (`<font>`, `<text_tag>`, `<link>`...) are removed, and any id that is still left (open_id,
- * chat_id, union_id, app_id) is masked, so raw card JSON never hands a Feishu id to the Bot.
+ * Card markdown as Bot-readable text: inline `<text_tag>` becomes `[Name]`, `<at>` / `<person>` become
+ * `@名字` (their ids dropped), `<br>` becomes a newline, and any id that is still left (open_id,
+ * chat_id, union_id, app_id) is masked, so raw card JSON never hands a Feishu id to the Bot. Other
+ * markup (`<font>` …) is kept as written.
  */
 function cleanCardText(text: string): string {
   return text
+    .replace(/<text_tag[^>]*>([\s\S]*?)<\/text_tag>/gi, '[$1]')
     .replace(/<(at|person)\b[^>]*>([^<]*)<\/\1>/gi, (_m, _tag: string, inner: string) => `@${inner.trim() || '某人'}`)
     .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<\/?[a-z_]+(?:\s[^<>]*)?>/gi, '')
     .replace(/\b(?:ou|oc|on|cli)_[A-Za-z0-9]{6,}/g, '[id]')
     .replace(CARD_UPGRADE_PLACEHOLDER, '')
     .trim()
@@ -188,6 +206,9 @@ function cleanCardText(text: string): string {
  * Collects human-readable strings (`title` / `text` / `content`) from a card payload, bounded. Works
  * on both what Feishu returns by default (the receive-event card structure) and the card JSON as it
  * was sent (`card_msg_content_type=user_card_content`, schema 1.0 or 2.0: header, elements, body).
+ * Buttons (`完成 / 暂缓 / 取消`, option labels), generated grey metadata footers, panel header chrome,
+ * link / payload keys, localized duplicates and the `config` block (whose `summary` repeats the
+ * header) are skipped.
  */
 function extractCardText(parsed: unknown): string {
   const parts: string[] = []
@@ -198,6 +219,12 @@ function extractCardText(parsed: unknown): string {
       return
     }
     if (!isRecord(node)) return
+    if (node.tag === 'button') return
+    // Panel headers are chrome (`展开全文（约 N 字）`); their folded elements are content.
+    if (node.tag === 'collapsible_panel') {
+      walk(node.elements, depth + 1)
+      return
+    }
     if (node.tag === 'at') {
       parts.push(atNodeText(node))
       return
@@ -208,10 +235,12 @@ function extractCardText(parsed: unknown): string {
       if (parts.length >= MAX_CARD_TEXT_PARTS) return
       if (CARD_SKIPPED_KEYS.has(key) || (hasDefault && key.startsWith('i18n'))) continue
       if (typeof val === 'string') {
-        if (key === 'title' || key === 'text' || key === 'content') {
-          const clean = cleanCardText(val)
-          if (clean) parts.push(clean)
-        }
+        if (key !== 'title' && key !== 'text' && key !== 'content') continue
+        const text = val.trim()
+        const grey = GREY_ONLY_RE.exec(text)?.[1].trim()
+        if (grey !== undefined && (!grey || META_FOOTER_RE.test(grey))) continue
+        const clean = cleanCardText(text)
+        if (clean) parts.push(clean)
       } else {
         walk(val, depth + 1)
       }
@@ -359,13 +388,6 @@ export function parseRawMessageItems(rawItems: unknown): LarkMessageItem[] {
 }
 
 /**
- * Asks the message read APIs (`GET /open-apis/im/v1/messages` and `/messages/:message_id`) for cards
- * as they were sent. Without it Feishu returns its receive-event card structure, which for most
- * cards (schema 2.0, newer components) is only "请升级至最新版本客户端，以查看内容".
- */
-export const CARD_CONTENT_TYPE = 'user_card_content'
-
-/**
  * Query string of `GET /open-apis/im/v1/messages` (newest first). `end_time` is sent for the chat
  * container only: Feishu does not support time ranges for `thread`.
  */
@@ -380,7 +402,8 @@ export function historyQueryParams(params: {
     container_id: params.container.type === 'chat' ? params.container.chatId : params.container.threadId,
     sort_type: 'ByCreateTimeDesc',
     page_size: String(Math.max(1, Math.min(50, Math.floor(params.pageSize)))),
-    card_msg_content_type: CARD_CONTENT_TYPE
+    // Cards in the history come back as sent (see `CARD_MSG_CONTENT_TYPE`).
+    card_msg_content_type: CARD_MSG_CONTENT_TYPE
   }
   if (params.container.type === 'chat' && params.endTimeSec !== undefined && Number.isFinite(params.endTimeSec)) {
     query.end_time = String(Math.floor(params.endTimeSec))

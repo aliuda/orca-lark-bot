@@ -11,7 +11,7 @@ import { CARD_ACTION_ERROR_RESPONSE, encodeCardActionAck, parseCardActionEvent }
 import { ImageTooLargeError } from './images'
 import {
   buildHistoryQuery,
-  CARD_CONTENT_TYPE,
+  CARD_MSG_CONTENT_TYPE,
   describeMessageContent,
   parseChatMembers,
   parseRawMessageItems
@@ -700,7 +700,7 @@ export class FeishuDirectTransport implements LarkTransport {
   async getMessage(messageId: string, signal?: AbortSignal): Promise<LarkMessageItem[]> {
     const data = await this.apiRequest<{ items?: unknown }>(
       'GET',
-      `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}?card_msg_content_type=${CARD_CONTENT_TYPE}`,
+      `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}?card_msg_content_type=${CARD_MSG_CONTENT_TYPE}`,
       undefined,
       signal
     )

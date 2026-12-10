@@ -92,7 +92,7 @@
       {
         "key": "botRoutes",
         "title": "Additional Bot Routes",
-        "description": "Optional /<BotName> routes for multi-bot dispatch, one per line as BotName=WebhookURL (or JSON {\"BotName\":\"WebhookURL\"}). URLs are never logged or shown in plaintext.",
+        "description": "Recommended: edit routes in the Lark Bot panel (route table + editor, with per-line diagnostics); this is the raw text the panel writes. One /<BotName> route per line as BotName=WebhookURL (JSON {\"BotName\":\"WebhookURL\"} is also read). Lines starting with # are ignored; the panel keeps lines that never took effect as '# 无效（...）：' comments. URLs are never logged or shown in plaintext.",
         "type": "string",
         "default": "",
         "multiline": true,
