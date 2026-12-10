@@ -1,7 +1,8 @@
 // Read-only @Owner watch (Item 232 P0.1): wire metadata, matching, broadcast tagging, batch
 // lifecycle on a fake clock, fences, byte cap / split, metadata_only, atomic publish, the
 // reply-chain context window, and zero side effects on the command paths.
-import { mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -13,6 +14,7 @@ import { FeishuNodeSdkTransport } from './lark/node-sdk-transport'
 import {
   buildWatchEnvelopes,
   detectBroadcast,
+  encodeWithinCap,
   matchOwnerMention,
   OwnerMentionWatch,
   parseWatchChatIds,
@@ -144,18 +146,29 @@ interface UnitHarness {
   observe(m: LarkIncomingMessage): void
 }
 
-async function unit(options: { textMode?: WatchTextMode; transport?: boolean; chats?: string } = {}): Promise<UnitHarness> {
-  const root = await tempRoot()
+async function unit(
+  options: {
+    textMode?: WatchTextMode
+    transport?: boolean
+    chats?: string
+    inboxRoot?: string
+    protectedDirs?: string[]
+    afterStage?: () => Promise<void>
+  } = {}
+): Promise<UnitHarness> {
+  const root = options.inboxRoot ?? (await tempRoot())
   const clock = new FakeClock(T0)
   const transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
-  const owner = { state: { ownerOpenId: OWNER_ID, ownerDmChatId: 'oc_dm', pairedAt: T0 - 1000, pairingEpoch: EPOCH_A } as OwnerPairingState }
+  const owner = { state: { ownerOpenId: OWNER_ID, ownerDmChatId: 'oc_dm', pairedAt: T0 - 1000, pairingEpoch: EPOCH_A, pairingAppId: 'cli_team_app' } as OwnerPairingState }
   const settings = { appId: 'cli_team_app', watchChatIds: options.chats ?? WATCHED }
   const watch = new OwnerMentionWatch({
     config: { appId: settings.appId, watchChatIdsRaw: settings.watchChatIds, textMode: options.textMode ?? 'full', inboxRoot: root },
     getTransport: () => (options.transport === false ? null : transport),
     getOwnerState: () => structuredClone(owner.state),
     names: { chatName: () => '项目群', memberName: (_c, id) => (id === 'ou_zhang' ? '张三' : undefined) },
-    clock
+    clock,
+    protectedDirs: options.protectedDirs ?? [],
+    testHooks: { afterStage: options.afterStage }
   })
   return { watch, clock, transport, root, owner, settings, observe: (m) => watch.observe(m, structuredClone(owner.state), settings) }
 }
@@ -432,7 +445,7 @@ test('pending key cap: the 51st conversation evicts the oldest pending batch (co
   }
 })
 
-test('pending key cap never cancels an in-flight publish; only buffered batches are evicted', async () => {
+test('pending key cap evicts the OLDEST entry even in flight (design: abort, then clear); counted once, nothing published', async () => {
   const h = await unit()
   try {
     h.transport.listMessagesDelayMs = 30
@@ -442,12 +455,12 @@ test('pending key cap never cancels an in-flight publish; only buffered batches 
       h.clock.advance(10)
       h.observe(msg({ messageId: `om_q${i}`, rootId: `om_qroot${i}` }))
     }
-    // 52 keys vs cap 50: the two oldest *pending* batches go, the in-flight one survives.
+    // 52 keys vs cap 50: the in-flight entry (oldest) and the oldest pending one go.
     assert.equal(h.watch.getStatus().watchSkippedCounts.overflow, 2)
     await h.watch.idle()
-    const envs = await readEnvelopes(h.root)
-    assert.deepEqual(envs.map((e) => e.body.triggers.map((t) => t.message_id)).flat(), ['om_live'])
-    assert.equal(h.watch.getStatus().watchSkippedCounts.fenced ?? 0, 0)
+    assert.equal((await inboxFiles(h.root)).length, 0, 'the aborted in-flight batch never publishes')
+    assert.equal(h.watch.getStatus().watchSkippedCounts.fenced ?? 0, 0, 'its loss is counted once, as overflow')
+    assert.equal(h.watch.getStatus().watchDropped, 2)
   } finally {
     await rm(h.root, { recursive: true, force: true })
   }
@@ -648,13 +661,18 @@ test('atomic publish: staging -> inbox rename, 0600 file in 0700 dirs, valid env
     assert.equal(raw.includes('docs.example.com'), false, 'URLs redacted')
     for (const id of ['ou_zhang', 'ou_owner', 'ou_li']) assert.equal(raw.includes(id), false, id)
 
-    // Crash debris in staging: never in the watched leaf; old leftovers are cleaned at start.
-    const debris = join(h.root, 'staging', 'plugin', 'wch_dead.tmp')
-    await writeFile(debris, '{}', { mode: 0o600 })
-    await utimes(debris, (T0 - 7_200_000) / 1000, (T0 - 7_200_000) / 1000)
+    // Crash debris in staging: never in the watched leaf. Only THIS producer's own old names are
+    // cleaned; foreign files (any name, any age) are never touched.
+    const old = (T0 - 7_200_000) / 1000
+    const debris = join(h.root, 'staging', 'plugin', 'wch_0123456789abcdef01234567.0123456789ab.tmp')
+    const foreign = ['wch_dead.tmp', 'notes.txt'].map((n) => join(h.root, 'staging', 'plugin', n))
+    for (const f of [debris, ...foreign]) {
+      await writeFile(f, '{}', { mode: 0o600 })
+      await utimes(f, old, old)
+    }
     assert.equal((await inboxFiles(h.root)).length, 1)
     assert.equal(await h.watch.startMaintenance(), 1)
-    assert.deepEqual(await readdir(join(h.root, 'staging', 'plugin')), [])
+    assert.deepEqual(await readdir(join(h.root, 'staging', 'plugin')), ['notes.txt', 'wch_dead.tmp'])
   } finally {
     await rm(h.root, { recursive: true, force: true })
   }
@@ -720,7 +738,7 @@ interface WorkerHarness {
   mounted: Awaited<ReturnType<typeof mountWorker>>
 }
 
-async function worker(watch: boolean, owner: OwnerPairingState): Promise<WorkerHarness> {
+async function worker(watch: boolean, owner: OwnerPairingState, extra: Record<string, string> = {}): Promise<WorkerHarness> {
   const root = await tempRoot()
   const clock = new FakeClock(T0)
   const transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
@@ -736,17 +754,20 @@ async function worker(watch: boolean, owner: OwnerPairingState): Promise<WorkerH
     createDispatcher: () => dispatcher,
     startCallbackServer: false,
     now: () => clock.now(),
-    watchClock: clock
+    watchClock: clock,
+    watchProtectedDirs: []
   })
   const host = mockHost({
     settings: {
       appId: 'cli_team_app',
       domain: 'https://open.feishu.cn',
       targetBot: 'Rotta',
-      webhookUrl: 'https://orca.local/webhook/rotta',
+      // The dispatcher is injected: the route only needs to be non-empty, never a real destination.
+      webhookUrl: `injected-dispatcher:${randomUUID()}`,
       allowedChatIds: WATCHED,
       autoConnect: true,
-      ...(watch ? { watchChatIds: WATCHED, watchInboxDir: root } : {})
+      ...(watch ? { watchChatIds: WATCHED, watchInboxDir: root } : {}),
+      ...extra
     },
     secrets: { [SECRET_APP_SECRET]: 'test-only' },
     storage: { 'bridge:owner:v1': owner as Record<string, string | number> }
@@ -916,16 +937,299 @@ test('engine: an App ID saved from the panel rebuilds the watch (no silent confi
   try {
     const ctl = getActiveBridgeController()!
     const first = ctl.engine.getOwnerWatch()!
+    const firstEpoch = ctl.store.getOwnerState().pairingEpoch
+    assert.equal(ctl.store.getOwnerState().pairingAppId, 'cli_team_app')
     await h.mounted.request('bridge.updateSettings', { appId: 'cli_new_app' })
+    await new Promise((r) => setTimeout(r, 20))
     const second = ctl.engine.getOwnerWatch()!
     assert.notEqual(second, first)
     assert.equal(first.enabled, false)
+    // The app-scoped pairing is invalidated: a NEW epoch, bound to the new App ID.
+    const owner = ctl.store.getOwnerState()
+    assert.equal(owner.pairingAppId, 'cli_new_app')
+    assert.ok(owner.pairingEpoch && owner.pairingEpoch !== firstEpoch && owner.pairingEpoch !== EPOCH_A)
     await h.transport.simulateIncoming(msg({ messageId: 'om_after_appid' }))
     assert.equal(second.getStatus().watchSkippedCounts.config_stale, undefined)
     h.clock.advance(8_000)
     await second.idle()
     const [env] = await readEnvelopes(h.root)
     assert.equal(env.recipient_binding.app_id, 'cli_new_app')
+    assert.equal(env.recipient_binding.pairing_epoch, owner.pairingEpoch)
+    const binding = JSON.parse(await readFile(join(h.root, 'watch-binding.json'), 'utf8'))
+    assert.deepEqual({ ...binding, updated_at_ms: 0 }, {
+      schema_version: 1, kind: 'watch_binding', active: true, app_id: 'cli_new_app', paired: true,
+      pairing_epoch: owner.pairingEpoch, watch_text_mode: 'full', updated_at_ms: 0
+    })
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------------------------
+// Review R1: final fence, transport binding, filesystem boundary, binding record, budgets
+// ---------------------------------------------------------------------------------------------
+
+test('final fence: unpair, epoch rotation or dispose after the staging fsync (before rename) publish nothing; the staged file is removed', async () => {
+  for (const revoke of ['unpair', 'epoch', 'dispose'] as const) {
+    let h: UnitHarness | undefined
+    h = await unit({
+      afterStage: async () => {
+        if (revoke === 'unpair') h!.owner.state = {}
+        else if (revoke === 'epoch') h!.owner.state = { ...h!.owner.state, pairingEpoch: EPOCH_B }
+        else h!.watch.dispose()
+      }
+    })
+    try {
+      h.observe(msg({ messageId: `om_rv_${revoke}` }))
+      h.clock.advance(8_000)
+      await h.watch.idle()
+      assert.equal((await inboxFiles(h.root)).length, 0, `${revoke}: nothing reached the inbox`)
+      assert.deepEqual(await readdir(join(h.root, 'staging', 'plugin')), [], `${revoke}: staging file removed`)
+      assert.equal(h.watch.getStatus().watchSkippedCounts.fenced, 1, `${revoke}: counted once`)
+    } finally {
+      await rm(h.root, { recursive: true, force: true })
+    }
+  }
+})
+
+test('a batch revoked before its timer fires never starts a history read', async () => {
+  const h = await unit()
+  try {
+    h.observe(msg({ messageId: 'om_pre' }))
+    h.owner.state = { ...h.owner.state, pairingEpoch: EPOCH_B }
+    h.clock.advance(8_000)
+    await h.watch.idle()
+    assert.equal(h.transport.listMessagesCalls.length, 0)
+    assert.equal(h.watch.getStatus().watchSkippedCounts.fenced, 1)
+    assert.equal((await inboxFiles(h.root)).length, 0)
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('transport binding: events from another App ID or a replaced transport are ignored; an epoch minted for another app never matches', async () => {
+  const h = await unit()
+  try {
+    const state = structuredClone(h.owner.state)
+    h.watch.observe(msg({ messageId: 'om_o1' }), state, h.settings, { appId: 'cli_old_app', live: () => true })
+    h.watch.observe(msg({ messageId: 'om_o2' }), state, h.settings, { appId: 'cli_team_app', live: () => false })
+    assert.equal(h.watch.getStatus().watchSkippedCounts.stale_transport, 2)
+    let asked = 0
+    const other = new OwnerMentionWatch({
+      config: { appId: 'cli_team_app', watchChatIdsRaw: WATCHED, textMode: 'full', inboxRoot: h.root },
+      getTransport: () => h.transport,
+      getOwnerState: () => ({ ...state, pairingAppId: 'cli_old_app' }),
+      onEpochNeeded: () => asked++,
+      clock: h.clock
+    })
+    other.observe(msg({ messageId: 'om_o3' }), { ...state, pairingAppId: 'cli_old_app' }, h.settings, {
+      appId: 'cli_team_app',
+      live: () => true
+    })
+    assert.equal(other.getStatus().watchSkippedCounts.no_pairing_epoch, 1)
+    assert.equal(asked, 1)
+    other.dispose()
+    h.watch.observe(msg({ messageId: 'om_o4' }), state, h.settings, { appId: 'cli_team_app', live: () => true })
+    h.clock.advance(8_000)
+    await h.watch.idle()
+    assert.deepEqual((await readEnvelopes(h.root)).map((e) => e.body.triggers[0].message_id), ['om_o4'])
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('filesystem boundary: a protected tree (exact, case variant, alias link) or a linked leaf is refused before any mutation', async () => {
+  const base = await realpath(await tempRoot())
+  try {
+    const guarded = join(base, 'guarded-tree')
+    await mkdir(guarded)
+    await symlink(guarded, join(base, 'alias'))
+    const roots = [join(guarded, 'events'), join(base, 'alias', 'events'), guarded]
+    // APFS is case-insensitive by default: the variant names the very same directory.
+    if (await stat(join(base, 'GUARDED-TREE')).catch(() => null)) roots.push(join(base, 'GUARDED-TREE', 'events'))
+    for (const root of roots) {
+      const h = await unit({ inboxRoot: root, protectedDirs: [guarded] })
+      h.observe(msg({ messageId: 'om_guard' }))
+      h.clock.advance(8_000)
+      await h.watch.idle()
+      assert.equal(await h.watch.startMaintenance(), 0)
+      assert.match(h.watch.getStatus().watchError ?? '', /protected_location/, root)
+      assert.deepEqual(await readdir(guarded), [], `${root}: nothing created inside the protected tree`)
+    }
+
+    // A pre-existing linked leaf (staging -> elsewhere) is refused; its target stays untouched.
+    const root = join(base, 'events')
+    const elsewhere = join(base, 'elsewhere')
+    await mkdir(root)
+    await mkdir(elsewhere)
+    await symlink(elsewhere, join(root, 'staging'))
+    const h = await unit({ inboxRoot: root, protectedDirs: [guarded] })
+    h.observe(msg({ messageId: 'om_link' }))
+    h.clock.advance(8_000)
+    await h.watch.idle()
+    assert.match(h.watch.getStatus().watchError ?? '', /not_a_real_directory/)
+    assert.deepEqual(await readdir(elsewhere), [])
+    assert.equal((await inboxFiles(root)).length, 0)
+  } finally {
+    await rm(base, { recursive: true, force: true })
+  }
+})
+
+test('binding record: current app, epoch and privacy mode for the Broker (0600, atomic); unpair and switch-off are published', async () => {
+  const h = await unit()
+  const read = async () => {
+    const p = join(h.root, 'watch-binding.json')
+    assert.equal((await stat(p)).mode & 0o777, 0o600)
+    const d = JSON.parse(await readFile(p, 'utf8'))
+    return { ...d, updated_at_ms: 0 }
+  }
+  const base = { schema_version: 1, kind: 'watch_binding', app_id: 'cli_team_app', watch_text_mode: 'full', updated_at_ms: 0 }
+  try {
+    await h.watch.startMaintenance()
+    assert.deepEqual(await read(), { ...base, active: true, paired: true, pairing_epoch: EPOCH_A })
+    h.owner.state = {}
+    h.watch.syncBinding()
+    await h.watch.idle()
+    assert.deepEqual(await read(), { ...base, active: true, paired: false, pairing_epoch: null })
+    h.watch.dispose({ revoke: true })
+    await h.watch.idle()
+    assert.deepEqual(await read(), { ...base, active: false, paired: false, pairing_epoch: null })
+    assert.deepEqual((await readdir(h.root)).filter((n) => n.endsWith('.tmp')), [])
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+  const m = await unit({ textMode: 'metadata_only' })
+  try {
+    await m.watch.startMaintenance()
+    const d = JSON.parse(await readFile(join(m.root, 'watch-binding.json'), 'utf8'))
+    assert.equal(d.watch_text_mode, 'metadata_only')
+  } finally {
+    await rm(m.root, { recursive: true, force: true })
+  }
+})
+
+test('pre-ACK work is O(mentions): a large rich post is not parsed or expanded in observe, only at flush', async () => {
+  const h = await unit()
+  try {
+    const lines = Array.from({ length: 2_000 }, (_, i) => [{ tag: 'text', text: `第${i}行内容` }])
+    const rawContent = JSON.stringify({ zh_cn: { title: '长文', content: [[{ tag: 'at', user_id: '@_user_1' }], ...lines] } })
+    const big = msg({ messageId: 'om_big', messageType: 'post', text: '', rawContent })
+    const original = JSON.parse
+    let parses = 0
+    JSON.parse = ((...args: Parameters<typeof JSON.parse>) => {
+      parses++
+      return original(...args)
+    }) as typeof JSON.parse
+    try {
+      h.observe(big)
+    } finally {
+      JSON.parse = original
+    }
+    assert.equal(parses, 0, 'observe never parses the raw content')
+    h.clock.advance(8_000)
+    await h.watch.idle()
+    const [env] = await readEnvelopes(h.root)
+    assert.ok(env.body.triggers[0].text.length > 0, 'expanded after the ACK')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('retained memory is charged in UTF-8 bytes: CJK batches hit the 200 KB budget (UTF-16 counting would not)', async () => {
+  const h = await unit()
+  try {
+    const cjk = '合'.repeat(3_990)
+    for (let i = 0; i < 20; i++) {
+      h.clock.advance(10)
+      h.observe(msg({ messageId: `om_cjk${i}`, rootId: `om_cjkroot${i}`, text: cjk, rawContent: JSON.stringify({ text: cjk }) }))
+    }
+    // 256 + 11,970 + 11,981 = 24,207 bytes each: 8 fit in 200,000, so 12 oldest are evicted.
+    assert.equal(h.watch.getStatus().watchSkippedCounts.overflow, 12)
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('inbox budget: concurrent publishers serialize the last slot (exactly one publishes, the other is counted inbox_full)', async () => {
+  const h = await unit({ transport: false })
+  try {
+    await h.watch.startMaintenance()
+    const inbox = join(h.root, 'inbox', 'plugin')
+    for (let i = 0; i < WATCH_LIMITS.inboxMaxFiles - 1; i++) await writeFile(join(inbox, `seed-${i}.json`), '{}')
+    h.observe(msg({ messageId: 'om_slot_a', rootId: 'om_slotroot_a' }))
+    h.observe(msg({ messageId: 'om_slot_b', rootId: 'om_slotroot_b' }))
+    h.clock.advance(8_000) // both detach in the same tick
+    await h.watch.idle()
+    assert.equal((await readdir(inbox)).length, WATCH_LIMITS.inboxMaxFiles)
+    assert.equal(h.watch.getStatus().watchPublished, 1)
+    assert.equal(h.watch.getStatus().watchSkippedCounts.inbox_full, 1)
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('16 KB invariant: metadata is bounded at ingress, an invalid App ID disables the watch, and the final bytes are checked', async () => {
+  const h = await unit()
+  try {
+    h.observe(msg({ messageId: `om_${'x'.repeat(200)}` }))
+    h.observe(msg({ messageId: 'om_type', messageType: 'x'.repeat(64) }))
+    assert.equal(h.watch.getStatus().watchSkippedCounts.bad_metadata, 2)
+    const env = buildWatchEnvelopes(input([trigger(1, 'hi')], 0, ''))[0]
+    assert.equal(typeof encodeWithinCap(env), 'string')
+    assert.equal(encodeWithinCap({ ...env, delivery_id: 'x'.repeat(WATCH_LIMITS.envelopeMaxBytes) }), null)
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+  const bad = new OwnerMentionWatch({
+    config: { appId: `cli_${'a'.repeat(200)}`, watchChatIdsRaw: WATCHED, textMode: 'full', inboxRoot: '/nonexistent-root' },
+    getTransport: () => null,
+    getOwnerState: () => ({})
+  })
+  assert.equal(bad.enabled, false)
+  assert.equal(bad.getStatus().watchError, 'invalid_app_id')
+})
+
+test('broadcast tag at Unicode punctuation boundaries; plain prose and embedded tokens never tag', () => {
+  const tagged = ['请看，@_all 开会', '通知：@_all', '好！@_all', '(@_all)', '「@_all」']
+  for (const text of tagged) {
+    assert.equal(detectBroadcast({ mentions: [OWNER_MENTION], messageType: 'text', rawContent: JSON.stringify({ text: `@_user_1 ${text}` }) }), true, text)
+  }
+  for (const text of ['@all 开会', 'mail@_all', '@_allx', 'all hands']) {
+    assert.equal(detectBroadcast({ mentions: [OWNER_MENTION], messageType: 'text', rawContent: JSON.stringify({ text }) }), false, text)
+  }
+  // Broadcast-only (no Owner mention) still never matches.
+  assert.deepEqual(matchOwnerMention(msg({ mentions: [{ key: '@_all', openId: 'all', name: '所有人' }] }), CTX), {
+    matched: false,
+    reason: 'owner_not_mentioned'
+  })
+})
+
+test('forbidden fields are object keys, not words: a message literally saying "open_id" is valid', () => {
+  const env = buildWatchEnvelopes(input([trigger(1, 'open_id')], 0, ''))[0]
+  assert.deepEqual(validateWatchEnvelope(env), [])
+  const bad = { ...env, body: { ...env.body, triggers: [{ ...env.body.triggers[0], open_id: 'ou_x' }] } }
+  assert.deepEqual(validateWatchEnvelope(bad), ['body carries a forbidden field'])
+})
+
+test('engine: discovery overlap (@bot + @Owner in a watched, non-allowlisted group) keeps discovery and defers all watch work past the ACK', async () => {
+  const h = await worker(true, { ...LEGACY_OWNER, pairingEpoch: EPOCH_A }, { watchChatIds: `${WATCHED}\noc_disc` })
+  try {
+    await new Promise((r) => setTimeout(r, 20))
+    const m = msg({
+      messageId: 'om_disc',
+      chatId: 'oc_disc',
+      text: '@_user_9 @_user_1 看下',
+      rawContent: JSON.stringify({ text: '@_user_9 @_user_1 看下' }),
+      mentions: [{ key: '@_user_9', openId: 'ou_bot_demo', name: 'Rotta' }, OWNER_MENTION]
+    })
+    await h.transport.simulateIncoming(m)
+    const watch = getActiveBridgeController()!.engine.getOwnerWatch()!
+    assert.ok(watch.getStatus().watchMatchedAt)
+    assert.equal(h.transport.listMessagesCalls.length, 0, 'no history read before the debounce')
+    assert.equal(h.transportWrites(), 0, 'discovery stays silent in Feishu')
+    h.clock.advance(8_000)
+    await watch.idle()
+    assert.equal((await inboxFiles(h.root)).length, 1)
   } finally {
     await rm(h.root, { recursive: true, force: true })
   }

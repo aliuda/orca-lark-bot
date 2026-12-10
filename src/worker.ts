@@ -80,6 +80,8 @@ export interface WorkerTestOverrides {
   receiptPatchDelayMs?: number
   /** Clock for the read-only @Owner watch (fake timers in tests). */
   watchClock?: WatchClock
+  /** Temporary stand-ins for the trees the watch must never write into. */
+  watchProtectedDirs?: string[]
   /** Mock fetch/sleep/clock for the one-click app creation client. */
   registrationClient?: AppRegistrationClientOptions
   /** Skips on-disk plugin folder detection. */
@@ -245,6 +247,7 @@ export class BridgeWorkerController {
       onSnapshotChanged: (snapshot) => {
         this.pushSnapshot(snapshot)
         void this.syncStatusBar(snapshot)
+        this.syncOwnerWatchBinding()
       },
       onNotify: (title, body) => {
         void this.orca.host.call('notifications.show', { title, body }).catch(() => undefined)
@@ -500,7 +503,8 @@ export class BridgeWorkerController {
     if (this.stopped) return
     const { ids, invalid } = parseWatchChatIds(this.settings.watchChatIds ?? '')
     if (ids.length === 0) {
-      this.engine.setOwnerWatch(null)
+      // Switched off: the old instance publishes an inactive binding, so the Broker holds its work.
+      this.engine.setOwnerWatch(null, undefined, { revoke: true })
       return
     }
     const config: WatchConfig = {
@@ -523,13 +527,44 @@ export class BridgeWorkerController {
       names: this.engine.watchNameLookup(),
       clock: this.overrides?.watchClock,
       onStatusChanged: () => this.engine.emitSnapshot(),
-      log: (msg) => this.orca.log(msg)
+      onEpochNeeded: () => this.syncOwnerWatchBinding(),
+      log: (msg) => this.orca.log(msg),
+      ...(this.overrides?.watchProtectedDirs ? { protectedDirs: this.overrides.watchProtectedDirs } : {})
     })
     this.engine.setOwnerWatch(watch, info)
     void watch.startMaintenance()
-    void this.engine.ensurePairingEpoch().catch((err: unknown) => {
-      this.orca.log(`owner watch: pairing epoch init failed: ${err instanceof Error ? err.message : String(err)}`)
-    })
+    this.syncOwnerWatchBinding()
+  }
+
+  private bindingSync: Promise<void> | null = null
+
+  /**
+   * Keeps the watch's app-scoped pairing epoch and the Broker-facing binding descriptor current
+   * (pair, unpair, App ID or privacy-mode change). Asynchronous, off every command path, coalesced.
+   */
+  private syncOwnerWatchBinding(): void {
+    const watch = this.engine.getOwnerWatch()
+    if (!watch || !watch.enabled || this.stopped) return
+    if (this.bindingSync) return
+    const appId = this.settings.appId
+    const owner = this.store.getOwnerState()
+    const needsEpoch = Boolean(owner.ownerOpenId) && (!owner.pairingEpoch || owner.pairingAppId !== appId)
+    if (!needsEpoch) {
+      watch.syncBinding()
+      return
+    }
+    this.bindingSync = this.engine
+      .ensurePairingEpoch(appId)
+      .then(
+        () => undefined,
+        (err: unknown) => {
+          this.orca.log(`owner watch: pairing epoch init failed: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      )
+      .finally(() => {
+        this.bindingSync = null
+        if (this.engine.getOwnerWatch() === watch) watch.syncBinding()
+      })
   }
 
   private async reloadConfig(): Promise<void> {
@@ -627,10 +662,13 @@ export class BridgeWorkerController {
       }
       this.engine.emitSnapshot()
 
+      // The read-only watch accepts events only from THIS transport while it is the live one,
+      // authenticated for this App ID (a stopping transport can never relabel traffic).
+      const origin = { appId: this.settings.appId, live: () => this.transport === transport && !this.stopped }
       await transport.start(
         // Resolves after durable acceptance (Phase 1) so the transport can ACK; `completion`
         // carries the asynchronous Phase 2.
-        (msg) => this.engine.acceptIncomingMessage(msg),
+        (msg) => this.engine.acceptIncomingMessage(msg, origin),
         (status) => {
           if (this.transport === transport) this.applyTransportStatus(status)
         },

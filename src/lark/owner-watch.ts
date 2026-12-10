@@ -5,16 +5,18 @@
 // text locally, and atomically publishes a byte-capped envelope into the Triage Broker's inbox.
 //
 // Hard rules:
-// - `observe` is synchronous, O(mentions), never awaits and never writes to storage or Feishu.
+// - `observe` is synchronous, O(mentions), never awaits, never parses or expands message text, and
+//   never writes to storage or Feishu. Expansion and sanitization run after the ACK, at flush.
 // - It never replies, reacts, notifies, or changes any command / guard decision.
 // - Text neutralization is local (`sanitizeWatchText`); the shared `neutralizeReferenceText` used
 //   by Owner commands is not touched.
 // - Fail closed: missing wire metadata, an unpaired Owner or a missing pairing epoch never match.
 
 import { createHash, randomUUID } from 'node:crypto'
-import { lstat, mkdir, open, readdir, rename, unlink, chmod } from 'node:fs/promises'
+import { renameSync } from 'node:fs'
+import { chmod, lstat, mkdir, open, readdir, realpath, rename, stat, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { OwnerPairingState, WatchStatusSnapshot, WatchTextMode } from '../types'
 
 export type { WatchTextMode }
@@ -34,8 +36,8 @@ export const WATCH_LIMITS = {
   detachesPerHour: 30,
   rollingWindowMs: 3_600_000,
   maxPendingKeys: 50,
-  /** Raw text buffered across every pending batch (UTF-16 code units). */
-  maxPendingChars: 200_000,
+  /** UTF-8 bytes retained across every pending and in-flight batch (design §1.1: 200 KB). */
+  maxPendingBytes: 200_000,
   maxTriggersPerKey: 10,
   maxCharsPerKey: 4_000,
   maxCooldownKeys: 500,
@@ -48,6 +50,8 @@ export const WATCH_LIMITS = {
   contextItemChars: 500,
   /** Producer back-pressure: stop publishing while the inbox leaf already holds this many files. */
   inboxMaxFiles: 2_000,
+  /** ... or this many bytes (design inbox row: 2,000 files or 20 MB). */
+  inboxMaxBytes: 20 * 1024 * 1024,
   stagingMaxAgeMs: 3_600_000,
   publishAttempts: 2
 } as const
@@ -104,6 +108,8 @@ export type WatchSkipReason =
   | 'config_stale'
   | 'duplicate'
   | 'disposed'
+  | 'stale_transport'
+  | 'bad_metadata'
 
 export interface OwnerMentionContext {
   enabled: boolean
@@ -161,8 +167,11 @@ function postHasAtAll(parsed: Record<string, unknown>): boolean {
   return false
 }
 
-/** `@_all` as a standalone token, or the send-side `<at user_id="all">` element. Plain "@all" prose is not. */
-const TEXT_AT_ALL = /(?:^|[\s　(（\[【])@_all(?![A-Za-z0-9_])|<at\s+user_id\s*=\s*["']all["']/
+/**
+ * `@_all` as a standalone token (after start, whitespace, or any Unicode punctuation / symbol such
+ * as `，。：！？`), or the send-side `<at user_id="all">` element. Plain "@all" prose is not.
+ */
+const TEXT_AT_ALL = /(?:^|[\s\p{P}\p{S}])@_all(?![\p{L}\p{N}_])|<at\s+user_id\s*=\s*["']all["']/u
 
 /**
  * Whether the message ALSO @-mentions everyone. Tag-only (`broadcast_also`): it never makes a
@@ -364,6 +373,21 @@ export function buildWatchEnvelopes(input: EnvelopeInput, maxBytes: number = WAT
   })
 }
 
+const FORBIDDEN_KEYS = new Set(['open_id', 'sender_open_id', 'request_id', 'conversation_key', 'thread_link'])
+
+/** Inspects actual object keys (never text values: a message may literally say "open_id"). */
+function hasForbiddenKey(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasForbiddenKey)
+  if (!isRecord(value)) return false
+  return Object.entries(value).some(([k, v]) => FORBIDDEN_KEYS.has(k) || hasForbiddenKey(v))
+}
+
+/** The exact bytes to stage, or null when the final serialization exceeds the 16 KB cap. */
+export function encodeWithinCap(env: WatchEnvelope, maxBytes: number = WATCH_LIMITS.envelopeMaxBytes): string | null {
+  const json = JSON.stringify(env)
+  return utf8Bytes(json) <= maxBytes ? json : null
+}
+
 /** Structural check of a watch envelope (shared with tests; the Broker re-validates independently). */
 export function validateWatchEnvelope(value: unknown): string[] {
   const errors: string[] = []
@@ -384,29 +408,157 @@ export function validateWatchEnvelope(value: unknown): string[] {
   if (typeof body.chat_id !== 'string') errors.push('body.chat_id')
   if (!Array.isArray(body.triggers) || body.triggers.length === 0) errors.push('body.triggers')
   if (!Array.isArray(body.context)) errors.push('body.context')
-  if (/"(?:open_id|sender_open_id|request_id|conversation_key|thread_link)"/.test(JSON.stringify(body))) {
-    errors.push('body carries a forbidden field')
-  }
+  if (hasForbiddenKey(body)) errors.push('body carries a forbidden field')
   if (utf8Bytes(JSON.stringify(value)) > WATCH_LIMITS.envelopeMaxBytes) errors.push('too large')
   return errors
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filesystem boundary: physical root, no-follow leaves, identity-based exclusions
+// ---------------------------------------------------------------------------------------------
+
+export class WatchPathError extends Error {
+  constructor(readonly reason: string) {
+    super(`watch inbox root rejected: ${reason}`)
+    this.name = 'WatchPathError'
+  }
+}
+
+/** Trees a shadow pilot must never write into. Compared by filesystem identity, never by spelling. */
+export function defaultProtectedDirs(home: string = homedir()): string[] {
+  return ['.orca', '.orca-lark-bot-bridge', '.dsh', '.dsh-tui', '.lark-cli', '.ssh', '.claude', '.codex', join('Library', 'Keychains')].map(
+    (p) => join(home, p)
+  )
+}
+
+interface FileId {
+  dev: number
+  ino: number
+}
+
+function sameId(a: FileId, b: FileId): boolean {
+  return a.dev === b.dev && a.ino === b.ino
+}
+
+function errCode(err: unknown): string | undefined {
+  return isRecord(err) && typeof err.code === 'string' ? err.code : undefined
+}
+
+async function idOf(p: string): Promise<FileId | null> {
+  try {
+    const st = await stat(p)
+    return { dev: st.dev, ino: st.ino }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Resolves the configured root to a physical path BEFORE anything is created. The deepest existing
+ * ancestor is canonicalized with realpath (system links such as `/var` are fine). That ancestor and
+ * every parent up to `/` must not be a protected tree, compared by `(dev, ino)`, so case variants
+ * on APFS and aliases cannot slip past. Components below it do not exist yet.
+ */
+export async function resolvePhysicalRoot(configured: string, protectedDirs: readonly string[]): Promise<string> {
+  if (!configured.startsWith('/') || configured.split('/').includes('..')) throw new WatchPathError('not_absolute')
+  const parts = configured.split('/').filter((p) => p && p !== '.')
+  let existing = '/'
+  let i = 0
+  for (; i < parts.length; i++) {
+    const next = join(existing, parts[i])
+    try {
+      await lstat(next)
+    } catch (err) {
+      if (errCode(err) === 'ENOENT') break
+      throw err
+    }
+    existing = next
+  }
+  const base = await realpath(existing)
+  const protectedIds = (await Promise.all(protectedDirs.map(idOf))).filter((x): x is FileId => x !== null)
+  for (let cur = base; ; cur = dirname(cur)) {
+    const id = await idOf(cur)
+    if (id && protectedIds.some((p) => sameId(p, id))) throw new WatchPathError('protected_location')
+    if (dirname(cur) === cur) break
+  }
+  return parts.length > i ? join(base, ...parts.slice(i)) : base
+}
+
+/** One level, never recursive: the directory must end up a real directory (never a link). */
+async function ensureRealDir(dir: string, privateMode: boolean): Promise<FileId> {
+  try {
+    await mkdir(dir, { mode: 0o700 })
+  } catch (err) {
+    if (errCode(err) !== 'EEXIST') throw err
+  }
+  const st = await lstat(dir)
+  if (st.isSymbolicLink() || !st.isDirectory()) throw new WatchPathError('not_a_real_directory')
+  if (privateMode && (st.mode & 0o777) !== 0o700) await chmod(dir, 0o700)
+  return { dev: st.dev, ino: st.ino }
+}
+
+export interface PublishPaths {
+  root: string
+  stagingDir: string
+  inboxDir: string
+}
+
+export interface PreparedPaths extends PublishPaths {
+  ids: { root: FileId; staging: FileId; inbox: FileId }
+}
+
+export function watchPaths(root: string): PublishPaths {
+  return { root, stagingDir: join(root, 'staging', 'plugin'), inboxDir: join(root, 'inbox', 'plugin') }
+}
+
+/**
+ * Creates (parents first) and verifies root → staging → staging/plugin → inbox → inbox/plugin
+ * beneath an already-resolved physical root. Every existing component is checked with lstat.
+ */
+export async function preparePaths(physicalRoot: string): Promise<PreparedPaths> {
+  let cur = '/'
+  for (const part of physicalRoot.split('/').filter(Boolean).slice(0, -1)) {
+    cur = join(cur, part)
+    await ensureRealDir(cur, false)
+  }
+  const p = watchPaths(physicalRoot)
+  const root = await ensureRealDir(physicalRoot, true)
+  await ensureRealDir(join(physicalRoot, 'staging'), true)
+  const staging = await ensureRealDir(p.stagingDir, true)
+  await ensureRealDir(join(physicalRoot, 'inbox'), true)
+  const inbox = await ensureRealDir(p.inboxDir, true)
+  return { ...p, ids: { root, staging, inbox } }
+}
+
+/** Re-verifies (no-follow) that the prepared directories are still the very same directories. */
+async function pathsIntact(p: PreparedPaths): Promise<boolean> {
+  const checks: Array<[string, FileId]> = [
+    [p.root, p.ids.root],
+    [p.stagingDir, p.ids.staging],
+    [p.inboxDir, p.ids.inbox]
+  ]
+  for (const [dir, id] of checks) {
+    try {
+      const st = await lstat(dir)
+      if (st.isSymbolicLink() || !st.isDirectory() || !sameId(st, id)) return false
+    } catch {
+      return false
+    }
+  }
+  return true
 }
 
 // ---------------------------------------------------------------------------------------------
 // Atomic publisher
 // ---------------------------------------------------------------------------------------------
 
-export interface PublishPaths {
-  stagingDir: string
-  inboxDir: string
-}
+/** Only names this producer creates are ever cleaned up. */
+const STAGING_NAME = /^wch_[0-9a-f]{24}\.[0-9a-f]{12}\.tmp$/
+const BINDING_TMP_NAME = /^\.watch-binding\.[0-9a-f]{12}\.tmp$/
+export const WATCH_BINDING_FILE = 'watch-binding.json'
 
-export function watchPaths(inboxRoot: string): PublishPaths {
-  return { stagingDir: join(inboxRoot, 'staging', 'plugin'), inboxDir: join(inboxRoot, 'inbox', 'plugin') }
-}
-
-async function ensurePrivateDir(dir: string): Promise<void> {
-  await mkdir(dir, { recursive: true, mode: 0o700 })
-  await chmod(dir, 0o700)
+function token12(): string {
+  return randomUUID().replace(/-/g, '').slice(0, 12)
 }
 
 async function fsyncDir(dir: string): Promise<void> {
@@ -418,17 +570,28 @@ async function fsyncDir(dir: string): Promise<void> {
   }
 }
 
+export interface PublishHooks {
+  /** Synchronous final fence. The rename runs in the same tick, and only when this returns true. */
+  commit: () => boolean
+  /** Test seam: runs after the staging file is written, fsynced and closed, before the final fence. */
+  afterStage?: () => Promise<void>
+}
+
 /**
- * Stages with `O_CREAT|O_EXCL` (mode 0600) + fsync in the unwatched `staging/plugin`, then
- * renames atomically into the watched `inbox/plugin` leaf and fsyncs that directory. Returns the
- * inbox file name. A crash leaves at most an unwatched staging leftover.
+ * Stages with `O_CREAT|O_EXCL` (mode 0600) and fsync in the unwatched `staging/plugin`. Then, in
+ * ONE synchronous step, the final fence runs and the file is renamed into `inbox/plugin`: no
+ * revocation, disposal or config change can interleave, as they all run on this event loop. A
+ * refused or failed commit removes the staging file. Returns the inbox name, or null when fenced.
  */
-export async function publishEnvelope(paths: PublishPaths, env: WatchEnvelope, nowMs: number): Promise<string> {
-  await ensurePrivateDir(paths.stagingDir)
-  await ensurePrivateDir(paths.inboxDir)
-  const json = JSON.stringify(env)
-  const tmp = join(paths.stagingDir, `${env.delivery_id}.${randomUUID().replace(/-/g, '').slice(0, 12)}.tmp`)
-  const name = `${nowMs}-${env.delivery_id}.json`
+export async function publishEnvelope(
+  paths: PublishPaths,
+  json: string,
+  deliveryId: string,
+  nowMs: number,
+  hooks: PublishHooks
+): Promise<string | null> {
+  const tmp = join(paths.stagingDir, `${deliveryId}.${token12()}.tmp`)
+  const name = `${nowMs}-${deliveryId}.json`
   const fh = await open(tmp, 'wx', 0o600)
   try {
     await fh.writeFile(json, { encoding: 'utf8' })
@@ -436,46 +599,98 @@ export async function publishEnvelope(paths: PublishPaths, env: WatchEnvelope, n
   } finally {
     await fh.close()
   }
+  let committed = false
   try {
-    await rename(tmp, join(paths.inboxDir, name))
-  } catch (err) {
-    await unlink(tmp).catch(() => undefined)
-    throw err
+    await hooks.afterStage?.()
+    if (hooks.commit()) {
+      renameSync(tmp, join(paths.inboxDir, name))
+      committed = true
+    }
+  } finally {
+    if (!committed) await unlink(tmp).catch(() => undefined)
   }
+  if (!committed) return null
   await fsyncDir(paths.inboxDir)
   return name
 }
 
-/** Removes staging leftovers older than an hour (crash debris; never watched by the Broker). */
+/** Removes this producer's own leftovers older than an hour. Anything else is never touched. */
 export async function cleanupStaging(paths: PublishPaths, nowMs: number): Promise<number> {
   let removed = 0
-  let names: string[]
-  try {
-    names = await readdir(paths.stagingDir)
-  } catch {
-    return 0
-  }
-  for (const name of names) {
-    const p = join(paths.stagingDir, name)
+  for (const [dir, pattern] of [
+    [paths.stagingDir, STAGING_NAME],
+    [paths.root, BINDING_TMP_NAME]
+  ] as const) {
+    let names: string[]
     try {
-      const st = await lstat(p)
-      if (st.isFile() && nowMs - st.mtimeMs > WATCH_LIMITS.stagingMaxAgeMs) {
-        await unlink(p)
-        removed++
-      }
+      names = await readdir(dir)
     } catch {
-      // Best effort.
+      continue
+    }
+    for (const name of names) {
+      if (!pattern.test(name)) continue
+      const p = join(dir, name)
+      try {
+        const st = await lstat(p)
+        if (st.isFile() && nowMs - st.mtimeMs > WATCH_LIMITS.stagingMaxAgeMs) {
+          await unlink(p)
+          removed++
+        }
+      } catch {
+        // Best effort.
+      }
     }
   }
   return removed
 }
 
-async function countInbox(paths: PublishPaths): Promise<number> {
-  try {
-    return (await readdir(paths.inboxDir)).length
-  } catch {
-    return 0
+/** Files and bytes in the inbox leaf. Unreadable = error (the caller fails closed). */
+async function inboxUsage(dir: string): Promise<{ files: number; bytes: number }> {
+  const names = await readdir(dir)
+  let bytes = 0
+  for (const name of names) {
+    try {
+      const st = await lstat(join(dir, name))
+      if (st.isFile()) bytes += st.size
+    } catch {
+      // Consumed meanwhile.
+    }
   }
+  return { files: names.length, bytes }
+}
+
+/**
+ * Local, non-secret record of the CURRENT binding and privacy mode for the Broker (P0.1). The Broker
+ * holds work while it is missing, releases only work whose scope matches it, and resolves full-text
+ * work locally once it says `metadata_only`.
+ */
+export interface WatchBindingDescriptor {
+  schema_version: 1
+  kind: 'watch_binding'
+  active: boolean
+  app_id: string
+  paired: boolean
+  pairing_epoch: string | null
+  watch_text_mode: WatchTextMode
+  updated_at_ms: number
+}
+
+export async function writeBindingDescriptor(root: string, d: WatchBindingDescriptor): Promise<void> {
+  const tmp = join(root, `.watch-binding.${token12()}.tmp`)
+  const fh = await open(tmp, 'wx', 0o600)
+  try {
+    await fh.writeFile(JSON.stringify(d), { encoding: 'utf8' })
+    await fh.sync()
+  } finally {
+    await fh.close()
+  }
+  try {
+    await rename(tmp, join(root, WATCH_BINDING_FILE))
+  } catch (err) {
+    await unlink(tmp).catch(() => undefined)
+    throw err
+  }
+  await fsyncDir(root)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -512,15 +727,22 @@ export interface WatchNameLookup {
   memberName(chatId: string, openId: string): string | undefined
 }
 
+/**
+ * Identity of the transport that delivered an event. The watch accepts only events from the live
+ * transport authenticated for its own App ID, so a stopping transport can never relabel traffic.
+ */
+export interface WatchEventOrigin {
+  appId: string
+  live: () => boolean
+}
+
 export type WatchStatus = WatchStatusSnapshot
 
+/** A bounded reference retained before the ACK. Expansion and sanitization happen after it. */
 interface BufferedTrigger {
-  messageId: string
-  createTimeMs: number
-  senderOpenId: string
-  messageType: string
-  text: string
-  broadcastAlso: boolean
+  readonly msg: LarkIncomingMessage
+  readonly bytes: number
+  readonly chars: number
 }
 
 interface Batch {
@@ -531,6 +753,8 @@ interface Batch {
   readonly rootId?: string
   readonly triggers: readonly BufferedTrigger[]
   readonly overflow: number
+  readonly bytes: number
+  readonly firstAt: number
 }
 
 interface PendingBatch {
@@ -540,6 +764,7 @@ interface PendingBatch {
   rootId?: string
   triggers: BufferedTrigger[]
   chars: number
+  bytes: number
   overflow: number
   firstAt: number
   lastAt: number
@@ -563,7 +788,13 @@ export interface OwnerMentionWatchOptions {
   names?: WatchNameLookup
   clock?: WatchClock
   onStatusChanged?: () => void
+  /** Asked (fire and forget) when the pairing has no epoch for this App ID yet. */
+  onEpochNeeded?: () => void
   log?: (msg: string) => void
+  /** Defaults to {@link defaultProtectedDirs}; tests pass temporary stand-ins. */
+  protectedDirs?: readonly string[]
+  /** Test seams only. */
+  testHooks?: { afterStage?: () => Promise<void> }
 }
 
 /** `(chat_id, thread_id | root_id | main)`. */
@@ -573,17 +804,41 @@ export function watchKey(msg: Pick<LarkIncomingMessage, 'chatId' | 'threadId' | 
   return `${msg.chatId}|main`
 }
 
+const APP_ID_RE = /^cli_[A-Za-z0-9_]{1,64}$/
+const MESSAGE_ID_RE = /^om_[A-Za-z0-9_-]{1,96}$/
+const THREAD_ID_RE = /^omt_[A-Za-z0-9_-]{1,96}$/
+const MSG_TYPE_RE = /^[a-z_]{1,32}$/
+const OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{1,96}$/
+
+/** Ingress bounds on the metadata that reaches an envelope (all O(1) length / pattern checks). */
+function metadataOk(msg: LarkIncomingMessage): boolean {
+  return (
+    MESSAGE_ID_RE.test(msg.messageId) &&
+    MSG_TYPE_RE.test(msg.messageType) &&
+    OPEN_ID_RE.test(msg.senderOpenId) &&
+    Number.isSafeInteger(msg.createTimeMs) &&
+    msg.createTimeMs > 0 &&
+    (!msg.threadId || THREAD_ID_RE.test(msg.threadId)) &&
+    (!msg.rootId || MESSAGE_ID_RE.test(msg.rootId))
+  )
+}
+
+type DropReason = 'fenced' | 'overflow' | 'inbox_full' | 'publish_error' | 'oversize'
+
 export class OwnerMentionWatch {
   private readonly config: WatchConfig
+  private readonly configError: string | null
   private readonly watchSet: ReadonlySet<string>
   private readonly canonicalChats: string
-  private readonly paths: PublishPaths
   private readonly getTransport: () => LarkTransport | null
   private readonly getOwnerState: () => OwnerPairingState
   private readonly names?: WatchNameLookup
   private readonly clock: WatchClock
   private readonly onStatusChanged?: () => void
+  private readonly onEpochNeeded?: () => void
   private readonly log: (msg: string) => void
+  private readonly protectedDirs: readonly string[]
+  private readonly testHooks: { afterStage?: () => Promise<void> }
   /** Plugin start generation of this instance (part of `gen`). */
   private readonly instanceId = randomUUID()
 
@@ -592,35 +847,49 @@ export class OwnerMentionWatch {
   private readonly cooldownUntil = new Map<string, number>()
   private readonly detachRing: number[] = []
   private readonly dedupe = new Map<string, number>()
-  private pendingChars = 0
+  /** UTF-8 bytes retained by pending AND in-flight batches. */
+  private retainedBytes = 0
   private disposed = false
   private readonly status: WatchStatus
   private readonly running = new Set<Promise<void>>()
+  /** Batches whose loss is already counted, and how many of their triggers were published. */
+  private readonly accounted = new WeakSet<Batch>()
+  private readonly publishedTriggers = new WeakMap<Batch, number>()
+  private prepared: PreparedPaths | null = null
+  private preparing: Promise<PreparedPaths> | null = null
+  /** Serializes inbox budget reservation and publication (one publisher at a time). */
+  private inboxChain: Promise<void> = Promise.resolve()
+  private bindingChain: Promise<void> = Promise.resolve()
+  private lastBindingKey = ''
 
   constructor(options: OwnerMentionWatchOptions) {
     this.config = options.config
     const { ids } = parseWatchChatIds(options.config.watchChatIdsRaw)
     this.watchSet = new Set(ids)
     this.canonicalChats = [...ids].sort().join(',')
-    this.paths = watchPaths(options.config.inboxRoot)
+    this.configError = APP_ID_RE.test(options.config.appId) ? null : 'invalid_app_id'
     this.getTransport = options.getTransport
     this.getOwnerState = options.getOwnerState
     this.names = options.names
     this.clock = options.clock ?? realClock
     this.onStatusChanged = options.onStatusChanged
+    this.onEpochNeeded = options.onEpochNeeded
     this.log = options.log ?? (() => undefined)
+    this.protectedDirs = options.protectedDirs ?? defaultProtectedDirs()
+    this.testHooks = options.testHooks ?? {}
     this.status = {
-      enabled: this.watchSet.size > 0,
+      enabled: this.watchSet.size > 0 && !this.configError,
       watchedChats: this.watchSet.size,
       textMode: options.config.textMode,
       watchPublished: 0,
       watchDropped: 0,
-      watchSkippedCounts: {}
+      watchSkippedCounts: {},
+      ...(this.configError ? { watchError: this.configError } : {})
     }
   }
 
   get enabled(): boolean {
-    return this.watchSet.size > 0 && !this.disposed
+    return this.watchSet.size > 0 && !this.disposed && !this.configError
   }
 
   /** Same configuration => the running instance can be kept across a settings reload. */
@@ -637,56 +906,146 @@ export class OwnerMentionWatch {
     return JSON.parse(JSON.stringify(this.status)) as WatchStatus
   }
 
-  /** Test / shutdown helper: resolves once every in-flight publish settled. */
+  /** Test / shutdown helper: resolves once every in-flight publish and binding write settled. */
   async idle(): Promise<void> {
     while (this.running.size > 0) await Promise.allSettled([...this.running])
+    await this.bindingChain
   }
 
-  /** Best-effort removal of crash leftovers in staging (never blocks observe). */
-  startMaintenance(): Promise<number> {
-    if (!this.enabled) return Promise.resolve(0)
-    return cleanupStaging(this.paths, this.clock.now()).catch(() => 0)
+  /** Physical root and leaves, validated before the first mutation and re-verified before each use. */
+  private async preparedPaths(): Promise<PreparedPaths> {
+    if (this.prepared && (await pathsIntact(this.prepared))) return this.prepared
+    this.prepared = null
+    if (!this.preparing) {
+      this.preparing = (async () => {
+        const physical = await resolvePhysicalRoot(this.config.inboxRoot, this.protectedDirs)
+        return preparePaths(physical)
+      })().finally(() => {
+        this.preparing = null
+      })
+    }
+    const prepared = await this.preparing
+    this.prepared = prepared
+    return prepared
   }
 
-  dispose(): void {
+  /** Validates and prepares the tree, removes this producer's own debris, publishes the binding. */
+  async startMaintenance(): Promise<number> {
+    if (!this.enabled) return 0
+    try {
+      const paths = await this.preparedPaths()
+      const removed = await cleanupStaging(paths, this.clock.now())
+      this.syncBinding()
+      await this.bindingChain
+      return removed
+    } catch (err) {
+      this.fail(err)
+      return 0
+    }
+  }
+
+  /** Current binding for the Broker; written only when it changed (atomic, 0600, no secrets). */
+  private bindingDescriptor(active: boolean): WatchBindingDescriptor {
+    const owner = this.getOwnerState()
+    const paired = Boolean(owner.ownerOpenId && owner.pairingEpoch && owner.pairingAppId === this.config.appId)
+    return {
+      schema_version: 1,
+      kind: 'watch_binding',
+      active,
+      app_id: this.config.appId,
+      paired,
+      pairing_epoch: paired ? (owner.pairingEpoch ?? null) : null,
+      watch_text_mode: this.config.textMode,
+      updated_at_ms: this.clock.now()
+    }
+  }
+
+  /** Re-publishes the binding descriptor if pairing, App ID or privacy mode changed. Never throws. */
+  syncBinding(options: { active?: boolean } = {}): void {
+    if (this.configError) return
+    const active = options.active ?? !this.disposed
+    if (!active && !this.prepared) return
+    if (active && this.disposed) return
+    const d = this.bindingDescriptor(active)
+    const key = JSON.stringify({ ...d, updated_at_ms: 0 })
+    if (key === this.lastBindingKey) return
+    this.lastBindingKey = key
+    this.bindingChain = this.bindingChain
+      .then(async () => {
+        const paths = active ? await this.preparedPaths() : this.prepared
+        if (!paths || !(await pathsIntact(paths))) throw new WatchPathError('root_changed')
+        await writeBindingDescriptor(paths.root, d)
+      })
+      .catch((err: unknown) => {
+        this.lastBindingKey = ''
+        this.fail(err)
+      })
+  }
+
+  /**
+   * Stops the instance. `revoke` additionally publishes an inactive binding, so the Broker holds
+   * this instance's work (used when the watch is switched off).
+   */
+  dispose(options: { revoke?: boolean } = {}): void {
     if (this.disposed) return
     this.disposed = true
     for (const entry of this.entries.values()) this.abortEntry(entry)
     this.entries.clear()
-    this.pendingChars = 0
+    this.retainedBytes = 0
     this.status.enabled = false
+    if (options.revoke) this.syncBinding({ active: false })
   }
 
-  /** `gen = hash(appId, ownerOpenId, pairingEpoch, canonical watchChatIds, instance)`. */
+  /**
+   * `gen = hash(appId, ownerOpenId, pairingEpoch, canonical watchChatIds, instance)`. The epoch must
+   * have been minted for THIS App ID (an App ID change invalidates the app-scoped pairing).
+   */
   private currentGen(owner: OwnerPairingState): string | null {
-    if (!owner.ownerOpenId || !owner.pairingEpoch) return null
+    if (!owner.ownerOpenId || !owner.pairingEpoch || owner.pairingAppId !== this.config.appId) return null
     return sha256Hex(
       [this.config.appId, owner.ownerOpenId, owner.pairingEpoch, this.canonicalChats, this.instanceId].join('|')
     ).slice(0, 32)
   }
 
-  private skip(reason: WatchSkipReason | 'fenced' | 'overflow' | 'rate_wait' | 'inbox_full' | 'publish_error'): void {
+  private skip(reason: WatchSkipReason | 'rate_wait'): void {
     this.status.watchSkippedCounts[reason] = (this.status.watchSkippedCounts[reason] ?? 0) + 1
   }
 
-  private drop(reason: 'fenced' | 'overflow' | 'inbox_full' | 'publish_error', n = 1): void {
+  private drop(reason: DropReason, n = 1): void {
+    if (n <= 0) return
     this.status.watchDropped += n
     this.status.watchSkippedCounts[reason] = (this.status.watchSkippedCounts[reason] ?? 0) + n
   }
 
+  /** Counts a detached batch's unpublished triggers exactly once. */
+  private lose(batch: Batch, reason: DropReason): void {
+    if (this.accounted.has(batch)) return
+    this.accounted.add(batch)
+    this.drop(reason, batch.triggers.length - (this.publishedTriggers.get(batch) ?? 0))
+  }
+
   /**
-   * Synchronous, O(mentions) before the transport ACK: no await, no storage or Feishu writes.
-   * Only memory counters and the in-memory batch change.
+   * Synchronous and O(mentions) before the transport ACK: no await, no storage or Feishu writes,
+   * no parsing, no text expansion. Only a bounded reference to the normalized event is retained.
    */
   observe(
     msg: LarkIncomingMessage,
     ownerState: OwnerPairingState,
-    settings: { appId: string; watchChatIds: string }
+    settings: { appId: string; watchChatIds: string },
+    origin?: WatchEventOrigin
   ): void {
     if (this.disposed) return
     if (this.watchSet.size === 0) return
+    if (this.configError) {
+      this.skip('disabled')
+      return
+    }
     if (settings.appId !== this.config.appId || settings.watchChatIds !== this.config.watchChatIdsRaw) {
       this.skip('config_stale')
+      return
+    }
+    if (origin && (origin.appId !== this.config.appId || !origin.live())) {
+      this.skip('stale_transport')
       return
     }
     const now = this.clock.now()
@@ -703,6 +1062,11 @@ export class OwnerMentionWatch {
     const gen = this.currentGen(ownerState)
     if (!gen) {
       this.skip('no_pairing_epoch')
+      this.onEpochNeeded?.()
+      return
+    }
+    if (!metadataOk(msg)) {
+      this.skip('bad_metadata')
       return
     }
     this.pruneDedupe(now)
@@ -732,22 +1096,19 @@ export class OwnerMentionWatch {
     let entry = this.entries.get(key)
     // Enqueue fence: an entry from another generation is aborted and replaced (new entryId).
     if (entry && entry.gen !== gen) {
-      if (entry.pending) this.drop('fenced', entry.pending.triggers.length)
-      this.removeEntry(entry)
+      this.evict(entry, 'fenced')
       entry = undefined
     }
     if (!entry) {
       entry = { entryId: randomUUID(), gen, key, pending: null, inflight: null, abort: null, timer: null, timerAt: 0 }
       this.entries.set(key, entry)
     }
-    const text = this.config.textMode === 'full' ? triggerText(msg) : ''
+    // Native byte counts, no allocation; metadata_only never retains message text.
+    const full = this.config.textMode === 'full'
     const trigger: BufferedTrigger = {
-      messageId: msg.messageId,
-      createTimeMs: msg.createTimeMs,
-      senderOpenId: msg.senderOpenId,
-      messageType: msg.messageType,
-      text: truncateRunes(text, WATCH_LIMITS.maxCharsPerKey),
-      broadcastAlso: detectBroadcast(msg)
+      msg,
+      bytes: 256 + (full ? Buffer.byteLength(msg.text, 'utf8') : 0) + Buffer.byteLength(msg.rawContent, 'utf8'),
+      chars: full ? (msg.text || msg.rawContent).length : 0
     }
     if (!entry.pending) {
       entry.pending = {
@@ -757,6 +1118,7 @@ export class OwnerMentionWatch {
         rootId: msg.threadId ? undefined : msg.rootId,
         triggers: [],
         chars: 0,
+        bytes: 0,
         overflow: 0,
         firstAt: now,
         lastAt: now
@@ -764,14 +1126,16 @@ export class OwnerMentionWatch {
     }
     const p = entry.pending
     p.triggers.push(trigger)
-    p.chars += trigger.text.length
-    this.pendingChars += trigger.text.length
+    p.chars += trigger.chars
+    p.bytes += trigger.bytes
+    this.retainedBytes += trigger.bytes
     p.lastAt = now
     // Per-key raw caps: drop the oldest triggers.
     while (p.triggers.length > WATCH_LIMITS.maxTriggersPerKey || (p.chars > WATCH_LIMITS.maxCharsPerKey && p.triggers.length > 1)) {
       const dropped = p.triggers.shift()!
-      p.chars -= dropped.text.length
-      this.pendingChars -= dropped.text.length
+      p.chars -= dropped.chars
+      p.bytes -= dropped.bytes
+      this.retainedBytes -= dropped.bytes
       p.overflow++
       this.drop('overflow')
     }
@@ -779,23 +1143,31 @@ export class OwnerMentionWatch {
     if (this.entries.get(key) === entry) this.schedule(entry, now)
   }
 
-  /** Global caps: at most 50 keys and 200K buffered characters; the oldest entries are evicted. */
+  private entryAge(e: Entry): number {
+    return Math.min(e.inflight?.firstAt ?? Infinity, e.pending?.firstAt ?? Infinity)
+  }
+
+  /**
+   * Design §1.1 global caps: at most 50 keys and 200 KB (UTF-8) retained. The OLDEST entry is
+   * evicted: aborted first (its in-flight publish is fenced), then cleared; counted as overflow.
+   */
   private enforceGlobalCaps(keep: Entry): void {
-    while (this.entries.size > WATCH_LIMITS.maxPendingKeys || this.pendingChars > WATCH_LIMITS.maxPendingChars) {
-      // Only buffered (pending) batches are evicted; an in-flight publish is never cancelled here.
+    while (this.entries.size > WATCH_LIMITS.maxPendingKeys || this.retainedBytes > WATCH_LIMITS.maxPendingBytes) {
       let victim: Entry | undefined
       for (const e of this.entries.values()) {
-        if (e === keep || !e.pending) continue
-        if (!victim || e.pending.firstAt < victim.pending!.firstAt) victim = e
+        if (e === keep) continue
+        if (!victim || this.entryAge(e) < this.entryAge(victim)) victim = e
       }
-      if (!victim || !victim.pending) break
-      this.drop('overflow', victim.pending.triggers.length)
-      this.pendingChars -= victim.pending.chars
-      victim.pending = null
-      if (victim.timer !== null) this.clock.clearTimeout(victim.timer)
-      victim.timer = null
-      if (!victim.inflight) this.removeEntry(victim)
+      // Nothing else to evict: the new entry alone exceeds the budget.
+      this.evict(victim ?? keep, 'overflow')
+      if (!victim) break
     }
+  }
+
+  private evict(entry: Entry, reason: DropReason): void {
+    if (entry.pending) this.drop(reason, entry.pending.triggers.length)
+    if (entry.inflight) this.lose(entry.inflight, reason)
+    this.removeEntry(entry)
   }
 
   private abortEntry(entry: Entry): void {
@@ -807,7 +1179,8 @@ export class OwnerMentionWatch {
 
   private removeEntry(entry: Entry): void {
     this.abortEntry(entry)
-    if (entry.pending) this.pendingChars -= entry.pending.chars
+    if (entry.pending) this.retainedBytes -= entry.pending.bytes
+    if (entry.inflight) this.retainedBytes -= entry.inflight.bytes
     entry.pending = null
     entry.inflight = null
     if (this.entries.get(entry.key) === entry) this.entries.delete(entry.key)
@@ -862,25 +1235,25 @@ export class OwnerMentionWatch {
       this.skip('rate_wait')
       return this.setTimer(entry, this.detachRing[0] + WATCH_LIMITS.rollingWindowMs, now)
     }
-    // Synchronous immutable detach.
+    // Synchronous immutable detach (the retained bytes move with it).
     const batch: Batch = Object.freeze({
       gen: p.gen,
       key: entry.key,
       chatId: p.chatId,
       threadId: p.threadId,
       rootId: p.rootId,
-      triggers: Object.freeze(p.triggers.map((t) => Object.freeze({ ...t }))),
-      overflow: p.overflow
+      triggers: Object.freeze([...p.triggers]),
+      overflow: p.overflow,
+      bytes: p.bytes,
+      firstAt: p.firstAt
     })
-    this.pendingChars -= p.chars
     entry.pending = null
     entry.inflight = batch
     entry.abort = new AbortController()
     this.detachRing.push(now)
     const run = this.publishBatch(entry, batch, entry.abort.signal)
       .catch((err: unknown) => {
-        // Both attempts failed: the batch is lost (its ids are deduped), so count it visibly.
-        if (!(err instanceof PublishLost)) this.drop('publish_error', batch.triggers.length)
+        this.lose(batch, err instanceof WatchPathError ? 'fenced' : 'publish_error')
         this.fail(err)
       })
       .finally(() => {
@@ -890,7 +1263,7 @@ export class OwnerMentionWatch {
     this.running.add(run)
   }
 
-  /** Publish fence: same entry, same generation, chat still watched, not disposed. */
+  /** Publish fence: same entry, same generation, chat still watched, not disposed. Synchronous. */
   private fenceOk(entry: Entry, batch: Batch, signal: AbortSignal): boolean {
     if (this.disposed || signal.aborted) return false
     if (this.entries.get(entry.key) !== entry || entry.inflight !== batch) return false
@@ -910,6 +1283,7 @@ export class OwnerMentionWatch {
   private complete(entry: Entry, batch: Batch): void {
     if (this.disposed || this.entries.get(entry.key) !== entry || entry.inflight !== batch) return
     const now = this.clock.now()
+    this.retainedBytes -= batch.bytes
     entry.inflight = null
     entry.abort = null
     this.cooldownUntil.set(entry.key, now + WATCH_LIMITS.cooldownMs)
@@ -931,7 +1305,19 @@ export class OwnerMentionWatch {
     }
   }
 
+  private withInboxLock(fn: () => Promise<void>): Promise<void> {
+    const run = this.inboxChain.then(fn, fn)
+    this.inboxChain = run.then(
+      () => undefined,
+      () => undefined
+    )
+    return run
+  }
+
   private async publishBatch(entry: Entry, batch: Batch, signal: AbortSignal): Promise<void> {
+    // A batch revoked before its timer fired never starts a history read.
+    if (!this.fenceOk(entry, batch, signal)) return this.lose(batch, 'fenced')
+    const paths = await this.preparedPaths()
     const owner = this.getOwnerState()
     const ownerOpenId = owner.ownerOpenId ?? ''
     const container: LarkHistoryContainer = batch.threadId
@@ -955,7 +1341,7 @@ export class OwnerMentionWatch {
         const window = await fetchWatchWindow({
           transport,
           container,
-          triggers: batch.triggers.map((t) => t.messageId),
+          triggers: batch.triggers.map((t) => t.msg.messageId),
           rootId: batch.rootId,
           limit: WATCH_LIMITS.contextLimit,
           timeoutMs: WATCH_LIMITS.historyTimeoutMs,
@@ -971,22 +1357,20 @@ export class OwnerMentionWatch {
         }
       }
     }
-    if (!this.fenceOk(entry, batch, signal)) {
-      this.drop('fenced', batch.triggers.length)
-      return
-    }
+    if (!this.fenceOk(entry, batch, signal)) return this.lose(batch, 'fenced')
     const timeCounts = new Map<number, number>()
-    for (const t of batch.triggers) timeCounts.set(t.createTimeMs, (timeCounts.get(t.createTimeMs) ?? 0) + 1)
+    for (const t of batch.triggers) timeCounts.set(t.msg.createTimeMs, (timeCounts.get(t.msg.createTimeMs) ?? 0) + 1)
     for (const c of contextItems) timeCounts.set(c.createTimeMs, (timeCounts.get(c.createTimeMs) ?? 0) + 1)
     const tie = (ms: number): { tie?: true } => ((timeCounts.get(ms) ?? 0) > 1 ? { tie: true } : {})
-    const triggers: WatchTriggerRecord[] = batch.triggers.map((t) => ({
-      message_id: t.messageId,
-      create_time_ms: t.createTimeMs,
-      sender_label: labels.label(t.senderOpenId, 'user'),
-      msg_type: t.messageType,
-      text: full ? sanitizeWatchText(t.text) : '',
-      broadcast_also: t.broadcastAlso,
-      ...tie(t.createTimeMs)
+    // Post-ACK: mention expansion, rich-post traversal and sanitization happen only here.
+    const triggers: WatchTriggerRecord[] = batch.triggers.map(({ msg }) => ({
+      message_id: msg.messageId,
+      create_time_ms: msg.createTimeMs,
+      sender_label: labels.label(msg.senderOpenId, 'user'),
+      msg_type: msg.messageType,
+      text: full ? sanitizeWatchText(truncateRunes(triggerText(msg), WATCH_LIMITS.maxCharsPerKey)) : '',
+      broadcast_also: detectBroadcast(msg),
+      ...tie(msg.createTimeMs)
     }))
     const context: WatchContextRecord[] = contextItems.map((item) => ({
       message_id: item.messageId,
@@ -997,11 +1381,10 @@ export class OwnerMentionWatch {
       ...tie(item.createTimeMs)
     }))
     const containerKey = batch.threadId ? `t:${batch.threadId}` : batch.rootId ? `r:${batch.rootId}` : 'main'
-    const producedAt = this.clock.now()
     const envelopes = buildWatchEnvelopes({
       appId: this.config.appId,
       pairingEpoch: owner.pairingEpoch ?? '',
-      producedAtMs: producedAt,
+      producedAtMs: this.clock.now(),
       containerKey,
       body: {
         chat_id: batch.chatId,
@@ -1022,45 +1405,55 @@ export class OwnerMentionWatch {
         overflow: batch.overflow
       }
     })
-    if ((await countInbox(this.paths)) + envelopes.length > WATCH_LIMITS.inboxMaxFiles) {
-      this.drop('inbox_full', batch.triggers.length)
-      this.fail(new Error('inbox_full'))
-      return
-    }
-    for (const [index, env] of envelopes.entries()) {
-      let lastErr: unknown
-      for (let attempt = 0; attempt < WATCH_LIMITS.publishAttempts; attempt++) {
-        // Publish fence, rechecked before every write and every retry.
-        if (!this.fenceOk(entry, batch, signal)) {
-          this.drop('fenced', env.body.triggers.length)
-          return
-        }
-        try {
-          await publishEnvelope(this.paths, env, this.clock.now())
-          lastErr = undefined
-          break
-        } catch (err) {
-          lastErr = err
-        }
+    // Exact final bytes, checked before any staging file is opened. An unrepresentable part is
+    // dropped and counted, never written.
+    const parts: Array<{ env: WatchEnvelope; json: string }> = []
+    for (const env of envelopes) {
+      const json = encodeWithinCap(env)
+      if (json === null) {
+        this.drop('oversize', env.body.triggers.length)
+        this.publishedTriggers.set(batch, (this.publishedTriggers.get(batch) ?? 0) + env.body.triggers.length)
+      } else {
+        parts.push({ env, json })
       }
-      if (lastErr !== undefined) {
-        // Envelopes already renamed into the inbox are delivered; count only what is lost.
-        const lost = envelopes.slice(index).reduce((n, e) => n + e.body.triggers.length, 0)
-        this.drop('publish_error', lost)
-        throw new PublishLost(lastErr)
-      }
-      this.status.watchPublished++
-      this.status.watchPublishedAt = this.clock.now()
     }
+    await this.withInboxLock(async () => {
+      if (!(await pathsIntact(paths))) throw new WatchPathError('root_changed')
+      // Reservation and publication are serialized, so two publishers never take the same slot.
+      const usage = await inboxUsage(paths.inboxDir)
+      const bytes = parts.reduce((n, p) => n + utf8Bytes(p.json), 0)
+      if (
+        usage.files + parts.length > WATCH_LIMITS.inboxMaxFiles ||
+        usage.bytes + bytes > WATCH_LIMITS.inboxMaxBytes
+      ) {
+        this.lose(batch, 'inbox_full')
+        this.fail(new Error('inbox_full'))
+        return
+      }
+      for (const { env, json } of parts) {
+        let lastErr: unknown
+        let done = false
+        for (let attempt = 0; attempt < WATCH_LIMITS.publishAttempts && !done; attempt++) {
+          if (!this.fenceOk(entry, batch, signal)) return this.lose(batch, 'fenced')
+          try {
+            const name = await publishEnvelope(paths, json, env.delivery_id, this.clock.now(), {
+              commit: () => this.fenceOk(entry, batch, signal),
+              afterStage: this.testHooks.afterStage
+            })
+            // Refused at the final fence: the staging file is already gone.
+            if (name === null) return this.lose(batch, 'fenced')
+            done = true
+          } catch (err) {
+            lastErr = err
+          }
+        }
+        if (!done) throw lastErr
+        this.publishedTriggers.set(batch, (this.publishedTriggers.get(batch) ?? 0) + env.body.triggers.length)
+        this.status.watchPublished++
+        this.status.watchPublishedAt = this.clock.now()
+      }
+    })
     this.onStatusChanged?.()
-  }
-}
-
-/** A publish that failed after its retries; the lost triggers are already counted. */
-class PublishLost extends Error {
-  constructor(cause: unknown) {
-    super(cause instanceof Error ? cause.message : 'publish_failed')
-    this.name = 'PublishLost'
   }
 }
 

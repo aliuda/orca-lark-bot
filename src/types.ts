@@ -500,6 +500,11 @@ export interface OwnerPairingState {
    * pairing can never be delivered under a later one.
    */
   pairingEpoch?: string
+  /**
+   * App ID the epoch was minted for. Feishu open_ids are app-scoped, so an App ID change
+   * invalidates the app-scoped pairing: the watch requires this to equal the configured App ID.
+   */
+  pairingAppId?: string
 }
 
 export type AppRegistrationState = 'idle' | 'waiting' | 'succeeded' | 'failed' | 'cancelled'

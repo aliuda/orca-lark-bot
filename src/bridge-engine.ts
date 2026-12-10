@@ -19,7 +19,7 @@ import {
   type BuildProgressCardParams,
   type PrivateGroupSource
 } from './lark/cards'
-import type { OwnerMentionWatch, WatchNameLookup } from './lark/owner-watch'
+import type { OwnerMentionWatch, WatchEventOrigin, WatchNameLookup } from './lark/owner-watch'
 import {
   ASK_SUBMIT_NAME,
   buildItemCard,
@@ -570,8 +570,12 @@ export class BridgeEngine {
   }
 
   /** Installs (or removes, with `null`) the read-only watch; the previous one is disposed. */
-  setOwnerWatch(watch: OwnerMentionWatch | null, info?: { inboxDir: string; invalidChatIds: number }): void {
-    if (this.ownerWatch && this.ownerWatch !== watch) this.ownerWatch.dispose()
+  setOwnerWatch(
+    watch: OwnerMentionWatch | null,
+    info?: { inboxDir: string; invalidChatIds: number },
+    options: { revoke?: boolean } = {}
+  ): void {
+    if (this.ownerWatch && this.ownerWatch !== watch) this.ownerWatch.dispose({ revoke: options.revoke })
     this.ownerWatch = watch
     this.ownerWatchInfo = watch ? (info ?? { inboxDir: '', invalidChatIds: 0 }) : null
   }
@@ -584,8 +588,8 @@ export class BridgeEngine {
    * Gives a legacy paired owner state its `pairingEpoch` once (serialized with the guard step).
    * Only called when the watch is enabled, so a watch-less run never writes owner state.
    */
-  async ensurePairingEpoch(): Promise<string | undefined> {
-    return this.serializeGuard(() => this.store.ensurePairingEpoch())
+  async ensurePairingEpoch(appId: string): Promise<string | undefined> {
+    return this.serializeGuard(() => this.store.ensurePairingEpoch(appId))
   }
 
   /** Read-only name caches for the watch: never a Feishu lookup, never a cache write. */
@@ -981,7 +985,10 @@ export class BridgeEngine {
    *
    * `completion` is Phase 2: Feishu replies / progress card, context lookup and Bot dispatch.
    */
-  async acceptIncomingMessage(msg: LarkIncomingMessage): Promise<{ completion: Promise<IncomingResult> }> {
+  async acceptIncomingMessage(
+    msg: LarkIncomingMessage,
+    origin?: WatchEventOrigin
+  ): Promise<{ completion: Promise<IncomingResult> }> {
     await this.store.load()
     const currentNow = this.now()
 
@@ -1066,7 +1073,7 @@ export class BridgeEngine {
     // decision or add a write / Feishu call to any command path.
     if (this.ownerWatch) {
       try {
-        this.ownerWatch.observe(msg, ownerState, { appId: settings.appId, watchChatIds: settings.watchChatIds ?? '' })
+        this.ownerWatch.observe(msg, ownerState, { appId: settings.appId, watchChatIds: settings.watchChatIds ?? '' }, origin)
       } catch (err) {
         this.log(`owner watch observe failed: ${errText(err)}`)
       }

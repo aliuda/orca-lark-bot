@@ -379,16 +379,18 @@ export class BridgeStore {
   }
 
   /**
-   * Gives an already-paired legacy owner state (written before `pairingEpoch` existed) its epoch,
-   * exactly once and durably. Never called on load (loading stays write-free); the engine calls it
-   * only when the read-only @Owner watch is enabled. Returns the current epoch, if paired.
+   * Binds the current pairing's epoch to `appId`, durably. An epoch minted for another App ID (or
+   * by no App ID: a legacy record or a fresh pairing) is replaced by a NEW epoch, so work produced
+   * under an earlier app can never share an epoch with the new one. Never called on load (loading
+   * stays write-free); the engine calls it only when the read-only @Owner watch is enabled.
+   * Returns the current epoch, if paired.
    */
-  async ensurePairingEpoch(): Promise<string | undefined> {
+  async ensurePairingEpoch(appId: string): Promise<string | undefined> {
     return this.enqueue(async () => {
       await this.load()
       if (!this.ownerState.ownerOpenId) return undefined
-      if (this.ownerState.pairingEpoch) return this.ownerState.pairingEpoch
-      const next: OwnerPairingState = { ...structuredClone(this.ownerState), pairingEpoch: randomUUID() }
+      if (this.ownerState.pairingEpoch && this.ownerState.pairingAppId === appId) return this.ownerState.pairingEpoch
+      const next: OwnerPairingState = { ...structuredClone(this.ownerState), pairingEpoch: randomUUID(), pairingAppId: appId }
       await writeBoundedValue(this.storage, STORAGE_KEYS.owner, next)
       this.ownerState = next
       return next.pairingEpoch
@@ -762,13 +764,18 @@ function parseRouteVerifications(raw: unknown): RouteVerification[] {
 function withPairingEpoch(prev: OwnerPairingState, next: OwnerPairingState): OwnerPairingState {
   if (!next.ownerOpenId) {
     delete next.pairingEpoch
+    delete next.pairingAppId
     return next
   }
   const samePairing = prev.ownerOpenId === next.ownerOpenId && prev.pairedAt === next.pairedAt
   if (samePairing && prev.pairingEpoch) {
     next.pairingEpoch = prev.pairingEpoch
+    if (prev.pairingAppId) next.pairingAppId = prev.pairingAppId
+    else delete next.pairingAppId
   } else if (!samePairing || !next.pairingEpoch) {
+    // A new pairing: a new epoch, bound to an App ID only by ensurePairingEpoch.
     next.pairingEpoch = randomUUID()
+    delete next.pairingAppId
   }
   return next
 }
