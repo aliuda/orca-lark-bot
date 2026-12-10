@@ -1326,7 +1326,9 @@ function renderStatusTiles(snap: BridgeSnapshot, busy: string | null): OrcaNode 
   )
   const latest = snap.recentRequests[0]
   return (
-    <Grid minItemWidth="sm" gap="xs">
+    // Fixed columns, not minItemWidth: Catalog 4 draws minItemWidth as repeat(auto-fill, …), which
+    // keeps empty tracks on a wide sidebar so the tiles stop short of the section cards' right edge.
+    <Grid columns={2} gap="xs">
       {statusTile(
         'tile-connection',
         '连接状态',
@@ -1383,14 +1385,12 @@ function renderStatusTiles(snap: BridgeSnapshot, busy: string | null): OrcaNode 
         'tile-requests',
         '请求概览',
         <Stack gap="none">
-          <Text weight="semibold">
-            {`共 ${snap.stats.totalRequests} 条`}
-            {snap.stats.inFlight > 0 ? (
-              <Text tone="accent">{` · 进行中 ${snap.stats.inFlight}`}</Text>
-            ) : snap.stats.notifications > 0 ? (
-              <Text muted>{` · 主动推送 ${snap.stats.notifications}`}</Text>
-            ) : null}
-          </Text>
+          <Text weight="semibold">{`共 ${snap.stats.totalRequests} 条`}</Text>
+          {snap.stats.inFlight > 0 ? (
+            <Text size="xs" tone="accent">{`进行中 ${snap.stats.inFlight}`}</Text>
+          ) : snap.stats.notifications > 0 ? (
+            <Text size="xs" muted>{`主动推送 ${snap.stats.notifications}`}</Text>
+          ) : null}
           <Text size="xs" muted>
             {latest ? <>最近 <RelativeTime at={latest.createdAt} /></> : '暂无记录'}
           </Text>
@@ -1828,7 +1828,7 @@ function renderRequestsTab(snap: BridgeSnapshot): OrcaNode {
   const shown = Math.min(snap.recentRequests.length, RECENT_REQUESTS_SHOWN)
   return (
     <Stack gap="sm">
-      <Grid minItemWidth="xs" gap="xs">
+      <Grid columns={4} gap="xs">
         {metricTile('metric-total', '最近请求', stats.totalRequests)}
         {metricTile('metric-inflight', '进行中', stats.inFlight, stats.inFlight > 0 ? 'accent' : undefined)}
         {metricTile('metric-notify', '主动推送', stats.notifications)}
