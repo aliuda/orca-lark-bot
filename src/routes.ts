@@ -40,7 +40,6 @@ export function isValidBotName(name: string): boolean {
   return trimmed.length > 0 && trimmed.length <= BOT_NAME_MAX_LENGTH && VALID_BOT_NAME_RE.test(trimmed)
 }
 
-const URL_IN_TEXT_RE = /[a-z][a-z0-9+.-]*:\/\/[^\s"'，,}]+/gi
 const PREVIEW_MAX_RUNES = 60
 
 function clipRunes(text: string, max: number): string {
@@ -68,20 +67,19 @@ function maskRouteValue(value: string): string {
   return /^[a-z][a-z0-9+.-]*:\/\//i.test(v) ? maskWebhookUrl(v) : '…'
 }
 
+/** Preview of a line without a `Name=` delimiter: nothing of it is shown (it may be a credential). */
+export const UNPARSED_LINE_PREVIEW = '（未解析行）'
+
 /**
  * A `botRoutes` line for display. The line itself is never echoed (it may be a pasted URL, query
- * or secret): only a safe name (`safeLabel`) and a URL's protocol + host.
+ * or secret): a `Name=URL` line shows a safe name (`safeLabel`) and the URL's protocol + host; any
+ * other line (no `=`, or `=` only inside a URL) shows the fixed `UNPARSED_LINE_PREVIEW`.
  */
 export function maskRouteLine(rawLine: string): string {
   const line = rawLine.trim()
   const eq = line.indexOf('=')
-  if (eq > 0 && !line.slice(0, eq).includes('://')) {
-    return clipRunes(`${safeLabel(line.slice(0, eq))}=${maskRouteValue(line.slice(eq + 1))}`, PREVIEW_MAX_RUNES)
-  }
-  const url = line.match(URL_IN_TEXT_RE)?.[0]
-  if (url && line.startsWith(url)) return clipRunes(maskWebhookUrl(url), PREVIEW_MAX_RUNES)
-  const lead = safeLabel(line.split(/[\s:：=]/)[0])
-  return clipRunes(url ? `${lead}: ${maskWebhookUrl(url)}` : `${lead} …`, PREVIEW_MAX_RUNES)
+  if (eq <= 0 || line.slice(0, eq).includes('://')) return UNPARSED_LINE_PREVIEW
+  return clipRunes(`${safeLabel(line.slice(0, eq))}=${maskRouteValue(line.slice(eq + 1))}`, PREVIEW_MAX_RUNES)
 }
 
 /** One `botRoutes` entry as written: its 1-based line in the setting. */

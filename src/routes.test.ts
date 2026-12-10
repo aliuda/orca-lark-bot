@@ -49,7 +49,7 @@ test('routeIssues: every line that did not take effect is reported with its line
   assert.match(issues[4].reason, /和默认 Bot anna 同名，已覆盖默认 webhookUrl/)
   assert.match(issues[5].reason, /和第 2 行的 Rotta 重名，以本行为准/)
   assert.equal(issues[2].preview, 'ayuta=ftp://files.example.test/…')
-  assert.equal(issues[0].preview, 'Coder: https://hooks.orca.test/…')
+  assert.equal(issues[0].preview, '（未解析行）')
   assert.equal(JSON.stringify(issues).includes(SECRET), false, 'no raw URL in any preview')
 
   assert.equal(defaultRouteOverriddenByBotRoutes, true)
@@ -194,9 +194,9 @@ test('routeIssues and edit errors never echo a pasted URL path, query or token',
   ].join('\n')
   const { issues } = resolveBotRoutes(settings(raw))
   assert.deepEqual(issues.map((i) => i.preview), [
-    'https://hooks.orca.test/…',
-    '… …',
-    'Coder: https://hooks.orca.test/…'
+    '（未解析行）',
+    '（未解析行）',
+    '（未解析行）'
   ])
   const json = resolveBotRoutes(settings(`{"https://x.test/p?k=${token}": "https://hooks.orca.test/webhook/y"}`))
   assert.equal(json.issues[0].kind, 'invalid_name')
@@ -223,4 +223,16 @@ test('Bot names starting with # or containing = are refused, so every name round
   const json = resolveBotRoutes(settings(`{"#ops": "${url('ops')}", "a=b": "${url('ab')}"}`))
   assert.deepEqual(json.issues.map((i) => i.kind), ['invalid_name', 'invalid_name'])
   assert.equal(json.routes.length, 1)
+})
+
+test('a short credential pasted without = is never echoed, not even as a plain-looking name', () => {
+  const raw = ['ab12 cd34', 'admin:hunter2', 'Rotta', 'pin 4321'].join('\n')
+  const { issues } = resolveBotRoutes(settings(raw))
+  assert.deepEqual(issues.map((i) => [i.line, i.kind, i.preview]), [
+    [1, 'missing_eq', '（未解析行）'],
+    [2, 'missing_eq', '（未解析行）'],
+    [3, 'missing_eq', '（未解析行）'],
+    [4, 'missing_eq', '（未解析行）']
+  ])
+  for (const secret of ['ab12', 'cd34', 'admin', 'hunter2', '4321']) assert.equal(JSON.stringify(issues).includes(secret), false, secret)
 })

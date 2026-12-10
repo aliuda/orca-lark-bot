@@ -272,6 +272,16 @@ test('setDefaultRoute never loses the old default URL when a settings write fail
   assert.equal(values.targetBot, 'anna')
   assert.equal(values.botRoutes, `Rotta=${url('rotta')}\nanna=${url('anna')}`)
 
+  // webhookUrl was written but cannot be put back: the staged botRoutes (the only other copy of
+  // the old default URL) is kept instead of being restored.
+  values.botRoutes = `Rotta=${url('rotta')}`
+  writes = 0
+  fail = (key) => ++writes >= 3 && key !== 'botRoutes'
+  await assert.rejects(worker.request('bridge.setDefaultRoute', { botName: 'Rotta' }))
+  assert.equal(values.webhookUrl, url('rotta'), 'webhookUrl restore failed')
+  assert.equal(values.botRoutes, `Rotta=${url('rotta')}\nanna=${url('anna')}`, 'old default URL still in botRoutes')
+  values.webhookUrl = url('anna')
+
   fail = () => false
   const snap = await worker.request('bridge.getSnapshot')
   assert.deepEqual(snap.routes.map((r) => [r.name, r.isDefault, r.webhookConfigured]), [

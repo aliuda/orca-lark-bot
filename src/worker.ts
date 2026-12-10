@@ -801,8 +801,14 @@ export class BridgeWorkerController {
         if (!written.includes(key)) written.push(key)
       }
     } catch (err) {
+      // botRoutes is restored last and only when the keys before it were: if putting webhookUrl back
+      // failed, the staged botRoutes still holds the only other copy of the old default URL.
+      let restoreFailed = false
       for (const key of [...written].reverse()) {
-        await this.orca.settings.set(key, previous(key)).catch(() => undefined)
+        if (key === 'botRoutes' && restoreFailed) continue
+        await this.orca.settings.set(key, previous(key)).catch(() => {
+          restoreFailed = true
+        })
       }
       const reason = err instanceof Error ? err.message : String(err)
       this.orca.log(`route edit could not be saved; previous settings restored best-effort: ${reason}`)
