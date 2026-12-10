@@ -73,6 +73,49 @@ export function extractBotRouteCommand(
   return { matched: true, route, prompt: match[2].trim() }
 }
 
+/** Case-insensitive Levenshtein distance (code points), early-exiting above `max`. */
+export function editDistance(a: string, b: string, max = Number.POSITIVE_INFINITY): number {
+  const x = Array.from(a.toLowerCase())
+  const y = Array.from(b.toLowerCase())
+  if (Math.abs(x.length - y.length) > max) return max + 1
+  let prev = Array.from({ length: y.length + 1 }, (_, j) => j)
+  for (let i = 1; i <= x.length; i++) {
+    const cur = [i]
+    let rowMin = i
+    for (let j = 1; j <= y.length; j++) {
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (x[i - 1] === y[j - 1] ? 0 : 1))
+      rowMin = Math.min(rowMin, cur[j])
+    }
+    if (rowMin > max) return max + 1
+    prev = cur
+  }
+  return prev[y.length]
+}
+
+/** Largest edit distance treated as a Bot-name typo. */
+export const BOT_TYPO_MAX_DISTANCE = 2
+
+/**
+ * Closest configured Bot for a `/<token>` that matched no route, when it looks like a typo: edit
+ * distance ≤ 2 and below half the name length (so `/ls` never "means" a 2-letter Bot). Ties keep
+ * the routing-table order (default Bot first).
+ */
+export function suggestBotRoute(token: string, routes: readonly BotRouteEntry[]): BotRouteEntry | undefined {
+  let best: { route: BotRouteEntry; distance: number } | undefined
+  for (const route of routes) {
+    const limit = Math.min(BOT_TYPO_MAX_DISTANCE, Math.floor(Array.from(route.name).length / 2))
+    const distance = editDistance(token, route.name, limit)
+    if (distance === 0 || distance > limit) continue
+    if (!best || distance < best.distance) best = { route, distance }
+  }
+  return best?.route
+}
+
+/** `/<token>` at the start of `text` (a single path segment followed by whitespace, colon or end). */
+function leadingSlashToken(text: string): string | undefined {
+  return /^\/([^\s/:：]+)(?:$|[\s:：])/.exec(text)?.[1]
+}
+
 /** `<domain>|<appId>` prefix shared by every conversation of the currently configured Feishu app. */
 export function buildAppScope(domain: string, appId: string): string {
   return `${domain.replace(/\/+$/, '')}|${appId || 'local-app'}`
@@ -368,6 +411,19 @@ export function evaluateIncomingMessage(
 
     // Paired Owner DM: match `/<BotName>` route if present, otherwise route to default `targetBot`.
     const routeMatch = extractBotRouteCommand(msg.text, routes)
+    if (!routeMatch.matched) {
+      // `/Rota hi` for `/Rotta`: point at the likely Bot instead of handing the typo to the default
+      // Bot. File paths (`/Users/...`) and slash text far from every Bot name still pass through.
+      const token = leadingSlashToken(routeMatch.prompt)
+      const suggestion = token ? suggestBotRoute(token, routes) : undefined
+      if (token && suggestion) {
+        return {
+          action: 'reply_only',
+          reason: 'route_missing',
+          replyText: `没有 /${token}。你是不是想找 /${suggestion.name}？可用：${routes.map((r) => `/${r.name}`).join(' ')}`
+        }
+      }
+    }
     const selectedRoute = routeMatch.matched ? routeMatch.route : defaultRoute
     const promptText = routeMatch.matched ? routeMatch.prompt : msg.text.trim()
     if (!promptText) {
@@ -438,12 +494,13 @@ export function evaluateIncomingMessage(
     return dispatchToRoute(routeMatch.route, routeMatch.prompt, msg, ctx, true)
   }
   // `@bot /Unknown ...`: a `/<BotName>` that matches no route is never sent to another Bot.
-  const unknownCommand = /^\/([^\s/:：]+)(?:$|[\s:：])/.exec(routeMatch.prompt)
+  const unknownCommand = leadingSlashToken(routeMatch.prompt)
   if (unknownCommand) {
+    const suggestion = suggestBotRoute(unknownCommand, routes)
     return {
       action: 'reply_only',
       reason: 'route_missing',
-      replyText: `没有名为 \`/${unknownCommand[1]}\` 的 Orca Bot。可用：${routes.map((r) => `\`/${r.name}\``).join('、')}；直接 \`@机器人 <需求>\` 会交给 ${defaultRoute.name}。`
+      replyText: `没有名为 \`/${unknownCommand}\` 的 Orca Bot。${suggestion ? `你是不是想找 \`/${suggestion.name}\`？` : ''}可用：${routes.map((r) => `\`/${r.name}\``).join('、')}；直接 \`@机器人 <需求>\` 会交给 ${defaultRoute.name}。`
     }
   }
   // Plain `@bot <request>`: the thread's Bot inside a thread it opened, otherwise the default Bot

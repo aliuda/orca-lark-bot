@@ -1,3 +1,4 @@
+import type { BotTagColor } from '../routes'
 import type { ProgressEntry } from '../types'
 import { truncateRunes } from './message-content'
 
@@ -16,6 +17,33 @@ export const CARD_TEXT_LIMITS = {
   answer: 12000,
   error: 2000
 } as const
+
+/** `config.summary.content` cap: the chat-list / notification preview line (plugin rule). */
+export const SUMMARY_MAX_RUNES = 40
+/** Bot color for cards whose caller does not resolve one (matches the default Bot's color). */
+export const DEFAULT_BOT_COLOR: BotTagColor = 'indigo'
+
+/** One-screen reading thresholds; everything beyond them goes into a collapsed `collapsible_panel`. */
+export const FOLD_LIMITS = {
+  /** Body longer than this (runes) or `bodyLines` shows only its lead paragraph first. */
+  bodyRunes: 600,
+  bodyLines: 12,
+  /** Lead paragraph cap (runes); never cut inside a fenced code block. */
+  leadRunes: 300,
+  /** A fenced code block longer than this never appears on the first screen. */
+  codeBlockLines: 15,
+  /** Progress steps on the first screen (latest first-screen steps; older ones are folded). */
+  visibleSteps: 3,
+  /** Per-step cap on the first screen. */
+  stepRunes: 80,
+  /** Per-step cap inside the folded "older steps" panel. */
+  foldedStepRunes: 300,
+  /** Quoted original request longer than this is folded. */
+  quoteRunes: 60,
+  /** Request / answer headline in a card header title. */
+  titleRunes: 24
+} as const
+
 const encoder = new TextEncoder()
 
 /** UTF-8 byte length of the JSON-serialized value. */
@@ -55,6 +83,200 @@ function fitCard(text: string, render: (body: string) => Record<string, unknown>
   return card
 }
 
+function runeCount(text: string): number {
+  return Array.from(text).length
+}
+
+/** Code-point safe (never splits a surrogate pair). */
+function truncate(text: string, maxRunes: number): string {
+  return truncateRunes(text.trim(), maxRunes)
+}
+
+// ---- Summary / headline helpers --------------------------------------------------------------
+
+/** Feishu ids and plugin ids that must never reach a summary or a header title. */
+const ID_RE = /\b(?:req|ntf|ou|on|oc|om|omt)_[\w-]+/g
+const URL_RE = /https?:\/\/\S+/gi
+
+/** Inline text with markup, URLs and ids removed (one line, whitespace collapsed). */
+export function plainInline(text: string): string {
+  return text
+    .replace(/<text_tag[^>]*>([\s\S]*?)<\/text_tag>/gi, '$1')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(URL_RE, ' ')
+    .replace(ID_RE, ' ')
+    .replace(/\*\*|__|~~|`/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/**
+ * Human-readable headline of a markdown text: the first sentence of the first prose line (code
+ * blocks, markup, URLs and Feishu / request ids removed), at most `maxRunes`.
+ */
+export function headline(text: string, maxRunes: number): string {
+  const withoutCode = text.replace(/(^|\n)\s*(```|~~~)[\s\S]*?(?:\n\s*\2[^\n]*|$)/g, '\n')
+  for (const rawLine of withoutCode.split(/\r?\n/)) {
+    let line = plainInline(rawLine.replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/, ''))
+    const end = line.search(/[。！？!?]|\.(?:\s|$)/)
+    if (end > 0) line = line.slice(0, end)
+    line = line.replace(/[\s:：,，;；、-]+$/, '').trim()
+    if (line) return truncateRunes(line, maxRunes)
+  }
+  return ''
+}
+
+/**
+ * `config.summary.content`: `<head><body>` capped at `SUMMARY_MAX_RUNES`, never carrying a request
+ * id, URL or open_id. `head` is e.g. `[已完成] Rotta：`; `fallback` is used when `body` has no prose.
+ */
+export function cardSummary(head: string, body: string, fallback: string): string {
+  const cleanHead = plainInline(head).replace(/：\s+$/, '：')
+  const room = Math.max(4, SUMMARY_MAX_RUNES - runeCount(cleanHead))
+  const text = headline(body, room) || headline(fallback, room) || fallback
+  return truncateRunes(`${cleanHead}${text}`, SUMMARY_MAX_RUNES)
+}
+
+/** Bot name as shown in summaries (short; markup and ids stripped). */
+function summaryBotName(botName: string): string {
+  return truncateRunes(plainInline(botName), 12)
+}
+
+// ---- Shared card building blocks ------------------------------------------------------------
+
+/** Header `text_tag` with the Bot name in its route color (`header.text_tag_list` entry). */
+export function botHeaderTag(botName: string, color: BotTagColor | undefined): Record<string, unknown> {
+  return {
+    tag: 'text_tag',
+    text: { tag: 'plain_text', content: truncate(botName, MAX_BOT_NAME_RUNES) },
+    color: color ?? DEFAULT_BOT_COLOR
+  }
+}
+
+/** Inline markdown Bot tag for header-less (compact) cards: `<text_tag color='violet'>Rotta</text_tag>`. */
+export function botInlineTag(botName: string, color: BotTagColor | undefined): string {
+  const name = truncate(botName, MAX_BOT_NAME_RUNES).replace(/[<>]/g, (c) => (c === '<' ? '‹' : '›'))
+  return `<text_tag color='${color ?? DEFAULT_BOT_COLOR}'>${name}</text_tag>`
+}
+
+/** Collapsed `collapsible_panel` (Card JSON 2.0). Never put a `form` inside it (Feishu rule). */
+export function collapsiblePanel(title: string, elements: Record<string, unknown>[]): Record<string, unknown> {
+  return {
+    tag: 'collapsible_panel',
+    expanded: false,
+    header: {
+      title: { tag: 'markdown', content: `<font color="grey">${title}</font>` },
+      icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', size: '16px 16px' },
+      icon_position: 'right',
+      icon_expanded_angle: -180
+    },
+    elements
+  }
+}
+
+function formatCount(n: number): string {
+  return n.toLocaleString('en-US')
+}
+
+/** `3 分 12 秒`, `45 秒`, `1 小时 5 分`. */
+export function formatDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000))
+  if (totalSec < 60) return `${totalSec} 秒`
+  const min = Math.floor(totalSec / 60)
+  const sec = totalSec % 60
+  if (min < 60) return sec ? `${min} 分 ${sec} 秒` : `${min} 分钟`
+  const hours = Math.floor(min / 60)
+  const restMin = min % 60
+  return restMin ? `${hours} 小时 ${restMin} 分` : `${hours} 小时`
+}
+
+const FENCE_RE = /^\s*(```|~~~)/
+
+/** Prefix of `text` with at most `maxRunes`, preferring a sentence end; `cut` = a mid-sentence cut. */
+function cutProse(text: string, maxRunes: number): { lead: string; cut: boolean } {
+  const runes = Array.from(text)
+  if (runes.length <= maxRunes) return { lead: text, cut: false }
+  const candidate = runes.slice(0, maxRunes).join('')
+  let best = -1
+  const re = /[。！？!?\n]|\.(?=\s)/g
+  for (let m = re.exec(candidate); m; m = re.exec(candidate)) best = m.index + m[0].length
+  if (best >= Math.floor(candidate.length / 3)) return { lead: candidate.slice(0, best), cut: false }
+  return { lead: candidate, cut: true }
+}
+
+/**
+ * Splits a long body into a first-screen lead and the folded rest. Returns null when the body fits
+ * one screen. The lead is the first paragraph (blank-line separated, ≤ `leadRunes`) and is never
+ * cut inside a fenced code block; a code block longer than `codeBlockLines` never stays in the lead.
+ */
+export function splitLead(
+  text: string,
+  limits: { bodyRunes: number; bodyLines: number; leadRunes: number } = FOLD_LIMITS
+): { lead: string; rest: string; cut: boolean } | null {
+  const lines = text.split('\n')
+  if (runeCount(text) <= limits.bodyRunes && lines.length <= limits.bodyLines) return null
+
+  let offset = 0
+  let inFence = false
+  let firstFenceAt = -1
+  let fenceLines = 0
+  let longFenceInLead = false
+  let paraEnd = -1
+  for (const line of lines) {
+    if (FENCE_RE.test(line)) {
+      if (!inFence && firstFenceAt < 0) firstFenceAt = offset
+      if (!inFence) fenceLines = 0
+      inFence = !inFence
+    } else if (inFence) {
+      fenceLines++
+      if (fenceLines > FOLD_LIMITS.codeBlockLines) longFenceInLead = true
+    } else if (!line.trim() && text.slice(0, offset).trim()) {
+      paraEnd = offset
+      break
+    }
+    offset += line.length + 1
+  }
+
+  let lead = paraEnd >= 0 ? text.slice(0, paraEnd) : text
+  let cut = false
+  const fenceInLead = firstFenceAt >= 0 && firstFenceAt < lead.length
+  if (fenceInLead && (longFenceInLead || inFence || runeCount(lead) > limits.leadRunes)) {
+    // Keep only the prose before the code block; the block itself is folded whole.
+    lead = text.slice(0, firstFenceAt)
+  }
+  if (runeCount(lead) > limits.leadRunes) {
+    const prose = cutProse(lead, limits.leadRunes)
+    lead = prose.lead
+    cut = prose.cut
+  }
+  const rest = text.slice(lead.length).trim()
+  if (!rest) return null
+  return { lead: lead.trimEnd(), rest, cut }
+}
+
+/** Markdown body with the one-screen fold applied (`展开全文（约 N 字）`). */
+export function foldedMarkdown(text: string, panelTitle?: (totalRunes: number) => string): Record<string, unknown>[] {
+  const split = splitLead(text)
+  if (!split) return [{ tag: 'markdown', content: text }]
+  const title = (panelTitle ?? ((n: number) => `展开全文（约 ${formatCount(n)} 字）`))(runeCount(text))
+  const elements: Record<string, unknown>[] = []
+  if (split.lead.trim()) elements.push({ tag: 'markdown', content: split.cut ? `${split.lead}…` : split.lead })
+  elements.push(collapsiblePanel(title, [{ tag: 'markdown', content: split.rest }]))
+  return elements
+}
+
+/** Puts `prefix` on the first line of the first markdown element (own line before block syntax). */
+function prependToFirstMarkdown(elements: Record<string, unknown>[], prefix: string): Record<string, unknown>[] {
+  const first = elements[0]
+  if (!first || first.tag !== 'markdown' || typeof first.content !== 'string') {
+    return [{ tag: 'markdown', content: prefix }, ...elements]
+  }
+  const body = first.content
+  const blockStart = /^\s*(?:```|~~~|#{1,6}\s|>|[-*+]\s|\d+[.)]\s|\|)/.test(body)
+  return [{ ...first, content: `${prefix}${blockStart ? '\n' : ' '}${body}` }, ...elements.slice(1)]
+}
+
 export type CardStage = 'received' | 'processing' | 'completed' | 'failed' | 'timeout'
 
 export interface BuildProgressCardParams {
@@ -74,6 +296,10 @@ export interface BuildProgressCardParams {
    * replies inside a thread), so they read like ordinary messages rather than status cards.
    */
   compact?: boolean
+  /** Bot `text_tag` color (`botTagColor` in routes.ts); defaults to `indigo`. */
+  botColor?: BotTagColor
+  /** Time since the request started (to now, or to completion): shown in the header subtitle. */
+  elapsedMs?: number
 }
 
 /**
@@ -85,37 +311,13 @@ export function buildChatAppLink(domain: string, chatId: string): string {
   return `https://${host}/client/chat/open?openChatId=${encodeURIComponent(chatId)}`
 }
 
-const STAGE_META: Record<CardStage, { title: string; template: string; badge: string }> = {
-  received: {
-    title: '已收到请求',
-    template: 'wathet',
-    badge: 'QUEUED'
-  },
-  processing: {
-    title: '正在处理中',
-    template: 'blue',
-    badge: 'WORKING'
-  },
-  completed: {
-    title: '处理完成',
-    template: 'green',
-    badge: 'DONE'
-  },
-  failed: {
-    title: '处理失败',
-    template: 'red',
-    badge: 'FAILED'
-  },
-  timeout: {
-    title: '处理超时',
-    template: 'orange',
-    badge: 'TIMEOUT'
-  }
-}
-
-/** Code-point safe (never splits a surrogate pair). */
-function truncate(text: string, maxRunes: number): string {
-  return truncateRunes(text.trim(), maxRunes)
+/** `template` carries request state only (never a Bot color); `label` leads the header title. */
+const STAGE_META: Record<CardStage, { label: string; template: string; badge: string; summaryTag: string }> = {
+  received: { label: '已收到', template: 'wathet', badge: 'QUEUED', summaryTag: '[处理中]' },
+  processing: { label: '处理中', template: 'blue', badge: 'WORKING', summaryTag: '[处理中]' },
+  completed: { label: '已完成', template: 'green', badge: 'DONE', summaryTag: '[已完成]' },
+  failed: { label: '失败', template: 'red', badge: 'FAILED', summaryTag: '[失败]' },
+  timeout: { label: '还没等到回复', template: 'yellow', badge: 'TIMEOUT', summaryTag: '[超时]' }
 }
 
 /** Source note + AppLink jump-back button shown on cards delivered privately to the Owner DM. */
@@ -137,83 +339,150 @@ function sourceElements(source: { chatId: string; domain: string }): Record<stri
 
 /** Minimal card for a private guard notice (e.g. empty prompt) sent to the Owner DM. */
 export function buildNoticeCard(text: string, source: { chatId: string; domain: string }): Record<string, unknown> {
+  // Plugin system notices never impersonate a Bot: no Bot tag, summary attributed to the assistant.
+  const summary = cardSummary('Orca 助手：', text, '提示')
   return fitCard(truncate(text, 2000), (content) => ({
     schema: '2.0',
+    config: { update_multi: true, summary: { content: summary } },
     body: { elements: [{ tag: 'markdown', content }, ...sourceElements(source)] }
   }))
 }
 
+function stepLine(entry: ProgressEntry, maxRunes: number): string {
+  const stage = entry.stage?.trim() ? truncate(entry.stage, CARD_TEXT_LIMITS.progressStage) : ''
+  const text = truncate(entry.text, maxRunes)
+  return stage ? `- **${stage}**：${text}` : `- ${text}`
+}
+
+/** Grey run-details lines (request id + progress trace): kept out of the first screen. */
+function runDetailsPanel(lines: string[]): Record<string, unknown> {
+  return collapsiblePanel('运行详情', [{ tag: 'markdown', content: `<font color="grey">${lines.join('\n')}</font>` }])
+}
+
+function stageSubtitle(params: BuildProgressCardParams, history: readonly ProgressEntry[]): string {
+  const elapsed = params.elapsedMs !== undefined && Number.isFinite(params.elapsedMs) ? formatDuration(params.elapsedMs) : ''
+  switch (params.stage) {
+    case 'received':
+      return '已派发，等待开工'
+    case 'processing': {
+      const latest = history.at(-1)?.stage?.trim()
+      return [elapsed && `已用 ${elapsed}`, latest && truncate(latest, 20)].filter(Boolean).join(' · ')
+    }
+    case 'completed':
+      return elapsed ? `用时 ${elapsed}` : ''
+    case 'failed':
+      return elapsed ? `用时 ${elapsed} · 已停止` : '已停止'
+    case 'timeout':
+      return `${elapsed ? `已等 ${elapsed} · ` : ''}原来那轮可能仍在跑`
+  }
+}
+
 /**
  * Builds a Feishu Interactive Card (JSON 2.0) for each stage of the Bot request lifecycle.
+ * Full cards: conclusion-first title, meta subtitle, Bot `text_tag`, status color; request id and
+ * trace live in a collapsed 运行详情 panel. Compact cards: an inline Bot tag on the first line.
  */
 export function buildStageCard(input: BuildProgressCardParams): Record<string, unknown> {
-  // Bound configurable metadata before fitting the body: the bot name repeats in header,
-  // footer and text, and must not be able to exhaust the card byte budget on its own.
+  // Bound configurable metadata before fitting the body: the bot name repeats in header, summary
+  // and run details, and must not be able to exhaust the card byte budget on its own.
   const params = { ...input, botName: truncate(input.botName, MAX_BOT_NAME_RUNES) }
   const meta = STAGE_META[params.stage]
-  let mainText: string
+  const history = (params.progressHistory ?? []).slice(-CARD_TEXT_LIMITS.progressEntries)
+  const bot = summaryBotName(params.botName)
+  const requestHeadline = headline(params.promptPreview, FOLD_LIMITS.titleRunes)
+  const prompt = truncate(params.promptPreview, CARD_TEXT_LIMITS.prompt)
 
+  let summary: string
+  if (params.stage === 'completed') {
+    const answer = params.finalAnswer ?? ''
+    summary = params.compact
+      ? cardSummary(`${bot}：`, answer, params.promptPreview || '处理完成')
+      : cardSummary(`${meta.summaryTag} ${bot}：`, answer, params.promptPreview || '处理完成')
+  } else if (params.stage === 'timeout') {
+    summary = cardSummary(`${meta.summaryTag} ${bot} 还没回复：`, params.promptPreview, '你的请求')
+  } else {
+    summary = cardSummary(`${meta.summaryTag} ${bot}：`, params.promptPreview, meta.label)
+  }
+
+  // The one variable-size text that `fitCard` may shrink, plus how to render it.
+  let mainText = ''
+  let renderMain: (text: string) => Record<string, unknown>[]
   if (params.stage === 'received') {
-    mainText = `**${params.botName}** 已接收请求，正在派发处理…\n> ${truncate(params.promptPreview, CARD_TEXT_LIMITS.prompt)}`
+    renderMain = () => {
+      const intro = { tag: 'markdown', content: '已接收请求，正在派发处理…' }
+      if (!prompt) return [intro]
+      if (runeCount(prompt) <= FOLD_LIMITS.quoteRunes) return [{ ...intro, content: `${intro.content}\n> ${prompt}` }]
+      return [intro, collapsiblePanel(`原始请求（约 ${formatCount(runeCount(prompt))} 字）`, [{ tag: 'markdown', content: `> ${prompt}` }])]
+    }
   } else if (params.stage === 'processing') {
-    const recentSteps = (params.progressHistory ?? []).slice(-CARD_TEXT_LIMITS.progressEntries)
-    const lines =
-      recentSteps.length > 0
-        ? recentSteps.map((entry) => {
-            const text = truncate(entry.text, CARD_TEXT_LIMITS.progressText)
-            return entry.stage ? `- **${truncate(entry.stage, CARD_TEXT_LIMITS.progressStage)}**：${text}` : `- ${text}`
-          })
-        : [`- 已交由 **${params.botName}** 推进中，等待阶段汇报…`]
-    mainText = `**当前进展**\n${lines.join('\n')}`
+    renderMain = () => {
+      if (history.length === 0) {
+        return [{ tag: 'markdown', content: `**当前进展**\n- 已交由 **${params.botName}** 推进中，等待阶段汇报…` }]
+      }
+      const visible = history.slice(-FOLD_LIMITS.visibleSteps)
+      const older = history.slice(0, history.length - visible.length)
+      const elements: Record<string, unknown>[] = [
+        { tag: 'markdown', content: `**当前进展**\n${visible.map((e) => stepLine(e, FOLD_LIMITS.stepRunes)).join('\n')}` }
+      ]
+      if (older.length > 0) {
+        elements.push(
+          collapsiblePanel(`更早的 ${older.length} 步`, [
+            { tag: 'markdown', content: older.map((e) => stepLine(e, FOLD_LIMITS.foldedStepRunes)).join('\n') }
+          ])
+        )
+      }
+      return elements
+    }
   } else if (params.stage === 'completed') {
     mainText = truncate(params.finalAnswer?.trim() || '（Bot 已完成处理，但未返回正文）', CARD_TEXT_LIMITS.answer)
+    renderMain = (text) => foldedMarkdown(text)
   } else if (params.stage === 'timeout') {
     mainText = truncate(
       params.errorMessage?.trim() ||
         `等待 **${params.botName}** 回传结果超时。可在 Orca 中检查对应自动化运行记录，或重新发送消息重试。`,
       CARD_TEXT_LIMITS.error
     )
+    renderMain = (text) => foldedMarkdown(text, (n) => `完整说明（约 ${formatCount(n)} 字）`)
   } else {
     mainText = `**执行出错**：${truncate(params.errorMessage?.trim() || '未知错误', CARD_TEXT_LIMITS.error)}`
+    renderMain = (text) => foldedMarkdown(text, (n) => `完整错误（约 ${formatCount(n)} 字）`)
   }
 
-  return fitCard(mainText, (content) => {
+  return fitCard(mainText, (text) => {
     const elements: Record<string, unknown>[] = []
     if (params.note?.trim()) {
       elements.push({ tag: 'markdown', content: `<font color="grey">${truncate(params.note, 300)}</font>` })
     }
-    elements.push({ tag: 'markdown', content })
+    const main = renderMain(text)
+    if (params.compact) {
+      // Header-less reply: the Bot tag leads the first line; no request id noise.
+      const status = params.stage === 'completed' ? '' : ` <font color="grey">${meta.label}</font>`
+      elements.push(...prependToFirstMarkdown(main, `${botInlineTag(params.botName, params.botColor)}${status}`))
+    } else {
+      elements.push(...main)
+    }
     if (params.source) {
       elements.push(...sourceElements(params.source))
     }
+    const config = { update_multi: true, summary: { content: summary } }
     if (params.compact) {
-      elements.push({
-        tag: 'markdown',
-        content: `<font color="grey">${params.botName}${params.stage === 'completed' ? '' : ` · ${meta.title}`} · \`${params.requestId}\`</font>`
-      })
-      return { schema: '2.0', config: { wide_screen_mode: true, update_multi: true }, body: { elements } }
+      return { schema: '2.0', config, body: { elements } }
     }
-    elements.push({ tag: 'hr' })
-    elements.push({
-      tag: 'markdown',
-      content: `<font color="grey">Bot: ${params.botName} · Request: \`${params.requestId}\` · Status: ${meta.badge}</font>`
-    })
+    const trace = params.stage === 'processing' ? [] : history.map((e) => stepLine(e, FOLD_LIMITS.stepRunes))
+    elements.push(
+      runDetailsPanel([`Bot: ${params.botName} · Request: \`${params.requestId}\` · Status: ${meta.badge}`, ...trace])
+    )
+    const subtitle = stageSubtitle(params, history)
     return {
       schema: '2.0',
-      config: {
-        wide_screen_mode: true,
-        update_multi: true
-      },
+      config,
       header: {
         template: meta.template,
-        title: {
-          tag: 'plain_text',
-          content: `${params.botName} · ${meta.title}`
-        }
+        title: { tag: 'plain_text', content: requestHeadline ? `${meta.label} · ${requestHeadline}` : meta.label },
+        ...(subtitle ? { subtitle: { tag: 'plain_text', content: subtitle } } : {}),
+        text_tag_list: [botHeaderTag(params.botName, params.botColor)]
       },
-      body: {
-        elements
-      }
+      body: { elements }
     }
   })
 }
@@ -228,41 +497,36 @@ export function buildNotifyCard(params: {
   text: string
   /** No header: a message inside a thread (e.g. the thread intro). */
   compact?: boolean
+  /** Bot `text_tag` color (`botTagColor` in routes.ts); defaults to `indigo`. */
+  botColor?: BotTagColor
 }): Record<string, unknown> {
+  const botName = truncate(params.botName, MAX_BOT_NAME_RUNES)
+  const summary = cardSummary(`${summaryBotName(botName)}：`, params.text, '新消息')
+  const config = { update_multi: true, summary: { content: summary } }
+  const text = truncate(params.text, CARD_TEXT_LIMITS.answer)
   if (params.compact) {
-    return {
+    return fitCard(text, (body) => ({
       schema: '2.0',
-      config: { wide_screen_mode: true, update_multi: true },
-      body: {
-        elements: [
-          { tag: 'markdown', content: truncate(params.text, CARD_TEXT_LIMITS.answer) },
-          { tag: 'markdown', content: `<font color="grey">${truncate(params.botName, MAX_BOT_NAME_RUNES)}</font>` }
-        ]
-      }
-    }
+      config,
+      body: { elements: prependToFirstMarkdown(foldedMarkdown(body), botInlineTag(botName, params.botColor)) }
+    }))
   }
-  return {
+  const title = headline(params.text, FOLD_LIMITS.titleRunes) || `${botName} 的消息`
+  return fitCard(text, (body) => ({
     schema: '2.0',
-    config: {
-      wide_screen_mode: true,
-      update_multi: true
-    },
+    config,
     header: {
-      template: 'indigo',
-      title: {
-        tag: 'plain_text',
-        content: `${params.botName} · 消息推送`
-      }
+      // Notify is not a status: neutral template, the Bot color lives in the tag.
+      template: 'default',
+      title: { tag: 'plain_text', content: title },
+      subtitle: { tag: 'plain_text', content: '主动推送' },
+      text_tag_list: [botHeaderTag(botName, params.botColor)]
     },
     body: {
       elements: [
-        { tag: 'markdown', content: truncate(params.text, CARD_TEXT_LIMITS.answer) },
-        { tag: 'hr' },
-        {
-          tag: 'markdown',
-          content: `<font color="grey">Bot: ${params.botName} · Notify: \`${params.notifyId}\` · Status: NOTIFY</font>`
-        }
+        ...foldedMarkdown(body),
+        runDetailsPanel([`Bot: ${botName} · Notify: \`${params.notifyId}\` · Status: NOTIFY`])
       ]
     }
-  }
+  }))
 }

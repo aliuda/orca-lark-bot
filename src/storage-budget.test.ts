@@ -1,6 +1,6 @@
 import type { JsonValue } from 'orca/host'
 import { assert, test } from 'orca/testing'
-import { BridgeEngine } from './bridge-engine'
+import { BridgeEngine, PROGRESS_PATCH_INTERVAL_MS } from './bridge-engine'
 import { STORAGE_VALUE_BYTES } from './bounded-storage'
 import { buildAppScope } from './guard'
 import { MockLarkTransport } from './mock-transport'
@@ -127,6 +127,8 @@ test('large progress, complete, fail, and notify callbacks stay within the KV bu
     h.clock.now++
     await h.store.saveRequest(request(id, { createdAt: h.clock.now }))
     for (let step = 0; step < 8; step++) {
+      // One frame per throttle window, so every progress PATCHes the card right away.
+      h.clock.now += PROGRESS_PATCH_INTERVAL_MS
       const result = await h.engine.handleBotProgress({ requestId: id, text: `step-${step} ${MARKDOWN}` })
       assert.equal(result.ok, true)
     }

@@ -1,7 +1,13 @@
 import type { TransportMode } from '../types'
 import { CARD_ACTION_ERROR_RESPONSE, parseCardActionEvent } from './card-action'
 import { FeishuDirectTransport, type FeishuDirectTransportOptions } from './feishu-transport'
-import { describeMessageContent, historyQueryParams, parseChatMembers, parseRawMessageItems } from './message-content'
+import {
+  CARD_MSG_CONTENT_TYPE,
+  describeMessageContent,
+  historyQueryParams,
+  parseChatMembers,
+  parseRawMessageItems
+} from './message-content'
 import type {
   LarkCardActionHandler,
   LarkCardActionResponse,
@@ -447,6 +453,8 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     const res = await this.call<{ items?: unknown }>('im.message.get', {
       method: 'GET',
       url: this.messagePath(messageId),
+      // Quoted cards come back as sent, not as Feishu's lossy "received" structure.
+      params: { card_msg_content_type: CARD_MSG_CONTENT_TYPE },
       signal
     })
     return parseRawMessageItems(res.data?.items)

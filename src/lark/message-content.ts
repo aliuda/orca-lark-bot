@@ -75,7 +75,20 @@ function extractPostText(parsed: Record<string, unknown>): string {
   return chunks.join('\n').trim()
 }
 
-/** Collects human-readable strings (`title` / `text` / `content`) from a card payload, bounded. */
+/**
+ * Feishu `card_msg_content_type` value that makes `GET /im/v1/messages[/:id]` return the card JSON
+ * as it was sent (default: a lossy "received" structure that does not match the original card).
+ */
+export const CARD_MSG_CONTENT_TYPE = 'user_card_content'
+
+/** A whole-string grey footer / meta line (`<font color="grey">…</font>`): metadata, not prose. */
+const GREY_ONLY_RE = /^<font\s+color\s*=\s*["']?gr[ae]y["']?\s*>[\s\S]*<\/font>$/i
+
+/**
+ * Collects human-readable strings (`title` / `text` / `content`) from a card payload, bounded.
+ * Buttons (`完成 / 暂缓 / 取消`, option labels), grey meta footers and the `config` block (whose
+ * `summary` repeats the header) are skipped; inline `<text_tag>` markup becomes `[Name]`.
+ */
 function extractCardText(parsed: unknown): string {
   const parts: string[] = []
   const walk = (node: unknown, depth: number): void => {
@@ -85,15 +98,18 @@ function extractCardText(parsed: unknown): string {
       return
     }
     if (!isRecord(node)) return
+    if (node.tag === 'button') return
     if (node.tag === 'at') {
       parts.push(atNodeText(node))
       return
     }
     for (const [key, val] of Object.entries(node)) {
       if (parts.length >= MAX_CARD_TEXT_PARTS) return
+      if (depth === 0 && key === 'config') continue
       if (typeof val === 'string') {
-        if ((key === 'title' || key === 'text' || key === 'content') && val.trim()) {
-          parts.push(val.trim())
+        const text = val.trim()
+        if ((key === 'title' || key === 'text' || key === 'content') && text && !GREY_ONLY_RE.test(text)) {
+          parts.push(text.replace(/<text_tag[^>]*>([\s\S]*?)<\/text_tag>/gi, '[$1]'))
         }
       } else {
         walk(val, depth + 1)
@@ -224,7 +240,9 @@ export function historyQueryParams(params: {
     container_id_type: params.container.type,
     container_id: params.container.type === 'chat' ? params.container.chatId : params.container.threadId,
     sort_type: 'ByCreateTimeDesc',
-    page_size: String(Math.max(1, Math.min(50, Math.floor(params.pageSize))))
+    page_size: String(Math.max(1, Math.min(50, Math.floor(params.pageSize)))),
+    // Cards in the history come back as sent (see `CARD_MSG_CONTENT_TYPE`).
+    card_msg_content_type: CARD_MSG_CONTENT_TYPE
   }
   if (params.container.type === 'chat' && params.endTimeSec !== undefined && Number.isFinite(params.endTimeSec)) {
     query.end_time = String(Math.floor(params.endTimeSec))
