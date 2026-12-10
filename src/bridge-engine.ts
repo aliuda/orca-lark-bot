@@ -215,6 +215,8 @@ export function routeFingerprint(botName: string, webhookUrl: string): string {
 interface SelfCheckState extends SelfCheckSnapshot {
   probeId: string
   messageId?: string
+  /** Owner pairing it was sent under: a revoke or re-pair voids it. */
+  pairingRevision: string
 }
 
 function ownerPairingRevision(settings: BridgeSettings, owner: OwnerPairingState): string | undefined {
@@ -622,6 +624,7 @@ export class BridgeEngine {
     // chat_ids stay visible: the Owner needs them to manage the allowlist.
     const connection = this.getConnectionSnapshot()
     const owner = this.store.getOwnerState()
+    const dmPairing = ownerPairingRevision(settings, owner)
     const receipt = this.store.getDmProbeReceipt()
     const defaultWebhookConfigured = Boolean(defaultRoute.webhookUrl)
     const dmProbeVerified =
@@ -644,7 +647,7 @@ export class BridgeEngine {
       webhookUrlPreview: maskWebhookUrl(defaultRoute.webhookUrl),
       routes: summarizeBotRoutes(routes, (route) => verifiedFor(route.name, route.webhookUrl)),
       routeIssues: issues,
-      selfCheck: this.selfCheckSnapshot(),
+      selfCheck: this.selfCheckSnapshot(dmPairing),
       allowedChatIds: parseAllowedChatIds(settings.allowedChatIds),
       requestTimeoutSec: settings.requestTimeoutSec,
       allowGroupPrefixWithoutMention: settings.allowGroupPrefixWithoutMention,
@@ -708,10 +711,16 @@ export class BridgeEngine {
     return new Map(Array.from(latest, ([key, at]) => [key, new Date(at).toISOString()]))
   }
 
-  private selfCheckSnapshot(): SelfCheckSnapshot | undefined {
-    const current = this.selfCheck
+  /** The self-check of the current Owner pairing; one from a revoked or replaced pairing is dropped. */
+  private currentSelfCheck(pairingRevision: string | undefined): SelfCheckState | undefined {
+    if (this.selfCheck && this.selfCheck.pairingRevision !== pairingRevision) this.selfCheck = undefined
+    return this.selfCheck
+  }
+
+  private selfCheckSnapshot(pairingRevision: string | undefined): SelfCheckSnapshot | undefined {
+    const current = this.currentSelfCheck(pairingRevision)
     if (!current) return undefined
-    const { probeId: _probeId, messageId: _messageId, ...snapshot } = current
+    const { probeId: _probeId, messageId: _messageId, pairingRevision: _pairing, ...snapshot } = current
     return snapshot
   }
 
@@ -733,9 +742,10 @@ export class BridgeEngine {
     if (!transport || this.getConnectionSnapshot().state !== 'connected') {
       return { ok: false, error: '飞书长连接没有连上：先点 Reconnect，连上后再发自检卡。' }
     }
+    const pairingRevision = ownerPairingRevision(this.getSettings(), owner)!
     const probeId = randomUUID().replace(/-/g, '').slice(0, 16)
     const sentAt = this.now()
-    this.selfCheck = { probeId, state: 'sent', sentAt }
+    this.selfCheck = { probeId, state: 'sent', sentAt, pairingRevision }
     try {
       const sent = await this.sendOwnerDmCard(
         transport,
@@ -747,24 +757,26 @@ export class BridgeEngine {
     } catch (err) {
       const reason = shortReason(redactId(redactId(errText(err), owner.ownerOpenId), owner.ownerDmChatId)) ?? '发送失败'
       this.log(`self-check card could not be sent: ${reason}`)
-      if (this.selfCheck?.probeId === probeId) this.selfCheck = { probeId, state: 'failed', sentAt, error: reason }
+      if (this.selfCheck?.probeId === probeId) this.selfCheck = { probeId, state: 'failed', sentAt, error: reason, pairingRevision }
       this.emitSnapshot()
-      return { ok: false, error: `自检卡没有发出去：${reason}`, selfCheck: this.selfCheckSnapshot() }
+      return { ok: false, error: `自检卡没有发出去：${reason}`, selfCheck: this.selfCheckSnapshot(pairingRevision) }
     }
     this.emitSnapshot()
-    return { ok: true, selfCheck: this.selfCheckSnapshot()! }
+    return { ok: true, selfCheck: this.selfCheckSnapshot(pairingRevision)! }
   }
 
   /** The Owner pressed the self-check button: record the round trip and close the card. Local only. */
   private acceptSelfCheck(action: LarkCardAction): { response: LarkCardActionResponse } {
-    const current = this.selfCheck
+    // Only the card of the current pairing, pressed on the very message it was sent as.
+    const current = this.currentSelfCheck(ownerPairingRevision(this.getSettings(), this.store.getOwnerState()))
     const probe = action.value.probe
     if (
       !current ||
       typeof probe !== 'string' ||
       probe !== current.probeId ||
       current.state === 'failed' ||
-      (current.messageId !== undefined && action.messageId !== current.messageId)
+      current.messageId === undefined ||
+      action.messageId !== current.messageId
     ) {
       return { response: toastOnly('warning', '这张自检卡已过期，请在 Lark Bot 面板重新发送') }
     }

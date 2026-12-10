@@ -1,6 +1,11 @@
 import type { BotRouteEntry, BotRouteSummary, RouteIssue, RouteIssueKind } from './types'
 
-const VALID_BOT_NAME_RE = /^[^\s/:：]+$/
+/**
+ * A Bot name is the `/<BotName>` prefix and the left side of `BotName=URL`: no whitespace, `/`, `:`,
+ * `=`, and no leading `#` (that line would read back as a comment), so every accepted name
+ * round-trips through the line format.
+ */
+const VALID_BOT_NAME_RE = /^(?!#)[^\s/:：=]+$/
 
 export const WEBHOOK_URL_HELP = '请粘贴 Orca 自动化卡片上 Copy URL 得到的 HTTP(S) 地址。'
 
@@ -27,7 +32,7 @@ export function maskWebhookUrl(raw: string): string {
 }
 
 /** Shown when a Bot name is refused (it is the `/<BotName>` prefix, so it cannot hold spaces). */
-export const BOT_NAME_HELP = 'Bot 名不能为空，也不能含空格、/ 或冒号（它就是飞书里的 /<Bot名> 前缀）。'
+export const BOT_NAME_HELP = 'Bot 名不能为空，不能含空格、/、冒号或 =，也不能以 # 开头（它就是飞书里的 /<Bot名> 前缀）。'
 const BOT_NAME_MAX_LENGTH = 64
 
 export function isValidBotName(name: string): boolean {
@@ -43,6 +48,19 @@ function clipRunes(text: string, max: number): string {
   return runes.length <= max ? text : `${runes.slice(0, max - 1).join('')}…`
 }
 
+/**
+ * Text taken from the setting that is safe to echo in the panel or in an error: a short plain name
+ * (letters, digits, space, `_`, `.`, `-`), else `…`. Anything that could be part of a URL, a query
+ * or a token (`/ : ? & = %`, long letter/digit runs) is never shown.
+ */
+export function safeLabel(text: unknown): string {
+  const t = typeof text === 'string' ? text.trim() : ''
+  if (!t || Array.from(t).length > 32) return '…'
+  if (!/^[\p{L}\p{N} _.\-]+$/u.test(t)) return '…'
+  if (/[A-Za-z0-9]{20,}/.test(t)) return '…'
+  return t
+}
+
 /** Masks a route value: an URL keeps protocol + host, anything else becomes `…` (it may be a secret). */
 function maskRouteValue(value: string): string {
   const v = value.trim()
@@ -50,13 +68,20 @@ function maskRouteValue(value: string): string {
   return /^[a-z][a-z0-9+.-]*:\/\//i.test(v) ? maskWebhookUrl(v) : '…'
 }
 
-/** A `botRoutes` line for display: every URL masked, never the raw webhook. */
+/**
+ * A `botRoutes` line for display. The line itself is never echoed (it may be a pasted URL, query
+ * or secret): only a safe name (`safeLabel`) and a URL's protocol + host.
+ */
 export function maskRouteLine(rawLine: string): string {
   const line = rawLine.trim()
   const eq = line.indexOf('=')
-  const masked =
-    eq > 0 ? `${line.slice(0, eq).trim()}=${maskRouteValue(line.slice(eq + 1))}` : line.replace(URL_IN_TEXT_RE, (url) => maskWebhookUrl(url))
-  return clipRunes(masked, PREVIEW_MAX_RUNES)
+  if (eq > 0 && !line.slice(0, eq).includes('://')) {
+    return clipRunes(`${safeLabel(line.slice(0, eq))}=${maskRouteValue(line.slice(eq + 1))}`, PREVIEW_MAX_RUNES)
+  }
+  const url = line.match(URL_IN_TEXT_RE)?.[0]
+  if (url && line.startsWith(url)) return clipRunes(maskWebhookUrl(url), PREVIEW_MAX_RUNES)
+  const lead = safeLabel(line.split(/[\s:：=]/)[0])
+  return clipRunes(url ? `${lead}: ${maskWebhookUrl(url)}` : `${lead} …`, PREVIEW_MAX_RUNES)
 }
 
 /** One `botRoutes` entry as written: its 1-based line in the setting. */
@@ -123,7 +148,7 @@ function parseBotRoutes(raw: string): ParsedBotRoutes {
       const line = at >= 0 ? at + 1 : firstLine
       const kind = classifyPair(name, webhookUrl)
       if (kind) {
-        issues.push({ line, kind, preview: clipRunes(`${JSON.stringify(key)}: ${maskRouteValue(webhookUrl)}`, PREVIEW_MAX_RUNES), reason: ISSUE_REASONS[kind] })
+        issues.push({ line, kind, preview: clipRunes(`"${safeLabel(key)}": ${maskRouteValue(webhookUrl)}`, PREVIEW_MAX_RUNES), reason: ISSUE_REASONS[kind] })
       }
       if (kind === undefined || kind === 'invalid_url') entries.push({ name, webhookUrl, line })
     }
@@ -193,8 +218,8 @@ export function resolveBotRoutes(params: {
         kind: existing.isDefault ? 'overrides_default' : 'duplicate',
         preview: maskRouteLine(`${extra.name}=${extra.webhookUrl}`),
         reason: existing.isDefault
-          ? `和默认 Bot ${existing.name} 同名，已覆盖默认 webhookUrl`
-          : `和第 ${existing.line} 行的 ${existing.name} 重名，以本行为准`
+          ? `和默认 Bot ${safeLabel(existing.name)} 同名，已覆盖默认 webhookUrl`
+          : `和第 ${existing.line} 行的 ${safeLabel(existing.name)} 重名，以本行为准`
       })
       existing.webhookUrl = extra.webhookUrl
       existing.line = extra.line
@@ -300,8 +325,19 @@ export type RouteSettings = { targetBot: string; webhookUrl: string; botRoutes: 
 export type RouteSettingsPatch = Partial<RouteSettings>
 /** A route edit planned against the current settings: the patch to write, or the field to flag. */
 export type RouteEditPlan =
-  | { ok: true; patch: RouteSettingsPatch }
+  | {
+      ok: true
+      patch: RouteSettingsPatch
+      /**
+       * `botRoutes` to write before anything else (set as default): the old default's line is added
+       * while the new default's line is still there, so no URL is lost if a later write fails.
+       */
+      stagedBotRoutes?: string
+    }
   | { ok: false; field: 'botName' | 'webhookUrl'; error: string }
+
+/** Never echoes the requested name: it is unchecked panel input. */
+const NOT_FOUND_HELP = '找不到这个 Bot，可能已被删除，请刷新后重试。'
 
 function refuse(field: 'botName' | 'webhookUrl', error: string): RouteEditPlan {
   return { ok: false, field, error }
@@ -333,10 +369,10 @@ export function planUpsertRoute(
   const { defaultRoute, routes } = resolveBotRoutes(settings)
   const originalName = typeof input.originalName === 'string' ? input.originalName.trim() : ''
   const original = originalName ? findBotRouteByName(routes, originalName) : undefined
-  if (originalName && !original) return refuse('botName', `找不到 ${originalName}，可能已被删除，请刷新后重试。`)
+  if (originalName && !original) return refuse('botName', NOT_FOUND_HELP)
   const clash = findBotRouteByName(routes, name)
   if (clash && clash !== original) {
-    return refuse('botName', clash.isDefault ? `${clash.name} 是默认 Bot，请换一个名字。` : `已经有名为 ${clash.name} 的 Bot。`)
+    return refuse('botName', clash.isDefault ? `${safeLabel(clash.name)} 是默认 Bot，请换一个名字。` : `已经有名为 ${safeLabel(clash.name)} 的 Bot。`)
   }
 
   if (original?.isDefault) {
@@ -363,7 +399,7 @@ export function planUpsertRoute(
 export function planRemoveRoute(settings: RouteSettings, botName: string): RouteEditPlan {
   const { routes } = resolveBotRoutes(settings)
   const route = typeof botName === 'string' ? findBotRouteByName(routes, botName) : undefined
-  if (!route) return refuse('botName', `找不到 ${String(botName ?? '')}，可能已被删除，请刷新后重试。`)
+  if (!route) return refuse('botName', NOT_FOUND_HELP)
   if (route.isDefault) return refuse('botName', '默认 Bot 不能删除：先把另一个 Bot 设为默认。')
   return { ok: true, patch: changedOnly(settings, { botRoutes: rewriteBotRoutes(settings.botRoutes, [route.name]) }) }
 }
@@ -375,19 +411,21 @@ export function planRemoveRoute(settings: RouteSettings, botName: string): Route
 export function planSetDefaultRoute(settings: RouteSettings, botName: string): RouteEditPlan {
   const { defaultRoute, routes } = resolveBotRoutes(settings)
   const target = typeof botName === 'string' ? findBotRouteByName(routes, botName) : undefined
-  if (!target) return refuse('botName', `找不到 ${String(botName ?? '')}，可能已被删除，请刷新后重试。`)
+  if (!target) return refuse('botName', NOT_FOUND_HELP)
   if (target.isDefault) return { ok: true, patch: {} }
   if (!isHttpWebhookUrl(target.webhookUrl)) {
-    return refuse('webhookUrl', `${target.name} 的地址不是 HTTP(S)，先粘贴正确的 Webhook 地址再设为默认。`)
+    return refuse('webhookUrl', `${safeLabel(target.name)} 的地址不是 HTTP(S)，先粘贴正确的 Webhook 地址再设为默认。`)
   }
   const previous = defaultRoute.webhookUrl ? `${defaultRoute.name}=${defaultRoute.webhookUrl}` : undefined
+  const staged = previous ? rewriteBotRoutes(settings.botRoutes, [defaultRoute.name], previous) : undefined
   return {
     ok: true,
     patch: changedOnly(settings, {
       targetBot: target.name,
       webhookUrl: target.webhookUrl,
       botRoutes: rewriteBotRoutes(settings.botRoutes, [target.name, defaultRoute.name], previous)
-    })
+    }),
+    ...(staged !== undefined && staged !== settings.botRoutes ? { stagedBotRoutes: staged } : {})
   }
 }
 

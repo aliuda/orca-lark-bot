@@ -72,6 +72,8 @@ const secretDraftAtom = atom('secretDraft', '')
 const appIdDraftAtom = atom('appIdDraft', '')
 const webhookDraftAtom = atom('webhookDraft', '')
 const targetBotDraftAtom = atom('targetBotDraft', '')
+/** The default Bot the draft above was last filled from (route edits change it behind the form). */
+const syncedTargetBotAtom = atom<string | null>(null)
 const timeoutDraftAtom = atom('timeoutDraft', '')
 const recentDraftAtom = atom('recentContextDraft', '')
 /** Per-group overrides being edited; null until the first snapshot fills it. */
@@ -98,9 +100,12 @@ function syncDraftsFromSnapshot(snap: BridgeSnapshot): void {
   if (!read(appIdDraftAtom) && snap.appId) {
     set(appIdDraftAtom, snap.appId)
   }
-  if (!read(targetBotDraftAtom) && snap.targetBot) {
+  // Follow the default Bot unless the person typed another name that is not saved yet.
+  const draft = read(targetBotDraftAtom)
+  if (snap.targetBot && (!draft || draft === read(syncedTargetBotAtom))) {
     set(targetBotDraftAtom, snap.targetBot)
   }
+  if (snap.targetBot) set(syncedTargetBotAtom, snap.targetBot)
   if (!read(timeoutDraftAtom) && snap.requestTimeoutSec) {
     set(timeoutDraftAtom, String(snap.requestTimeoutSec))
   }
@@ -190,11 +195,13 @@ async function handleSaveQuickConfig(): Promise<void> {
     const appId = read(appIdDraftAtom).trim()
     const targetBot = read(targetBotDraftAtom).trim()
     if (appId) patch.appId = appId
-    if (targetBot) patch.targetBot = targetBot
+    // Only a changed name: a stale draft must never revert a default swapped in the route editor.
+    if (targetBot && targetBot !== read(snapshotAtom)?.targetBot) patch.targetBot = targetBot
     if (webhookUrl) patch.webhookUrl = webhookUrl
     if (requestTimeoutSec !== undefined) patch.requestTimeoutSec = requestTimeoutSec
     const snap = await plugin.request('bridge.updateSettings', patch)
     set(snapshotAtom, snap)
+    set(syncedTargetBotAtom, snap.targetBot)
     set(timeoutDraftAtom, String(snap.requestTimeoutSec))
     if (webhookUrl) set(webhookDraftAtom, '')
     set(noticeAtom, {
@@ -407,6 +414,7 @@ function applyRouteResult(res: RouteEditResult): res is Extract<RouteEditResult,
     return false
   }
   set(snapshotAtom, res.snapshot)
+  syncDraftsFromSnapshot(res.snapshot)
   set(routeErrorsAtom, {})
   set(routeUrlDraftAtom, '')
   return true
@@ -440,7 +448,6 @@ async function handleSetDefaultRoute(name: string): Promise<void> {
     if (!applyRouteResult(await plugin.request('bridge.setDefaultRoute', { botName: name }))) return
     set(routeEditorAtom, { mode: 'edit', name })
     set(routeNameDraftAtom, name)
-    set(targetBotDraftAtom, name)
     set(noticeAtom, { tone: 'success', text: `${name} 已设为默认 Bot，原默认 Bot 移到 botRoutes。私聊往返需要重新验证。` })
   })
 }

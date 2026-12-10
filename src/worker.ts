@@ -174,6 +174,8 @@ export class BridgeWorkerController {
   private callbackServer: LocalCallbackServer | null = null
   private stopped = false
   private updatingSettingsFromPanel = false
+  /** Serializes route edits (`withRouteLock`). */
+  private routeEditChain: Promise<unknown> = Promise.resolve()
   private reconnectInFlight: Promise<{
     ok: boolean
     state: ConnectionSnapshot['state']
@@ -754,11 +756,61 @@ export class BridgeWorkerController {
    * freshly read settings, so an edit made in Orca Settings meanwhile is not overwritten blindly.
    */
   private async applyRouteEdit(plan: (settings: BridgeSettings) => RouteEditPlan): Promise<RouteEditResult> {
-    await this.reloadConfig()
-    const planned = plan(this.settings)
-    if (!planned.ok) return planned
-    if (Object.keys(planned.patch).length > 0) await this.writeSettingsPatch(planned.patch)
-    return { ok: true, snapshot: await this.applyConfigChange(false) }
+    return this.withRouteLock(async () => {
+      await this.reloadConfig()
+      const planned = plan(this.settings)
+      if (!planned.ok) return planned
+      await this.writeRouteSettings(planned)
+      return { ok: true, snapshot: await this.applyConfigChange(false) }
+    })
+  }
+
+  /** Route edits (and panel settings saves) run one at a time: each plans against what the last wrote. */
+  private withRouteLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.routeEditChain.then(fn, fn)
+    this.routeEditChain = run.catch(() => undefined)
+    return run
+  }
+
+  /**
+   * Writes a planned route edit key by key, in an order where every intermediate state still holds
+   * every webhook URL: the staged `botRoutes` (set as default: the old default's line added), then
+   * `webhookUrl`, `targetBot`, and the final `botRoutes`. When a write fails, the keys already
+   * written are restored best-effort (`botRoutes` last, so the old default's line survives a
+   * failed restore) and the edit is reported as failed.
+   */
+  private async writeRouteSettings(planned: Extract<RouteEditPlan, { ok: true }>): Promise<void> {
+    const steps: Array<['targetBot' | 'webhookUrl' | 'botRoutes', string]> = []
+    if (planned.stagedBotRoutes !== undefined) steps.push(['botRoutes', planned.stagedBotRoutes])
+    if (planned.patch.webhookUrl !== undefined) steps.push(['webhookUrl', planned.patch.webhookUrl])
+    if (planned.patch.targetBot !== undefined) steps.push(['targetBot', planned.patch.targetBot])
+    if (planned.patch.botRoutes !== undefined) steps.push(['botRoutes', planned.patch.botRoutes])
+    if (steps.length === 0) return
+    if (planned.patch.webhookUrl && !isHttpWebhookUrl(planned.patch.webhookUrl)) throw new Error(WEBHOOK_URL_HELP)
+
+    const raw = await this.orca.settings.get()
+    const previous = (key: 'targetBot' | 'webhookUrl' | 'botRoutes'): string => {
+      const value = raw[key]
+      return typeof value === 'string' ? value : this.settings[key]
+    }
+    const written: Array<'targetBot' | 'webhookUrl' | 'botRoutes'> = []
+    this.updatingSettingsFromPanel = true
+    try {
+      for (const [key, value] of steps) {
+        await this.orca.settings.set(key, value)
+        if (!written.includes(key)) written.push(key)
+      }
+    } catch (err) {
+      for (const key of [...written].reverse()) {
+        await this.orca.settings.set(key, previous(key)).catch(() => undefined)
+      }
+      const reason = err instanceof Error ? err.message : String(err)
+      this.orca.log(`route edit could not be saved; previous settings restored best-effort: ${reason}`)
+      throw new Error(`路由没有保存成功，已尽量恢复原来的设置：${reason}`)
+    } finally {
+      this.updatingSettingsFromPanel = false
+      await this.reloadConfig()
+    }
   }
 
   private setRegistration(next: AppRegistrationSnapshot): void {
@@ -961,14 +1013,17 @@ export class BridgeWorkerController {
         return { ok: true as const }
       }),
 
-      this.orca.panels.handle('bridge.updateSettings', async (patch: SettingsPatch) => {
-        const prevAppId = this.settings.appId
-        const prevDomain = this.settings.domain
-        await this.writeSettingsPatch(patch)
-        return this.applyConfigChange(
-          this.settings.appId !== prevAppId || this.settings.domain !== prevDomain
-        )
-      }),
+      this.orca.panels.handle('bridge.updateSettings', async (patch: SettingsPatch) =>
+        // Same lock as route edits: it can write targetBot / webhookUrl / botRoutes too.
+        this.withRouteLock(async () => {
+          const prevAppId = this.settings.appId
+          const prevDomain = this.settings.domain
+          await this.writeSettingsPatch(patch)
+          return this.applyConfigChange(
+            this.settings.appId !== prevAppId || this.settings.domain !== prevDomain
+          )
+        })
+      ),
 
       this.orca.panels.handle('bridge.sweepTimeouts', async () => {
         const timedOutIds = await this.engine.sweepTimeouts()

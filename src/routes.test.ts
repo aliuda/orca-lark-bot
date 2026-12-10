@@ -1,5 +1,6 @@
 import { assert, test } from 'orca/testing'
 import {
+  isValidBotName,
   maskRouteLine,
   planRemoveRoute,
   planSetDefaultRoute,
@@ -161,7 +162,9 @@ test('planSetDefaultRoute swaps the default with a botRoutes Bot in one patch', 
   const plan = planSetDefaultRoute(base, 'ayuta')
   assert.deepEqual(plan, {
     ok: true,
-    patch: { targetBot: 'ayuta', webhookUrl: url('ayuta'), botRoutes: `Rotta=${url('rotta')}\n# note\nanna=${url('anna')}` }
+    patch: { targetBot: 'ayuta', webhookUrl: url('ayuta'), botRoutes: `Rotta=${url('rotta')}\n# note\nanna=${url('anna')}` },
+    // Written first: the old default's line is added while ayuta's line is still there.
+    stagedBotRoutes: `Rotta=${url('rotta')}\n# note\nayuta=${url('ayuta')}\nanna=${url('anna')}`
   })
   const after = resolveBotRoutes({ ...base, ...(plan.ok ? plan.patch : {}) })
   assert.deepEqual(after.routes.map((r) => [r.name, r.isDefault, r.webhookUrl]), [
@@ -180,4 +183,44 @@ test('planRemoveRoute removes every line of a Bot and refuses the default Bot', 
   assert.deepEqual(planRemoveRoute(base, 'Rotta'), { ok: true, patch: { botRoutes: `ayuta=${url('ayuta')}` } })
   const refused = planRemoveRoute(base, 'anna')
   assert.equal(!refused.ok && refused.error, '默认 Bot 不能删除：先把另一个 Bot 设为默认。')
+})
+
+test('routeIssues and edit errors never echo a pasted URL path, query or token', () => {
+  const token = 'tok_9f8e7d6c5b4a39281706f5e4d3c2b1a0'
+  const raw = [
+    `https://hooks.orca.test/webhook/private-path?token=${token}`, // a bare URL (its query has an =)
+    `sk-live-${token}`, // a bare secret
+    `Coder: https://hooks.orca.test/webhook/coder?sig=${token}` // missing =, URL with a query
+  ].join('\n')
+  const { issues } = resolveBotRoutes(settings(raw))
+  assert.deepEqual(issues.map((i) => i.preview), [
+    'https://hooks.orca.test/…',
+    '… …',
+    'Coder: https://hooks.orca.test/…'
+  ])
+  const json = resolveBotRoutes(settings(`{"https://x.test/p?k=${token}": "https://hooks.orca.test/webhook/y"}`))
+  assert.equal(json.issues[0].kind, 'invalid_name')
+  const all = JSON.stringify([issues, json.issues])
+  for (const secret of [token, 'private-path', 'webhook/', '?k=', 'sig=']) assert.equal(all.includes(secret), false, secret)
+
+  for (const plan of [
+    planRemoveRoute(settings(''), `https://x.test/p?k=${token}`),
+    planSetDefaultRoute(settings(''), token),
+    planUpsertRoute(settings(''), { originalName: token, botName: 'ok' })
+  ]) {
+    assert.equal(plan.ok, false)
+    assert.equal(JSON.stringify(plan).includes(token), false)
+  }
+})
+
+test('Bot names starting with # or containing = are refused, so every name round-trips through Name=URL', () => {
+  for (const name of ['#ops', 'a=b', '=x']) {
+    assert.equal(isValidBotName(name), false, name)
+    const plan = planUpsertRoute(settings(''), { botName: name, webhookUrl: url('x') })
+    assert.equal(!plan.ok && plan.field, 'botName', name)
+  }
+  assert.equal(isValidBotName('Rotta_2'), true)
+  const json = resolveBotRoutes(settings(`{"#ops": "${url('ops')}", "a=b": "${url('ab')}"}`))
+  assert.deepEqual(json.issues.map((i) => i.kind), ['invalid_name', 'invalid_name'])
+  assert.equal(json.routes.length, 1)
 })

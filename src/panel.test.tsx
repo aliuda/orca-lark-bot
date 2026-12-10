@@ -1,6 +1,7 @@
 import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
 import { buildMcpToolCommand } from './setup-guide'
+import type { SettingsPatch } from './protocol'
 import type { BridgeSnapshot } from './types'
 
 let view: TestPanel | undefined
@@ -965,4 +966,41 @@ test('PR-UX2 layout: incomplete setup puts the wizard open on top; once complete
   assert.equal(view.find({ type: 'Collapsible', label: 'Owner 认主' })?.props.description, '已配对')
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
+})
+
+test('PR-UX2: the base-config Target Orca Bot draft follows a default swapped in the route editor (never reverted)', async () => {
+  let state = makeSnapshot({ hasAppSecret: true })
+  const patches: SettingsPatch[] = []
+  const host = mockHost({
+    requests: {
+      'bridge.getSnapshot': () => state,
+      'bridge.setDefaultRoute': ({ botName }) => {
+        state = { ...state, targetBot: botName, routes: state.routes.map((r) => ({ ...r, isDefault: r.name === botName })) }
+        return { ok: true as const, snapshot: state }
+      },
+      'bridge.updateSettings': (patch) => {
+        patches.push(patch)
+        state = { ...state, ...patch } as typeof state
+        return state
+      }
+    }
+  })
+  view = await mount(panel, { host })
+  await view.selectRows({ type: 'Table', label: 'Bot 路由' }, ['route:Coder'])
+  await view.press({ text: '设为默认' })
+  await openSection(view, '飞书凭证与基础配置')
+  assert.equal(view.valueOf({ label: 'Target Orca Bot' }), 'Coder')
+
+  await view.type({ label: 'Request Timeout (s)' }, '900', { replace: true })
+  await view.press({ text: '保存基础配置' })
+  assert.equal(patches.at(-1)?.requestTimeoutSec, 900)
+  assert.equal(patches.at(-1)?.targetBot, undefined, 'an unchanged name is not sent')
+
+  // A default renamed elsewhere (Orca Settings) follows too; a name being typed is kept.
+  await view.post('bridge.snapshot', { ...state, targetBot: 'Zed' })
+  assert.equal(view.valueOf({ label: 'Target Orca Bot' }), 'Zed')
+  await view.type({ label: 'Target Orca Bot' }, 'Mine', { replace: true })
+  await view.post('bridge.snapshot', { ...state, targetBot: 'Other' })
+  assert.equal(view.valueOf({ label: 'Target Orca Bot' }), 'Mine')
+  assert.deepEqual(view.errors, [])
 })

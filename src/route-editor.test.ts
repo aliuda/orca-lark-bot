@@ -1,5 +1,5 @@
 // PR-UX2: in-panel route editor RPCs and the Owner-DM self-check card, through the real worker.
-import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
+import { afterEach, assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
 import type { BotDispatchOptions, BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
 import type { LarkIncomingMessage } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
@@ -215,4 +215,85 @@ test('bridge.probeDm guides the Owner when unpaired or offline instead of sendin
   const res2 = await offline.worker.request('bridge.probeDm')
   assert.match(!res2.ok ? res2.error : '', /Reconnect/)
   assert.equal(offline.transport.sentCards.length, 0)
+})
+
+test('concurrent route edits are serialized: two parallel adds both survive', async () => {
+  const { worker, host } = await setup()
+  const [a, b] = await Promise.all([
+    worker.request('bridge.upsertRoute', { botName: 'ayuta', webhookUrl: url('ayuta') }),
+    worker.request('bridge.upsertRoute', { botName: 'Coder', webhookUrl: url('coder') })
+  ])
+  assert.ok(a.ok && b.ok)
+  assert.equal(host.data().settings.botRoutes, `Rotta=${url('rotta')}\nayuta=${url('ayuta')}\nCoder=${url('coder')}`)
+  const removed = await Promise.all([
+    worker.request('bridge.removeRoute', { botName: 'ayuta' }),
+    worker.request('bridge.setDefaultRoute', { botName: 'Coder' })
+  ])
+  assert.ok(removed.every((r) => r.ok))
+  assert.equal(host.data().settings.targetBot, 'Coder')
+  assert.equal(host.data().settings.botRoutes, `Rotta=${url('rotta')}\nanna=${url('anna')}`)
+})
+
+test('setDefaultRoute never loses the old default URL when a settings write fails', async () => {
+  const values: Record<string, unknown> = {
+    appId: 'cli_routes',
+    targetBot: 'anna',
+    webhookUrl: url('anna'),
+    botRoutes: `Rotta=${url('rotta')}`,
+    autoConnect: false
+  }
+  let fail: (key: string) => boolean = () => false
+  setWorkerTestOverrides({ startCallbackServer: false, createDispatcher: () => makeDispatcher().dispatcher })
+  const host = mockHost({
+    secrets: { [SECRET_APP_SECRET]: 'mock-secret' },
+    results: {
+      'settings.get': () => ({ settings: { ...values } }),
+      'settings.set': ({ key, value }: { key: string; value: unknown }) => {
+        if (fail(key)) throw hostError('unavailable', 'settings store unavailable')
+        values[key] = value
+        return { ok: true }
+      }
+    }
+  })
+  const worker = await mountWorker(main, { host })
+  const routeKeys = () => ({ targetBot: values.targetBot, webhookUrl: values.webhookUrl, botRoutes: values.botRoutes })
+  const original = routeKeys()
+
+  // The targetBot write fails: everything already written is restored.
+  fail = (key) => key === 'targetBot'
+  await assert.rejects(worker.request('bridge.setDefaultRoute', { botName: 'Rotta' }), /路由没有保存成功/)
+  assert.deepEqual(routeKeys(), original)
+
+  // Only the first (staged) write lands and even the restore fails: both URLs are still in settings.
+  let writes = 0
+  fail = () => ++writes > 1
+  await assert.rejects(worker.request('bridge.setDefaultRoute', { botName: 'Rotta' }))
+  assert.equal(values.webhookUrl, url('anna'))
+  assert.equal(values.targetBot, 'anna')
+  assert.equal(values.botRoutes, `Rotta=${url('rotta')}\nanna=${url('anna')}`)
+
+  fail = () => false
+  const snap = await worker.request('bridge.getSnapshot')
+  assert.deepEqual(snap.routes.map((r) => [r.name, r.isDefault, r.webhookConfigured]), [
+    ['anna', true, true],
+    ['Rotta', false, true]
+  ])
+})
+
+test('a self-check card is void after revoke / re-pair, and only its own message can confirm it', async () => {
+  const { worker, transport, controller, advance } = await setup()
+  assert.ok((await worker.request('bridge.probeDm')).ok)
+  const card = transport.sentCards.at(-1)!
+  const value = JSON.parse(JSON.stringify(card.card).match(/"value":(\{[^}]*\})/)![1]) as Record<string, unknown>
+
+  const otherMessage = await transport.simulateCardAction({ operatorOpenId: OWNER, messageId: 'om_other_card', value })
+  assert.match(otherMessage.toast?.content ?? '', /已过期/)
+
+  await worker.request('bridge.revokePairing')
+  assert.equal((await worker.request('bridge.getSnapshot')).selfCheck, undefined)
+  advance(60_000)
+  await controller.store.saveOwnerState({ ownerOpenId: OWNER, ownerDmChatId: OWNER_DM, pairedAt: 1_795_666_900_000 })
+  const afterRepair = await transport.simulateCardAction({ operatorOpenId: OWNER, messageId: card.messageId, value })
+  assert.match(afterRepair.toast?.content ?? '', /已过期/)
+  assert.equal((await worker.request('bridge.getSnapshot')).selfCheck, undefined)
 })
