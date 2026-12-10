@@ -225,6 +225,11 @@ export interface BridgeRequestRecord {
   completedAt?: number
   postedAt?: number
   deadlineAt: number
+  /**
+   * Response window this request was dispatched with (ms). Later settings changes never alter the
+   * window (or the timeout card's wording) of a request already in flight. Absent on older records.
+   */
+  timeoutMs?: number
 }
 
 export interface ConversationBinding {
@@ -264,8 +269,26 @@ export interface ItemCardState {
   messageId: string
   spec: ItemCardSpec
   updatedAt: number
-  /** Last Owner button press not yet followed by a Bot card update (shown on the card). */
-  pendingAction?: { action: ItemAction; at: number; requestId?: string }
+  /**
+   * Last Owner button press not yet followed by a Bot card update (shown on the card). `stage` is
+   * `submitting` until the Bot's webhook accepts it, then `dispatched` (absent on older records).
+   */
+  pendingAction?: { action: ItemAction; at: number; requestId?: string; stage?: CardReceiptStage }
+  /** A press the Bot never got or did not finish (dispatch failed / request failed or timed out). */
+  actionIssue?: CardActionIssue
+}
+
+/** Honest button receipt: the press is being handed to the Bot, or the Bot has it. */
+export type CardReceiptStage = 'submitting' | 'dispatched'
+
+/** Why a button press did not go through, shown as a red line on its card until the next press. */
+export interface CardActionIssue {
+  kind: 'dispatch_failed' | 'failed' | 'timeout'
+  at: number
+  /** Short reason (already bounded). */
+  reason?: string
+  action?: ItemAction
+  requestId?: string
 }
 
 /**
@@ -306,7 +329,22 @@ export interface QuestionRecord {
   options: QuestionOption[]
   recommendedIndex?: number
   multi: boolean
-  answered?: { at: number; indexes: number[]; labels: string[]; requestId?: string }
+  /**
+   * The Owner's choice. `stage`: `submitting` (handing it to the Bot; the card stays open but its
+   * buttons are disabled), `dispatched` (the Bot has it), `handled` (its request completed),
+   * `failed` / `timeout` (its request did not finish). Absent on older records (shown as answered).
+   */
+  answered?: {
+    at: number
+    indexes: number[]
+    labels: string[]
+    requestId?: string
+    stage?: CardReceiptStage | 'handled' | 'failed' | 'timeout'
+    /** Short reason when `stage` is `failed`. */
+    reason?: string
+  }
+  /** Last press whose hand-off to the Bot failed; the card is reopened with a red note. */
+  dispatchIssue?: CardActionIssue
   createdAt: number
   updatedAt: number
 }

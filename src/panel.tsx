@@ -368,10 +368,16 @@ function connectionLabel(state: ConnectionState): string {
   }
 }
 
+/** A settled request whose result has not reached Feishu yet (retried on reconnect). */
+function deliveryPending(req: RequestSummary): boolean {
+  return req.kind !== 'notify' && Boolean(req.outcome) && (req.status !== 'posted' || Boolean(req.deliveryError))
+}
+
 function requestTone(
   req: RequestSummary
 ): 'neutral' | 'accent' | 'success' | 'warning' | 'danger' {
-  if (req.outcome === 'completed') return 'success'
+  // Never green before the Owner can actually see the result in Feishu.
+  if (req.outcome === 'completed') return deliveryPending(req) ? 'warning' : 'success'
   if (req.outcome === 'timeout') return 'warning'
   if (req.outcome === 'failed' || req.status === 'failed') return 'danger'
   if (req.status === 'dispatched') return 'accent'
@@ -1255,6 +1261,7 @@ export default function LarkBotPanel() {
                 <Row gap="xs" align="center" justify="between">
                   <Row gap="xs" align="center" wrap>
                     <Badge tone={requestTone(req)}>{requestLabel(req)}</Badge>
+                    {deliveryPending(req) ? <Badge tone="warning">待送达</Badge> : null}
                     {req.kind === 'notify' ? <Badge tone="accent">Notify</Badge> : null}
                     {req.deliveredLate ? <Badge tone="warning">Late</Badge> : null}
                     {req.cardAction ? <Badge tone="accent">按钮</Badge> : null}

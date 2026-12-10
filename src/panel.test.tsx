@@ -291,6 +291,51 @@ test('group trigger switch and reply-mode select save immediately via bridge.upd
   assert.deepEqual(view.refusals, [])
 })
 
+test('T0.2: a completed request still waiting for Feishu delivery is not green and shows 待送达', async () => {
+  const request = {
+    kind: 'request' as const,
+    messageId: 'om_d',
+    chatId: 'oc_dm_1',
+    chatType: 'p2p' as const,
+    conversationKey: 'k',
+    targetBot: 'MyBot',
+    createdAt: 1_795_666_920_000,
+    updatedAt: 1_795_666_950_000
+  }
+  const state = makeSnapshot({
+    recentRequests: [
+      {
+        ...request,
+        requestId: 'req_pending',
+        status: 'completed',
+        outcome: 'completed',
+        promptSummary: '结果已存但未送达',
+        deliveryError: '结果已记录，但投递到飞书失败（重连后自动重试）：offline'
+      },
+      { ...request, requestId: 'req_done', status: 'posted', outcome: 'completed', promptSummary: '已送达的结果' }
+    ]
+  })
+  view = await mount(panel, { host: mockHost({ requests: { 'bridge.getSnapshot': () => state } }) })
+
+  const badgesOf = (title: RegExp) => {
+    const item = view!.find({ type: 'ListItem', text: title })
+    assert.ok(item, String(title))
+    return view!
+      .findAll({ type: 'Badge' })
+      .filter((b) => b.path.startsWith(item.path) && b.path !== item.path)
+      .map((b) => ({ text: b.text, tone: b.props.tone }))
+  }
+  const pending = badgesOf(/结果已存但未送达/)
+  assert.deepEqual(pending.slice(0, 2), [
+    { text: 'completed', tone: 'warning' },
+    { text: '待送达', tone: 'warning' }
+  ])
+  const delivered = badgesOf(/已送达的结果/)
+  assert.deepEqual(delivered[0], { text: 'Completed', tone: 'success' })
+  assert.equal(delivered.some((b) => b.text === '待送达'), false)
+  assert.deepEqual(view.errors, [])
+})
+
 const LINK = 'https://open.feishu.cn/page/launcher?user_code=ABCD-EFGH&from=sdk&tp=sdk&createOnly=true'
 
 function codeViews(target: TestPanel): string[] {

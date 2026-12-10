@@ -64,6 +64,8 @@ export interface WorkerTestOverrides {
   runtimeFilePath?: string | null
   startCallbackServer?: boolean
   now?: () => number
+  /** Follow-up PATCH delay after a card button press (`RECEIPT_PATCH_DELAY_MS` by default). */
+  receiptPatchDelayMs?: number
   /** Mock fetch/sleep/clock for the one-click app creation client. */
   registrationClient?: AppRegistrationClientOptions
   /** Skips on-disk plugin folder detection. */
@@ -229,6 +231,7 @@ export class BridgeWorkerController {
         void this.orca.host.call('notifications.show', { title, body }).catch(() => undefined)
       },
       now: overrides?.now,
+      receiptPatchDelayMs: overrides?.receiptPatchDelayMs,
       log: (msg) => this.orca.log(msg)
     })
   }
