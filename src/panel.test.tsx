@@ -1,5 +1,7 @@
-import { afterEach, assert, mockHost, mount, test, type TestPanel } from 'orca/testing'
+import { afterEach, assert, mockHost, mount, mountWorker, test, type TestPanel } from 'orca/testing'
 import * as panel from './panel'
+import * as main from './worker'
+import { SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
 import { resolveBotRoutes } from './routes'
 import { buildMcpToolCommand } from './setup-guide'
 import type { SettingsPatch } from './protocol'
@@ -1223,4 +1225,35 @@ test('one-click success without a creator account points to 配置 → Owner 认
   assert.equal(view.valueOf({ type: 'Tabs', label: 'Lark Bot' }), 'settings')
   assert.ok(view.find({ type: 'Button', text: '生成配对码' }))
   assert.deepEqual(view.errors, [])
+})
+
+test('配置 allowlist: a quoted or <bracketed> webhook pasted without = never shows, from the real worker snapshot', async () => {
+  const leaked = 'https://hooks.orca.dev/secret-token'
+  setWorkerTestOverrides({ startCallbackServer: false })
+  const workerHost = mockHost({
+    settings: {
+      appId: 'cli_demo_app',
+      targetBot: 'MyBot',
+      webhookUrl: 'https://hooks.orca.test/default',
+      autoConnect: false,
+      allowedChatIds: `oc_valid "${leaked}"\noc_other <${leaked}>\n<${leaked}?k=v>`
+    },
+    secrets: { [SECRET_APP_SECRET]: 'mock-secret' }
+  })
+  try {
+    const worker = await mountWorker(main, { host: workerHost })
+    const snap = await worker.request('bridge.getSnapshot')
+    assert.deepEqual(snap.allowedGroups?.map((g) => g.chatId), ['oc_valid', 'oc_other'])
+    assert.equal(JSON.stringify(snap).includes('secret-token'), false)
+
+    view = await mount(panel, { host: mockHost({ requests: { 'bridge.getSnapshot': () => snap } }) })
+    await showTab(view, 'settings')
+    assert.ok(view.find({ type: 'ListItem', text: /oc_valid/ }))
+    assert.ok(view.find({ type: 'ListItem', text: /oc_other/ }))
+    assert.equal(JSON.stringify(view.tree()).includes('secret-token'), false)
+    assert.equal(JSON.stringify(view.tree()).includes('hooks.orca.dev'), false)
+    assert.deepEqual(view.errors, [])
+  } finally {
+    await main.deactivate()
+  }
 })

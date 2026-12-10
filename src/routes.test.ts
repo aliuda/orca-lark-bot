@@ -249,3 +249,32 @@ test('allowedChatIds: a webhook URL missing its = is never taken as a chat_id', 
   ])
   assert.equal(JSON.stringify(groups).includes('secret-token'), false)
 })
+
+test('allowedChatIds: quoted, bracketed, comma-split or scheme-less URLs never become chat_ids', () => {
+  const raw = [
+    'oc_q1 "https://hooks.orca.dev/leaked-secret"',
+    'oc_q2 <https://hooks.orca.dev/leaked-secret>',
+    "oc_q3 'https://hooks.orca.dev/leaked-secret'",
+    'oc_q4 “https://hooks.orca.dev/leaked-secret”',
+    'oc_q5 https://hooks.orca.dev/a,leaked-secret;more',
+    'oc_q6 (https://hooks.orca.dev/leaked-secret)',
+    'oc_q8 hooks.orca.dev/leaked-secret',
+    '"https://hooks.orca.dev/x?leaked-secret=1"',
+    '<https://hooks.orca.dev/x?k=leaked-secret>',
+    'oc_q7 = https://hooks.orca.dev/ok'
+  ].join('\n')
+  const groups = parseAllowedGroups(raw)
+  assert.deepEqual(groups, [
+    { chatId: 'oc_q1' },
+    { chatId: 'oc_q2' },
+    { chatId: 'oc_q3' },
+    { chatId: 'oc_q4' },
+    { chatId: 'oc_q5' },
+    { chatId: 'oc_q6' },
+    { chatId: 'oc_q8' },
+    { chatId: 'oc_q7', webhookUrl: 'https://hooks.orca.dev/ok' }
+  ])
+  assert.equal(JSON.stringify(groups).includes('leaked-secret'), false)
+  // Ordinary ids keep working, including non-oc ones used by fixtures.
+  assert.deepEqual(parseAllowedGroups('chat-1, oc_a_b-C9;oc_z'), [{ chatId: 'chat-1' }, { chatId: 'oc_a_b-C9' }, { chatId: 'oc_z' }])
+})
