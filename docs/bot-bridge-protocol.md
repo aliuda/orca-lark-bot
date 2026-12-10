@@ -12,7 +12,7 @@
 - **字段。** `pick=` 只取了 12 个字段；没列出的（`question_id`、`message_id`、`sender_name`、`received_at`）在本次运行附带的完整请求体文件里。
 - **每个 request_id 都要收尾。** 同一会话的几条消息可能并进同一轮（按 `conversation_key` 合并的自动化），每个 `request_id` 都要各自用 `lark_bridge_complete` 或 `lark_bridge_fail` 收尾，否则会超时。
 - **记住 conversation_key。** 把 `conversation_key` 记在本会话里，供后续轮次和异步推送使用。
-- **飞书只看得到工具发出的内容。** 本轮最终消息只留在 Orca 聊天里；处理完在 Orca 里写一行结论即可。
+- **飞书只看得到工具发出的内容。** 本轮的普通回复（最终消息）飞书看不到，只留在 Orca 聊天里；要让主人看到的内容都用 `lark_bridge_*` 工具发出去，处理完在 Orca 里写一行结论即可。
 - **不泄露。** 不要在飞书里贴密钥、token、口令、配对码、Webhook URL 或机器细节。
 
 ## 2. 私聊（chat_type=p2p）
@@ -36,7 +36,7 @@
 
 ## 5. 找回事项
 
-每一轮都可能是新会话，事项只靠描述第一行和话题对应：处理话题消息（`thread_bound=true`）或按钮（`source=card_action`）前，先用 orca bot item list --all --json 按描述第一行的 conversation_key 找到事项（每页 50 条，没找到且输出里给了 `--cursor` 就带上它翻下一页）；找不到就当新请求重新判断。
+每一轮都可能是新会话，事项只靠描述第一行和话题对应：处理话题消息（`thread_bound=true`）或按钮（`source=card_action`）前，先用 orca bot item list --all --json 按描述第一行的 conversation_key 找到事项（每页 50 条；没找到且 JSON 里 `result.nextCursor` 不为空时，把它作为 `--cursor <nextCursor>` 再查下一页）；找不到就当新请求重新判断。
 
 ## 6. 话题消息（thread_bound=true）
 
@@ -71,4 +71,4 @@
 
 ## 11. 按群自动化（固定在一个 Orca 聊天里）
 
-提示词写明“只接飞书群「<群名>」”的自动化固定在这个群对应的 Orca 聊天里运行，上下文只在这个群里累积。主人发“状态”时，用 `orca bot item list --here`（有 `--cursor` 时翻完各页）列出本聊天开出的未关闭事项里挂着飞书话题的，带标题、状态和等回答的问题，用 `lark_bridge_complete(request_id, 列表, 'inline')` 回在群里。默认自动化（`--runs-in new`）每条消息新开会话，没有“状态”。
+提示词写明“只接飞书群「<群名>」”的自动化固定在这个群对应的 Orca 聊天里运行，上下文只在这个群里累积。主人发“状态”时，用 `orca bot item list --here`（还有下一页时按输出给的 `--cursor` 翻完；用 `--json` 时取 `result.nextCursor`）列出本聊天开出的未关闭事项里挂着飞书话题的，带标题、状态和等回答的问题，用 `lark_bridge_complete(request_id, 列表, 'inline')` 回在群里。默认自动化（`--runs-in new`）每条消息新开会话，没有“状态”。
