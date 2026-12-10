@@ -506,7 +506,10 @@ test('the callback route validates lark_bridge_chat_history input and lists the 
     async onChatHistory(input) {
       seen.push(input)
       return { ok: true, count: 0 }
-    }
+    },
+    onGetImage: ok,
+    onGetImages: ok,
+    onReadFile: ok
   }
   const server = new LocalCallbackServer({ runtimeFilePath: null, token: 'tok', handlers })
   const { callbackUrl } = await server.start()
@@ -592,6 +595,7 @@ test('transports: history and member lookups map to IM v1 requests (direct and n
     container_id: 'oc_g',
     sort_type: 'ByCreateTimeDesc',
     page_size: '50',
+    card_msg_content_type: 'user_card_content',
     end_time: '1700000000'
   })
   assert.equal(page.hasMore, true)
@@ -608,6 +612,7 @@ test('transports: history and member lookups map to IM v1 requests (direct and n
     container_id: 'omt_1',
     sort_type: 'ByCreateTimeDesc',
     page_size: '50',
+    card_msg_content_type: 'user_card_content',
     page_token: 'pt_2'
   })
 
@@ -648,7 +653,14 @@ test('transports: history and member lookups map to IM v1 requests (direct and n
   assert.deepEqual(calls.at(-1), {
     method: 'GET',
     url: '/open-apis/im/v1/messages',
-    params: { container_id_type: 'chat', container_id: 'oc_g', sort_type: 'ByCreateTimeDesc', page_size: '50', end_time: '9' },
+    params: {
+      container_id_type: 'chat',
+      container_id: 'oc_g',
+      sort_type: 'ByCreateTimeDesc',
+      page_size: '50',
+      card_msg_content_type: 'user_card_content',
+      end_time: '9'
+    },
     signal: undefined,
     timeout: 10_000
   })

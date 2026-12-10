@@ -110,6 +110,15 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
       async onAsk() {
         return { ok: true }
       },
+      async onGetImages() {
+        return { ok: true }
+      },
+      async onReadFile() {
+        return { ok: true }
+      },
+      async onGetImage() {
+        return { ok: true }
+      },
       async onChatHistory() {
         return { ok: true }
       },
@@ -227,7 +236,10 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
         'lark_bridge_open_thread',
         'lark_bridge_item_card',
         'lark_bridge_ask',
-        'lark_bridge_chat_history'
+        'lark_bridge_chat_history',
+        'lark_bridge_get_images',
+        'lark_bridge_get_image',
+        'lark_bridge_read_file'
       ]
     )
     const notifyResult = responses.find((r) => r.id === 5)?.result as {
@@ -379,6 +391,15 @@ test('LocalCallbackServer owner-checked stop preserves newer instance runtime.js
       async onAsk() {
         return { ok: true }
       },
+      async onGetImages() {
+        return { ok: true }
+      },
+      async onReadFile() {
+        return { ok: true }
+      },
+      async onGetImage() {
+        return { ok: true }
+      },
       async onChatHistory() {
         return { ok: true }
       },
@@ -409,6 +430,15 @@ test('LocalCallbackServer owner-checked stop preserves newer instance runtime.js
         return { ok: true }
       },
       async onAsk() {
+        return { ok: true }
+      },
+      async onGetImages() {
+        return { ok: true }
+      },
+      async onReadFile() {
+        return { ok: true }
+      },
+      async onGetImage() {
         return { ok: true }
       },
       async onChatHistory() {

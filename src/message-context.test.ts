@@ -305,7 +305,7 @@ test('FeishuDirectTransport getMessage / sendCard call the IM v1 REST endpoints 
   assert.equal(items[1].upperMessageId, 'om_1')
   const get = calls.at(-1)!
   assert.equal(get.method, 'GET')
-  assert.equal(get.url, 'https://open.feishu.cn/open-apis/im/v1/messages/om_1')
+  assert.equal(get.url, 'https://open.feishu.cn/open-apis/im/v1/messages/om_1?card_msg_content_type=user_card_content')
 
   nextBody = { code: 0, data: { message_id: 'om_sent' } }
   const sent = await transport.sendCard({ target: { receiveIdType: 'open_id', receiveId: 'ou_owner' }, card: { a: 1 }, uuid: 'u-1' })
@@ -337,7 +337,13 @@ test('FeishuNodeSdkTransport getMessage / sendCard map to bounded IM v1 requests
   res = { code: 0, data: { items: [{ message_id: 'om_q', msg_type: 'text', body: { content: text('hi') } }] } }
   const items = await transport.getMessage('om_q')
   assert.equal(items[0].messageId, 'om_q')
-  assert.deepEqual(calls.at(-1), { method: 'GET', url: '/open-apis/im/v1/messages/om_q', signal: undefined, timeout: 10_000 })
+  assert.deepEqual(calls.at(-1), {
+    method: 'GET',
+    url: '/open-apis/im/v1/messages/om_q',
+    params: { card_msg_content_type: 'user_card_content' },
+    signal: undefined,
+    timeout: 10_000
+  })
 
   res = { code: 0, data: { message_id: 'om_dm' } }
   const sent = await transport.sendCard({ target: { receiveIdType: 'chat_id', receiveId: 'oc_dm' }, card: { b: 2 } })

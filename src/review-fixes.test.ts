@@ -47,6 +47,7 @@ function settings(overrides: Partial<BridgeSettings> = {}): BridgeSettings {
     groupReplyMode: 'owner-dm',
     groupRecentContextMessages: 40,
     groupRecentContextOverrides: '',
+    contextImages: 10,
     ...overrides
   }
 }
