@@ -19,6 +19,7 @@ import {
   type BuildProgressCardParams,
   type PrivateGroupSource
 } from './lark/cards'
+import type { OwnerMentionWatch, WatchNameLookup } from './lark/owner-watch'
 import {
   ASK_SUBMIT_NAME,
   buildItemCard,
@@ -409,6 +410,9 @@ export class BridgeEngine {
   private readonly memberNameFailures = new Map<string, number>()
   /** Latest Owner-DM self-check card (`sendSelfCheck`); memory only. */
   private selfCheck?: SelfCheckState
+  /** Read-only @Owner watch (P0.1); owned by the worker, observed synchronously in Phase 1. */
+  private ownerWatch: OwnerMentionWatch | null = null
+  private ownerWatchInfo: { inboxDir: string; invalidChatIds: number } | null = null
 
   constructor(options: BridgeEngineOptions) {
     this.store = options.store
@@ -459,6 +463,7 @@ export class BridgeEngine {
       delay.resolve()
     }
     this.receiptDelays.clear()
+    this.setOwnerWatch(null)
   }
 
   /**
@@ -562,6 +567,33 @@ export class BridgeEngine {
       this.markProgressSent(state, now)
       await this.sendProgressPatch(transport, current)
     })
+  }
+
+  /** Installs (or removes, with `null`) the read-only watch; the previous one is disposed. */
+  setOwnerWatch(watch: OwnerMentionWatch | null, info?: { inboxDir: string; invalidChatIds: number }): void {
+    if (this.ownerWatch && this.ownerWatch !== watch) this.ownerWatch.dispose()
+    this.ownerWatch = watch
+    this.ownerWatchInfo = watch ? (info ?? { inboxDir: '', invalidChatIds: 0 }) : null
+  }
+
+  getOwnerWatch(): OwnerMentionWatch | null {
+    return this.ownerWatch
+  }
+
+  /**
+   * Gives a legacy paired owner state its `pairingEpoch` once (serialized with the guard step).
+   * Only called when the watch is enabled, so a watch-less run never writes owner state.
+   */
+  async ensurePairingEpoch(): Promise<string | undefined> {
+    return this.serializeGuard(() => this.store.ensurePairingEpoch())
+  }
+
+  /** Read-only name caches for the watch: never a Feishu lookup, never a cache write. */
+  watchNameLookup(): WatchNameLookup {
+    return {
+      chatName: (chatId) => this.store.getChatName(chatId)?.name,
+      memberName: (chatId, openId) => this.memberNames.get(chatId)?.names.get(openId)
+    }
   }
 
   private clearTimer(requestId: string): void {
@@ -724,7 +756,8 @@ export class BridgeEngine {
         createdAt: t.createdAt,
         updatedAt: t.updatedAt
       })),
-      signals: { ...this.signals }
+      signals: { ...this.signals },
+      ...(this.ownerWatch && this.ownerWatchInfo ? { watch: { ...this.ownerWatch.getStatus(), ...this.ownerWatchInfo } } : {})
     }
     return JSON.parse(JSON.stringify(snapshot)) as BridgeSnapshot
   }
@@ -1028,6 +1061,16 @@ export class BridgeEngine {
       return { decision, ownerState, claimed }
     })
     const { decision, ownerState } = gate
+
+    // Read-only @Owner watch: synchronous, memory only, no await; it can never change the
+    // decision or add a write / Feishu call to any command path.
+    if (this.ownerWatch) {
+      try {
+        this.ownerWatch.observe(msg, ownerState, { appId: settings.appId, watchChatIds: settings.watchChatIds ?? '' })
+      } catch (err) {
+        this.log(`owner watch observe failed: ${errText(err)}`)
+      }
+    }
 
     const mentionsBot = msg.chatType === 'group' && messageMentionsBot(msg, conn.botOpenId)
     if (msg.chatType === 'group' && !mentionsBot && conn.botOpenId && groups.some((g) => g.chatId === msg.chatId)) {

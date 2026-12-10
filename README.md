@@ -348,6 +348,25 @@ webhook 负载字段一览（推荐自动化的 `pick=` 只取其中 12 个，�
 
 ---
 
+## 5. @Owner 旁路（Shadow 试点，只读，可选）
+
+在设置 **@Owner Watch Groups** 里填一个试点群（`oc_xxx`）后，插件会把**其他人**在这个群里显式 `@你（Owner）` 的消息，按会话攒批，然后写进本机 Triage Broker 的 inbox：
+
+- 会话按话题 / 回复链 / 主时间线区分，静默 8s 或最长等 20s 才写；同一会话写完后冷却 90s；全局每小时最多 30 批。
+- 每批只读一次群历史（一页，最多 50 条），按回复链过滤后保留最近 15 条作为上下文。
+- 正文先在本地脱敏（Bearer、令牌、URL、ID），每个信封序列化后不超过 16 KB。
+- 每个信封都绑定 `pairingEpoch`。重新配对或解除配对后，旧批次不会再写出。
+
+**只读**：旁路不回复、不加表情、不通知、不改变任何命令或认主逻辑。`@所有人` 只打标签，不会触发。机器人自己的消息、Owner 自己发的消息、缺少 `sender_type` / `chat_type` 的事件一律忽略。
+
+| 设置 | 说明 |
+| --- | --- |
+| `watchChatIds` | 监视的群，每行一个 `oc_xxx`。留空表示关闭（行为与之前完全一样） |
+| `watchTextMode` | `full`：脱敏后的正文和上下文。`metadata_only`：完全不带正文 |
+| `watchInboxDir` | 可选。默认 `~/Library/Application Support/orca-lark-events`，插件会在下面的 `staging/plugin` 写临时文件，再原子 rename 到 `inbox/plugin` |
+
+需要飞书权限 `im:message.group_msg`（才能收到没有 @ 机器人的群消息）。面板里的「@Owner 旁路」卡片显示收到、匹配、写入、丢弃和跳过的计数。Broker 的安装、Keychain 和 Seatbelt 配置见 [`tools/lark-triage-broker/README.md`](tools/lark-triage-broker/README.md)。
+
 ## 开发与校验
 
 ```sh

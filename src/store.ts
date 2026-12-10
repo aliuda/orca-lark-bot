@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import {
   BoundedCollection,
   STORAGE_VALUE_BYTES,
@@ -370,10 +371,27 @@ export class BridgeStore {
     return this.enqueue(async () => {
       await this.load()
       // Durable first: a failed write keeps memory on the previous (still persisted) owner state.
-      const next = structuredClone(nextState)
+      const next = withPairingEpoch(this.ownerState, structuredClone(nextState))
       await writeBoundedValue(this.storage, STORAGE_KEYS.owner, next)
       this.ownerState = next
       return structuredClone(next)
+    })
+  }
+
+  /**
+   * Gives an already-paired legacy owner state (written before `pairingEpoch` existed) its epoch,
+   * exactly once and durably. Never called on load (loading stays write-free); the engine calls it
+   * only when the read-only @Owner watch is enabled. Returns the current epoch, if paired.
+   */
+  async ensurePairingEpoch(): Promise<string | undefined> {
+    return this.enqueue(async () => {
+      await this.load()
+      if (!this.ownerState.ownerOpenId) return undefined
+      if (this.ownerState.pairingEpoch) return this.ownerState.pairingEpoch
+      const next: OwnerPairingState = { ...structuredClone(this.ownerState), pairingEpoch: randomUUID() }
+      await writeBoundedValue(this.storage, STORAGE_KEYS.owner, next)
+      this.ownerState = next
+      return next.pairingEpoch
     })
   }
 
@@ -734,4 +752,23 @@ function parseRouteVerifications(raw: unknown): RouteVerification[] {
   return Array.from(byKey.values())
     .sort((a, b) => Date.parse(b.verifiedAt) - Date.parse(a.verifiedAt))
     .slice(0, MAX_ROUTE_VERIFICATIONS)
+}
+
+/**
+ * `pairingEpoch` is owned by the store, never by the guard: it is kept while the same pairing
+ * (same Owner open_id and `pairedAt`) is rewritten, minted afresh on every pair / re-pair (a new
+ * `pairedAt`), and dropped when no Owner is paired, so an unpair-then-re-pair always rotates it.
+ */
+function withPairingEpoch(prev: OwnerPairingState, next: OwnerPairingState): OwnerPairingState {
+  if (!next.ownerOpenId) {
+    delete next.pairingEpoch
+    return next
+  }
+  const samePairing = prev.ownerOpenId === next.ownerOpenId && prev.pairedAt === next.pairedAt
+  if (samePairing && prev.pairingEpoch) {
+    next.pairingEpoch = prev.pairingEpoch
+  } else if (!samePairing || !next.pairingEpoch) {
+    next.pairingEpoch = randomUUID()
+  }
+  return next
 }

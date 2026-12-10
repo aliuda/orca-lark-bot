@@ -80,6 +80,18 @@ declare module 'node:fs/promises' {
   export function unlink(path: string): Promise<void>
   export function readFile(path: string, encoding: 'utf8'): Promise<string>
   export function access(path: string): Promise<void>
+  export interface FileHandle {
+    writeFile(data: string, options?: { encoding?: 'utf8' }): Promise<void>
+    sync(): Promise<void>
+    close(): Promise<void>
+  }
+  export function open(path: string, flags: 'wx' | 'r', mode?: number): Promise<FileHandle>
+  export function readdir(path: string): Promise<string[]>
+  export function lstat(path: string): Promise<{ mtimeMs: number; size: number; mode: number; isFile(): boolean }>
+  export function stat(path: string): Promise<{ mtimeMs: number; size: number; mode: number; isFile(): boolean }>
+  export function mkdtemp(prefix: string): Promise<string>
+  export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
+  export function utimes(path: string, atime: number, mtime: number): Promise<void>
 }
 
 declare module 'node:zlib' {

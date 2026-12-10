@@ -23,6 +23,14 @@ import {
   type PendingAppRegistration
 } from './lark/app-registration'
 import { createLarkTransport } from './lark/node-sdk-transport'
+import {
+  isWatchTextMode,
+  OwnerMentionWatch,
+  parseWatchChatIds,
+  resolveWatchInboxDir,
+  type WatchClock,
+  type WatchConfig
+} from './lark/owner-watch'
 import type { LarkTransport, LarkTransportStatus } from './lark/types'
 import { currentModuleUrl, resolvePluginDir, UNRESOLVED_PLUGIN_DIR, type PluginDirInfo } from './plugin-dir'
 import type { RouteEditResult, ScopeHelper, SettingsPatch } from './protocol'
@@ -70,6 +78,8 @@ export interface WorkerTestOverrides {
   now?: () => number
   /** Follow-up PATCH delay after a card button press (`RECEIPT_PATCH_DELAY_MS` by default). */
   receiptPatchDelayMs?: number
+  /** Clock for the read-only @Owner watch (fake timers in tests). */
+  watchClock?: WatchClock
   /** Mock fetch/sleep/clock for the one-click app creation client. */
   registrationClient?: AppRegistrationClientOptions
   /** Skips on-disk plugin folder detection. */
@@ -157,7 +167,10 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
       MAX_GROUP_RECENT_CONTEXT_MESSAGES,
       Math.max(0, Math.round(readNumber(raw, 'groupRecentContextMessages', DEFAULT_GROUP_RECENT_CONTEXT_MESSAGES)))
     ),
-    groupRecentContextOverrides: readString(raw, 'groupRecentContextOverrides', '')
+    groupRecentContextOverrides: readString(raw, 'groupRecentContextOverrides', ''),
+    watchChatIds: readString(raw, 'watchChatIds', ''),
+    watchTextMode: isWatchTextMode(raw.watchTextMode) ? raw.watchTextMode : 'full',
+    watchInboxDir: readString(raw, 'watchInboxDir', '').trim()
   }
 }
 
@@ -404,6 +417,7 @@ export class BridgeWorkerController {
     await this.reloadConfig()
     await this.loadSetupState()
     await this.engine.initialize()
+    this.applyOwnerWatch()
 
     this.registerHandlers()
     this.registerCommands()
@@ -415,6 +429,7 @@ export class BridgeWorkerController {
           const prevAppId = this.settings.appId
           const prevDomain = this.settings.domain
           await this.reloadConfig()
+          this.applyOwnerWatch()
           if (this.hasAnyWebhookConfigured() && !this.callbackServer) {
             await this.ensureCallbackServer()
           }
@@ -476,6 +491,47 @@ export class BridgeWorkerController {
       await this.callbackServer.stop().catch(() => undefined)
       this.callbackServer = null
     }
+  }
+
+  /**
+   * (Re)builds the read-only @Owner watch from the current settings. An unchanged configuration
+   * keeps the running instance; any change disposes it (timers, readers and batches are cancelled)
+   * and starts a new generation. Empty `watchChatIds` = no watch at all (zero behavior change).
+   */
+  private applyOwnerWatch(): void {
+    if (this.stopped) return
+    const { ids, invalid } = parseWatchChatIds(this.settings.watchChatIds ?? '')
+    if (ids.length === 0) {
+      this.engine.setOwnerWatch(null)
+      return
+    }
+    const config: WatchConfig = {
+      appId: this.settings.appId,
+      watchChatIdsRaw: this.settings.watchChatIds ?? '',
+      textMode: this.settings.watchTextMode ?? 'full',
+      inboxRoot: resolveWatchInboxDir(this.settings.watchInboxDir)
+    }
+    const current = this.engine.getOwnerWatch()
+    const info = { inboxDir: config.inboxRoot, invalidChatIds: invalid.length }
+    if (current && current.enabled && current.sameConfig(config)) {
+      // Unchanged configuration: keep the running instance and its batches.
+      this.engine.setOwnerWatch(current, info)
+      return
+    }
+    const watch = new OwnerMentionWatch({
+      config,
+      getTransport: () => this.transport,
+      getOwnerState: () => this.store.getOwnerState(),
+      names: this.engine.watchNameLookup(),
+      clock: this.overrides?.watchClock,
+      onStatusChanged: () => this.engine.emitSnapshot(),
+      log: (msg) => this.orca.log(msg)
+    })
+    this.engine.setOwnerWatch(watch, info)
+    void watch.startMaintenance()
+    void this.engine.ensurePairingEpoch().catch((err: unknown) => {
+      this.orca.log(`owner watch: pairing epoch init failed: ${err instanceof Error ? err.message : String(err)}`)
+    })
   }
 
   private async reloadConfig(): Promise<void> {
