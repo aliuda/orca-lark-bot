@@ -1,6 +1,9 @@
 // Pure helpers turning Feishu IM message payloads into readable plain text.
-// Binary resources (image / file / audio / media) are described by metadata only: downloading
-// them would need the extra `im:resource` scope plus temp-file lifecycle handling for the Bot.
+// Images become `[图片]`, or `[图片 img_xxxx]` when the caller hands out a handle the Bot can view
+// with `lark_bridge_get_images`; text-like files `[文件 file_xxxx: notes.md, 3 KB]` (readable with
+// `lark_bridge_read_file`); other files, voice and video show name / size / duration. Feishu's
+// image_key / file_key never reach the Bot.
+import { formatBytes } from './images'
 import type { LarkChatMember, LarkHistoryContainer, LarkMention, LarkMessageItem } from './types'
 
 const MAX_CARD_TEXT_PARTS = 40
@@ -34,33 +37,118 @@ function atNodeText(node: Record<string, unknown>): string {
   return '@user'
 }
 
-function extractPostText(parsed: Record<string, unknown>): string {
-  // Events / message GET return `{title, content}`; some payloads are locale-wrapped (`{zh_cn: {...}}`).
-  let post = parsed
-  if (!Array.isArray(post.content)) {
-    const localized = Object.values(parsed).find((v) => isRecord(v) && Array.isArray(v.content))
-    if (isRecord(localized)) post = localized
-  }
+/**
+ * Optional rendering hooks. `imageHandle` returns the handle shown for an image (`[图片 <handle>]`),
+ * or undefined for a plain `[图片]`; `fileHandle` the same for a readable file; `fileSize` a file's
+ * size when it was probed.
+ */
+export interface DescribeOptions {
+  imageHandle?: (imageKey: string) => string | undefined
+  fileHandle?: (fileKey: string, fileName: string) => string | undefined
+  fileSize?: (fileKey: string) => number | undefined
+}
+
+/** Extensions `lark_bridge_read_file` reads as UTF-8 text (plain text, data and source code). */
+const TEXT_FILE_EXTENSIONS = new Set(
+  (
+    'txt text md markdown rst log csv tsv json jsonl ndjson yaml yml toml ini cfg conf env properties xml html htm css scss less ' +
+    'svg sql sh bash zsh ps1 bat py rb php pl lua r js mjs cjs jsx ts tsx vue svelte go rs java kt kts scala swift m mm c h cc ' +
+    'cpp hpp cs fs dart groovy gradle proto graphql diff patch tex srt vtt'
+  ).split(' ')
+)
+
+/** Whether `lark_bridge_read_file` can read this file name as text. */
+export function isTextFileName(name: string): boolean {
+  const base = name.trim().toLowerCase()
+  if (/^(dockerfile|makefile|readme|license|changelog)$/.test(base)) return true
+  const dot = base.lastIndexOf('.')
+  return dot > 0 && TEXT_FILE_EXTENSIONS.has(base.slice(dot + 1))
+}
+
+/** `12秒`, `1分05秒`, `1小时02分` from milliseconds. */
+export function formatDuration(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000))
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const s = total % 60
+  if (h > 0) return `${h}小时${String(m).padStart(2, '0')}分`
+  if (m > 0) return `${m}分${String(s).padStart(2, '0')}秒`
+  return `${s}秒`
+}
+
+function fileText(parsed: Record<string, unknown>, opts: DescribeOptions | undefined): string {
+  const name = str(parsed.file_name)
+  const key = str(parsed.file_key)
+  const handle = key && name ? opts?.fileHandle?.(key, name) : undefined
+  const size = key ? opts?.fileSize?.(key) : undefined
+  const facts = [name, size !== undefined ? formatBytes(size) : ''].filter(Boolean).join(', ')
+  return `[文件${handle ? ` ${handle}` : ''}${facts ? `: ${facts}` : ''}]`
+}
+
+function durationOf(parsed: Record<string, unknown>): string {
+  const ms = Number(parsed.duration)
+  return Number.isFinite(ms) && ms > 0 ? formatDuration(ms) : ''
+}
+
+/** The plain image descriptor (also what an image without a handle shows). */
+export const IMAGE_PLACEHOLDER = '[图片]'
+
+/** `[图片]`, or `[图片 <handle>]` when the caller issued one for this image_key. */
+function imageText(imageKey: string, opts: DescribeOptions | undefined): string {
+  const handle = imageKey ? opts?.imageHandle?.(imageKey) : undefined
+  return handle ? `[图片 ${handle}]` : IMAGE_PLACEHOLDER
+}
+
+/** Events / message GET return `{title, content}`; some payloads are locale-wrapped (`{zh_cn: {...}}`). */
+function unwrapPost(parsed: Record<string, unknown>): Record<string, unknown> {
+  if (Array.isArray(parsed.content)) return parsed
+  const localized = Object.values(parsed).find((v) => isRecord(v) && Array.isArray(v.content))
+  return isRecord(localized) ? localized : parsed
+}
+
+/**
+ * The post's lines: `content_v2` when Feishu sent it (it keeps the original markdown in `md` nodes,
+ * which `content` flattens), otherwise `content`.
+ */
+function postLines(post: Record<string, unknown>): unknown[] {
+  if (Array.isArray(post.content_v2)) return post.content_v2
+  return Array.isArray(post.content) ? post.content : []
+}
+
+function extractPostText(parsed: Record<string, unknown>, opts?: DescribeOptions): string {
+  const post = unwrapPost(parsed)
   const chunks: string[] = []
   const title = str(post.title)
   if (title) chunks.push(title)
-  for (const line of Array.isArray(post.content) ? post.content : []) {
+  for (const line of postLines(post)) {
     if (!Array.isArray(line)) continue
     const lineText: string[] = []
     for (const node of line) {
       if (!isRecord(node)) continue
       switch (node.tag) {
         case 'text':
-        case 'a':
         case 'md':
         case 'code_block':
           lineText.push(str(node.text))
+          break
+        case 'a': {
+          // Keep the link itself: a doc / PR link is often the whole point of the message.
+          const text = str(node.text)
+          const href = str(node.href)
+          lineText.push(href && href !== text ? (text ? `${text} (${href})` : href) : text)
+          break
+        }
+        case 'emotion':
+          lineText.push(str(node.emoji_type) ? `[${str(node.emoji_type)}]` : '[表情]')
+          break
+        case 'hr':
+          lineText.push('---')
           break
         case 'at':
           lineText.push(atNodeText(node))
           break
         case 'img':
-          lineText.push('[图片]')
+          lineText.push(imageText(str(node.image_key), opts))
           break
         case 'media':
           lineText.push('[视频]')
@@ -75,11 +163,36 @@ function extractPostText(parsed: Record<string, unknown>): string {
   return chunks.join('\n').trim()
 }
 
-/** Collects human-readable strings (`title` / `text` / `content`) from a card payload, bounded. */
+/** Card keys that hold no reader-facing text (button payloads, links, dialogs, input hints, config). */
+const CARD_SKIPPED_KEYS = new Set(['value', 'behaviors', 'config', 'placeholder', 'confirm', 'alt', 'multi_url', 'card_link', 'url'])
+
+/** What Feishu shows instead of a card it cannot render in the requested format. */
+const CARD_UPGRADE_PLACEHOLDER = /请升级至最新版本客户端[，,]?\s*以查看内容/g
+
+/**
+ * Card markdown as plain text: `<at>` / `<person>` become `@名字` (their ids dropped), formatting
+ * tags (`<font>`, `<text_tag>`, `<link>`...) are removed, and any id that is still left (open_id,
+ * chat_id, union_id, app_id) is masked, so raw card JSON never hands a Feishu id to the Bot.
+ */
+function cleanCardText(text: string): string {
+  return text
+    .replace(/<(at|person)\b[^>]*>([^<]*)<\/\1>/gi, (_m, _tag: string, inner: string) => `@${inner.trim() || '某人'}`)
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/?[a-z_]+(?:\s[^<>]*)?>/gi, '')
+    .replace(/\b(?:ou|oc|on|cli)_[A-Za-z0-9]{6,}/g, '[id]')
+    .replace(CARD_UPGRADE_PLACEHOLDER, '')
+    .trim()
+}
+
+/**
+ * Collects human-readable strings (`title` / `text` / `content`) from a card payload, bounded. Works
+ * on both what Feishu returns by default (the receive-event card structure) and the card JSON as it
+ * was sent (`card_msg_content_type=user_card_content`, schema 1.0 or 2.0: header, elements, body).
+ */
 function extractCardText(parsed: unknown): string {
   const parts: string[] = []
   const walk = (node: unknown, depth: number): void => {
-    if (parts.length >= MAX_CARD_TEXT_PARTS || depth > 8) return
+    if (parts.length >= MAX_CARD_TEXT_PARTS || depth > 12) return
     if (Array.isArray(node)) {
       for (const child of node) walk(child, depth + 1)
       return
@@ -89,11 +202,15 @@ function extractCardText(parsed: unknown): string {
       parts.push(atNodeText(node))
       return
     }
+    // Localized copies of the same card would repeat every line: read them only when nothing else exists.
+    const hasDefault = 'elements' in node || 'body' in node || 'header' in node
     for (const [key, val] of Object.entries(node)) {
       if (parts.length >= MAX_CARD_TEXT_PARTS) return
+      if (CARD_SKIPPED_KEYS.has(key) || (hasDefault && key.startsWith('i18n'))) continue
       if (typeof val === 'string') {
-        if ((key === 'title' || key === 'text' || key === 'content') && val.trim()) {
-          parts.push(val.trim())
+        if (key === 'title' || key === 'text' || key === 'content') {
+          const clean = cleanCardText(val)
+          if (clean) parts.push(clean)
         }
       } else {
         walk(val, depth + 1)
@@ -108,7 +225,7 @@ function extractCardText(parsed: unknown): string {
  * Converts a Feishu message `content` JSON string into readable text for routing and Bot prompts.
  * Non-text messages become concise bracketed descriptors (e.g. `[文件: report.pdf]`).
  */
-export function describeMessageContent(messageType: string, rawContent: string): string {
+export function describeMessageContent(messageType: string, rawContent: string, opts?: DescribeOptions): string {
   let parsed: Record<string, unknown>
   try {
     const value = JSON.parse(rawContent) as unknown
@@ -123,15 +240,21 @@ export function describeMessageContent(messageType: string, rawContent: string):
     case 'text':
       return str(parsed.text)
     case 'post':
-      return extractPostText(parsed)
+      return extractPostText(parsed, opts)
     case 'image':
-      return '[图片]'
+      return imageText(str(parsed.image_key), opts)
     case 'file':
-      return str(parsed.file_name) ? `[文件: ${str(parsed.file_name)}]` : '[文件]'
-    case 'audio':
-      return '[语音]'
-    case 'media':
-      return str(parsed.file_name) ? `[视频: ${str(parsed.file_name)}]` : '[视频]'
+      return fileText(parsed, opts)
+    case 'folder':
+      return str(parsed.file_name) ? `[文件夹: ${str(parsed.file_name)}]` : '[文件夹]'
+    case 'audio': {
+      const duration = durationOf(parsed)
+      return duration ? `[语音 ${duration}]` : '[语音]'
+    }
+    case 'media': {
+      const facts = [str(parsed.file_name), durationOf(parsed)].filter(Boolean).join(', ')
+      return facts ? `[视频: ${facts}]` : '[视频]'
+    }
     case 'sticker':
       return '[表情]'
     case 'interactive': {
@@ -151,6 +274,31 @@ export function describeMessageContent(messageType: string, rawContent: string):
     default:
       return `[${messageType}]`
   }
+}
+
+/**
+ * image_keys a message carries, in reading order: an `image` message's own image, or the `img`
+ * nodes of a `post` (rich text). Stickers, card images and video covers are not included.
+ */
+export function extractImageKeys(messageType: string, rawContent: string): string[] {
+  if (messageType !== 'image' && messageType !== 'post') return []
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawContent)
+  } catch {
+    return []
+  }
+  if (!isRecord(parsed)) return []
+  if (messageType === 'image') return str(parsed.image_key) ? [str(parsed.image_key)] : []
+  const keys: string[] = []
+  const post = unwrapPost(parsed)
+  for (const line of postLines(post)) {
+    if (!Array.isArray(line)) continue
+    for (const node of line) {
+      if (isRecord(node) && node.tag === 'img' && str(node.image_key)) keys.push(str(node.image_key))
+    }
+  }
+  return keys
 }
 
 /** Replaces Feishu mention placeholders (`@_user_1`) with `@DisplayName`. */
@@ -211,6 +359,13 @@ export function parseRawMessageItems(rawItems: unknown): LarkMessageItem[] {
 }
 
 /**
+ * Asks the message read APIs (`GET /open-apis/im/v1/messages` and `/messages/:message_id`) for cards
+ * as they were sent. Without it Feishu returns its receive-event card structure, which for most
+ * cards (schema 2.0, newer components) is only "请升级至最新版本客户端，以查看内容".
+ */
+export const CARD_CONTENT_TYPE = 'user_card_content'
+
+/**
  * Query string of `GET /open-apis/im/v1/messages` (newest first). `end_time` is sent for the chat
  * container only: Feishu does not support time ranges for `thread`.
  */
@@ -224,7 +379,8 @@ export function historyQueryParams(params: {
     container_id_type: params.container.type,
     container_id: params.container.type === 'chat' ? params.container.chatId : params.container.threadId,
     sort_type: 'ByCreateTimeDesc',
-    page_size: String(Math.max(1, Math.min(50, Math.floor(params.pageSize))))
+    page_size: String(Math.max(1, Math.min(50, Math.floor(params.pageSize)))),
+    card_msg_content_type: CARD_CONTENT_TYPE
   }
   if (params.container.type === 'chat' && params.endTimeSec !== undefined && Number.isFinite(params.endTimeSec)) {
     query.end_time = String(Math.floor(params.endTimeSec))

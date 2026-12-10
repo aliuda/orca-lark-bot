@@ -8,12 +8,20 @@ import {
   type Pbbp2Frame
 } from './pbbp2-frame'
 import { CARD_ACTION_ERROR_RESPONSE, encodeCardActionAck, parseCardActionEvent } from './card-action'
-import { buildHistoryQuery, describeMessageContent, parseChatMembers, parseRawMessageItems } from './message-content'
+import { ImageTooLargeError } from './images'
+import {
+  buildHistoryQuery,
+  CARD_CONTENT_TYPE,
+  describeMessageContent,
+  parseChatMembers,
+  parseRawMessageItems
+} from './message-content'
 import type {
   LarkBotInfo,
   LarkCardActionHandler,
   LarkChatMemberPage,
   LarkHistoryContainer,
+  LarkImageResource,
   LarkIncomingMessage,
   LarkMention,
   LarkMessageHandler,
@@ -138,6 +146,46 @@ export function parseFeishuReceiveEvent(rawPayload: Uint8Array | string): LarkIn
     mentions,
     createTimeMs: Number.isFinite(parsedTime) ? parsedTime : Date.now()
   }
+}
+
+/** Total size from `Content-Range: bytes 0-0/<total>`, or `Content-Length` of a full answer. */
+function totalSizeOf(res: Response): number | undefined {
+  const range = /\/(\d+)\s*$/.exec(res.headers.get('content-range') ?? '')
+  if (range) return Number(range[1])
+  if (res.status === 200) {
+    const length = Number(res.headers.get('content-length'))
+    if (Number.isFinite(length) && length >= 0 && res.headers.has('content-length')) return length
+  }
+  return undefined
+}
+
+/** Reads a response body, stopping (and discarding what was read) once it passes `maxBytes`. */
+async function readCappedBody(res: Response, maxBytes: number): Promise<Uint8Array> {
+  if (!res.body) {
+    const whole = new Uint8Array(await res.arrayBuffer())
+    if (whole.length > maxBytes) throw new ImageTooLargeError(whole.length, maxBytes)
+    return whole
+  }
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    total += value.length
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => undefined)
+      throw new ImageTooLargeError(undefined, maxBytes)
+    }
+    chunks.push(value)
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.length
+  }
+  return out
 }
 
 /**
@@ -652,7 +700,7 @@ export class FeishuDirectTransport implements LarkTransport {
   async getMessage(messageId: string, signal?: AbortSignal): Promise<LarkMessageItem[]> {
     const data = await this.apiRequest<{ items?: unknown }>(
       'GET',
-      `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`,
+      `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}?card_msg_content_type=${CARD_CONTENT_TYPE}`,
       undefined,
       signal
     )
@@ -693,6 +741,61 @@ export class FeishuDirectTransport implements LarkTransport {
       hasMore: data.has_more === true,
       pageToken: typeof data.page_token === 'string' && data.page_token ? data.page_token : undefined
     }
+  }
+
+  /** `GET .../messages/:message_id/resources/:file_key?type=`, error envelope turned into a thrown error. */
+  private async resourceRequest(
+    params: { messageId: string; fileKey: string; type: 'image' | 'file'; range?: string },
+    deadline: AbortSignal
+  ): Promise<Response> {
+    deadline.throwIfAborted()
+    const token = await this.getTenantAccessToken(deadline)
+    deadline.throwIfAborted()
+    const path = `/open-apis/im/v1/messages/${encodeURIComponent(params.messageId)}/resources/${encodeURIComponent(params.fileKey)}`
+    const res = await this.fetchImpl(`${this.domain}${path}?type=${params.type}`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}`, ...(params.range ? { Range: params.range } : {}) },
+      signal: deadline
+    })
+    const contentType = res.headers.get('content-type') ?? undefined
+    if (!res.ok || (contentType && /json/i.test(contentType))) {
+      // Errors come back as a JSON envelope; the path (message id, image key) is not echoed.
+      let body: { code?: unknown; msg?: unknown } = {}
+      try {
+        body = (await res.json()) as typeof body
+      } catch {
+        // Not JSON: report the HTTP status only.
+      }
+      const code = typeof body.code === 'number' ? body.code : undefined
+      const err = new Error(
+        `Feishu API GET message resource failed (HTTP ${res.status}, code=${code}): ${typeof body.msg === 'string' ? body.msg : 'unknown'}`
+      ) as Error & { feishuCode?: number }
+      err.feishuCode = code
+      throw err
+    }
+    return res
+  }
+
+  async getMessageResource(
+    params: { messageId: string; fileKey: string; type: 'image' | 'file'; maxBytes: number },
+    signal?: AbortSignal
+  ): Promise<LarkImageResource> {
+    // The caller's signal carries the whole download budget (token, request and body).
+    const deadline = withDeadline(signal, Math.max(FEISHU_HTTP_TIMEOUT_MS, 30_000))
+    const res = await this.resourceRequest(params, deadline)
+    const contentType = res.headers.get('content-type') ?? undefined
+    const declared = Number(res.headers.get('content-length'))
+    if (Number.isFinite(declared) && declared > params.maxBytes) {
+      await res.body?.cancel().catch(() => undefined)
+      throw new ImageTooLargeError(declared, params.maxBytes)
+    }
+    return { bytes: await readCappedBody(res, params.maxBytes), contentType }
+  }
+
+  async probeMessageFileSize(params: { messageId: string; fileKey: string }, signal?: AbortSignal): Promise<number | undefined> {
+    const res = await this.resourceRequest({ ...params, type: 'file', range: 'bytes=0-0' }, withDeadline(signal))
+    await res.body?.cancel().catch(() => undefined)
+    return totalSizeOf(res)
   }
 
   async sendCard(params: {

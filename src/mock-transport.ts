@@ -1,3 +1,4 @@
+import { ImageTooLargeError } from './lark/images'
 import type {
   LarkCardAction,
   LarkCardActionHandler,
@@ -5,6 +6,7 @@ import type {
   LarkChatMember,
   LarkChatMemberPage,
   LarkHistoryContainer,
+  LarkImageResource,
   LarkIncomingMessage,
   LarkMessageHandler,
   LarkMessageItem,
@@ -96,6 +98,17 @@ export class MockLarkTransport implements LarkTransport {
   readonly listChatMembersCalls: string[] = []
   /** Page size the mock really uses for members (Feishu may return fewer than asked). */
   memberPageSize = 100
+  /**
+   * Scripted resources for `getMessageResource`, keyed `<message_id>/<image_key or file_key>`; an
+   * `Error` value is thrown, a missing key throws Feishu's "file not in message" (234003).
+   */
+  readonly messageImages = new Map<string, LarkImageResource | Error>()
+  readonly getMessageResourceCalls: Array<{ messageId: string; fileKey: string; type: 'image' | 'file'; maxBytes: number }> = []
+  /** Delay before `getMessageResource` answers (honours the abort signal), to exercise deadlines. */
+  imageDelayMs = 0
+  /** `probeMessageFileSize` answers (a missing key: the size of a scripted resource, else undefined). */
+  readonly fileSizes = new Map<string, number | Error>()
+  readonly probeCalls: string[] = []
 
   private onMessage?: LarkMessageHandler
   private onStatus?: LarkStatusHandler
@@ -295,6 +308,38 @@ export class MockLarkTransport implements LarkTransport {
       hasMore,
       pageToken: hasMore ? `page:${offset + size}` : undefined
     }
+  }
+
+  async probeMessageFileSize(params: { messageId: string; fileKey: string }): Promise<number | undefined> {
+    const key = `${params.messageId}/${params.fileKey}`
+    this.probeCalls.push(key)
+    const scripted = this.fileSizes.get(key)
+    if (scripted instanceof Error) throw scripted
+    if (scripted !== undefined) return scripted
+    const resource = this.messageImages.get(key)
+    return resource && !(resource instanceof Error) ? resource.bytes.length : undefined
+  }
+
+  async getMessageResource(
+    params: { messageId: string; fileKey: string; type: 'image' | 'file'; maxBytes: number },
+    signal?: AbortSignal
+  ): Promise<LarkImageResource> {
+    this.getMessageResourceCalls.push({ ...params })
+    if (this.imageDelayMs > 0) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, this.imageDelayMs)
+        signal?.addEventListener('abort', () => {
+          clearTimeout(timer)
+          reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'))
+        })
+      })
+    }
+    signal?.throwIfAborted()
+    const scripted = this.messageImages.get(`${params.messageId}/${params.fileKey}`)
+    if (scripted instanceof Error) throw scripted
+    if (!scripted) throw Object.assign(new Error('File not in message.'), { feishuCode: 234003 })
+    if (scripted.bytes.length > params.maxBytes) throw new ImageTooLargeError(scripted.bytes.length, params.maxBytes)
+    return { bytes: new Uint8Array(scripted.bytes), contentType: scripted.contentType }
   }
 
   async sendCard(params: {

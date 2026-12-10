@@ -40,8 +40,11 @@ import {
 } from './setup-guide'
 import {
   isGroupReplyMode,
+  DEFAULT_CONTEXT_IMAGES,
+  MAX_CONTEXT_IMAGES,
   MAX_GROUP_RECENT_CONTEXT_MESSAGES,
   parseRecentContextOverrides,
+  validateContextImages,
   validateGroupRecentContextMessages,
   validateRequestTimeoutSec,
   type AppRegistrationSnapshot,
@@ -64,6 +67,7 @@ const webhookDraftAtom = atom('webhookDraft', '')
 const targetBotDraftAtom = atom('targetBotDraft', '')
 const timeoutDraftAtom = atom('timeoutDraft', '')
 const recentDraftAtom = atom('recentContextDraft', '')
+const imagesDraftAtom = atom('contextImagesDraft', '')
 /** Per-group overrides being edited; null until the first snapshot fills it. */
 const recentOverridesDraftAtom = atom<string | null>(null)
 const wizardWebhookDraftAtom = atom('wizardWebhookDraft', '')
@@ -84,6 +88,9 @@ function syncDraftsFromSnapshot(snap: BridgeSnapshot): void {
   }
   if (!read(recentDraftAtom) && typeof snap.groupRecentContextMessages === 'number') {
     set(recentDraftAtom, String(snap.groupRecentContextMessages))
+  }
+  if (!read(imagesDraftAtom) && typeof snap.contextImages === 'number') {
+    set(imagesDraftAtom, String(snap.contextImages))
   }
   if (read(recentOverridesDraftAtom) === null && typeof snap.groupRecentContextOverrides === 'string') {
     set(recentOverridesDraftAtom, snap.groupRecentContextOverrides)
@@ -188,6 +195,14 @@ async function handleSaveRecentContext(): Promise<void> {
     })
     return
   }
+  const images = validateContextImages(read(imagesDraftAtom).trim() || String(DEFAULT_CONTEXT_IMAGES))
+  if (!images.ok) {
+    set(noticeAtom, {
+      tone: 'warning',
+      text: `默认看图张数需为 0–${MAX_CONTEXT_IMAGES} 之间的整数（0 表示不默认看图，默认 ${DEFAULT_CONTEXT_IMAGES}）。`
+    })
+    return
+  }
   const overrides = read(recentOverridesDraftAtom) ?? ''
   const { invalid } = parseRecentContextOverrides(overrides)
   if (invalid.length > 0) {
@@ -200,10 +215,12 @@ async function handleSaveRecentContext(): Promise<void> {
   await runAction('recentContext', async () => {
     const snap = await plugin.request('bridge.updateSettings', {
       groupRecentContextMessages: checked.value,
-      groupRecentContextOverrides: overrides
+      groupRecentContextOverrides: overrides,
+      contextImages: images.value
     })
     set(snapshotAtom, snap)
     set(recentDraftAtom, String(snap.groupRecentContextMessages))
+    set(imagesDraftAtom, String(snap.contextImages))
     set(recentOverridesDraftAtom, snap.groupRecentContextOverrides)
     set(noticeAtom, {
       tone: 'success',
@@ -550,6 +567,22 @@ const RECENT_CHAT_ERROR_LABELS: Record<NonNullable<FeishuSignals['recentChatErro
   error: '读取失败'
 }
 
+const IMAGE_ERROR_LABELS: Record<NonNullable<FeishuSignals['imageError']>, string> = {
+  too_large: '图片过大',
+  cannot_fit: '图片过大，缩不下',
+  permission: '缺少权限',
+  not_in_chat: '机器人不在会话里',
+  unsupported_message: '合并转发 / 卡片里的图取不到',
+  restricted: '保密会话不让下载',
+  invisible: '消息对机器人不可见',
+  external: '外部群不让下载',
+  deleted: '消息已撤回',
+  not_image: '不是可显示的图片',
+  timeout: '下载超时',
+  unsupported: '连接不支持',
+  error: '下载失败'
+}
+
 /** Latest outcome wins: a success after an earlier failure reads as working again. */
 function latestOutcomeBadge(okAt: number | undefined, errorAt: number | undefined, okText: string, errorText: string): OrcaNode {
   if (okAt && (!errorAt || okAt >= errorAt)) return signalBadge(okAt, okText, '')
@@ -704,9 +737,20 @@ function renderGroupsCard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
         ) : null}
         <Row justify="between" align="center">
           <Text size="sm" muted>
-            发言人名字（im:chat:readonly）
+            发言人名字（im:chat.members:read 或 im:chat:readonly）
           </Text>
           {latestOutcomeBadge(signals.memberNamesReadAt, signals.memberNamesErrorAt, '可读取', '读取失败，显示 User N')}
+        </Row>
+        <Row justify="between" align="center">
+          <Text size="sm" muted>
+            Bot 看图片（lark_bridge_get_image，im:message）
+          </Text>
+          {latestOutcomeBadge(
+            signals.imageReadAt,
+            signals.imageErrorAt,
+            '可读取',
+            IMAGE_ERROR_LABELS[signals.imageError ?? 'error']
+          )}
         </Row>
         <Row gap="xs">
           <Button size="sm" variant="outline" icon="link" disabled={busy !== null} onPress={() => void handleScopeHelper()}>
@@ -1040,13 +1084,19 @@ export default function LarkBotPanel() {
             disabled={busy !== null}
             onChange={(val) => set(recentOverridesDraftAtom, val)}
           />
+          <Input
+            label={`默认看图（每个请求最多看最近几张，0 表示不默认看，最多 ${MAX_CONTEXT_IMAGES}）`}
+            placeholder={String(DEFAULT_CONTEXT_IMAGES)}
+            value={read(imagesDraftAtom)}
+            onChange={(val) => set(imagesDraftAtom, val)}
+          />
           <Row gap="xs">
             <Button size="sm" variant="outline" disabled={busy !== null} onPress={() => void handleSaveRecentContext()}>
               保存最近群聊设置
             </Button>
           </Row>
           <Text size="xs" muted>
-            Owner 在白名单群（或话题）里触发 Bot 时，插件现拉触发消息之前最近 N 条群聊（不含触发消息本身，不限时间；在话题里只拉这个话题），作为 <Code>[Recent group chat]</Code> 参考区块附在请求里，Bot 不够时可用 <Code>lark_bridge_chat_history</Code> 往前翻。每条最多 500 字、整块最多 8000 字（超出先丢最老的）；读不到时只附一行说明，不耽误派发。群聊内容不缓存、不落盘。需要 <Code>im:message.group_msg</Code>；发言人显示飞书名字需要 <Code>im:chat:readonly</Code>，读不到时显示 User N。
+            Owner 在白名单群（或话题）里触发 Bot 时，插件现拉触发消息之前最近 N 条群聊（不含触发消息本身，不限时间；在话题里只拉这个话题），作为 <Code>[Recent group chat]</Code> 参考区块附在请求里，Bot 不够时可用 <Code>lark_bridge_chat_history</Code> 往前翻。每条最多 500 字、整块最多 8000 字（超出先丢最老的）；读不到时只附一行说明，不耽误派发。群聊内容不缓存、不落盘。需要 <Code>im:message.group_msg</Code>；发言人显示飞书名字需要 <Code>im:chat.members:read</Code> 或 <Code>im:chat:readonly</Code>（任一），读不到时显示 User N。图片显示为 <Code>[图片 img_xxxx]</Code>：插件在内存里先取好最近几张（上面的「默认看图」），Bot 回答前用 <Code>lark_bridge_get_images</Code> 一次看完；长截图切成几段，太大的 PNG 先缩小。文本类文件显示为 <Code>[文件 file_xxxx: 名字, 大小]</Code>，可用 <Code>lark_bridge_read_file</Code> 读；历史里的合并转发和卡片会展开成文字。图片和文件内容不落盘，请求结束即丢弃；用的是已有的 im:message，不另开权限。
           </Text>
         </Stack>
       </Card>

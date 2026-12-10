@@ -1,12 +1,19 @@
 import type { TransportMode } from '../types'
 import { CARD_ACTION_ERROR_RESPONSE, parseCardActionEvent } from './card-action'
 import { FeishuDirectTransport, type FeishuDirectTransportOptions } from './feishu-transport'
-import { describeMessageContent, historyQueryParams, parseChatMembers, parseRawMessageItems } from './message-content'
+import {
+  CARD_CONTENT_TYPE,
+  describeMessageContent,
+  historyQueryParams,
+  parseChatMembers,
+  parseRawMessageItems
+} from './message-content'
 import type {
   LarkCardActionHandler,
   LarkCardActionResponse,
   LarkChatMemberPage,
   LarkHistoryContainer,
+  LarkImageResource,
   LarkIncomingMessage,
   LarkMessagePage,
   LarkMessageHandler,
@@ -156,6 +163,9 @@ export class FeishuNodeSdkTransport implements LarkTransport {
   private readonly client: InstanceType<LarkNodeSdkModule['Client']>
   private readonly logger: SdkLogger
   private wsClient: { start(opts: { eventDispatcher: unknown }): Promise<void>; close?(): Promise<void> | void } | null = null
+  /** Binary downloads go through the zero-dependency REST client (no SDK stream handling needed). */
+  private readonly restOptions: FeishuDirectTransportOptions
+  private rest: FeishuDirectTransport | null = null
   private status: LarkTransportStatus
   private onStatus?: LarkStatusHandler
 
@@ -166,6 +176,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     this.domain = options.domain
     this.log = options.log ?? (() => undefined)
     this.logger = createSafeSdkLogger(this.log, this.appSecret)
+    this.restOptions = options
     this.client = new sdk.Client({
       appId: this.appId,
       appSecret: this.appSecret,
@@ -447,6 +458,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     const res = await this.call<{ items?: unknown }>('im.message.get', {
       method: 'GET',
       url: this.messagePath(messageId),
+      params: { card_msg_content_type: CARD_CONTENT_TYPE },
       signal
     })
     return parseRawMessageItems(res.data?.items)
@@ -490,6 +502,23 @@ export class FeishuNodeSdkTransport implements LarkTransport {
       hasMore: res.data?.has_more === true,
       pageToken: typeof token === 'string' && token ? token : undefined
     }
+  }
+
+  /**
+   * Same request as the direct transport (tenant token + `fetch`): the SDK's typed resource helper
+   * only offers a stream / file writer, and the bridge must cap the size without touching disk.
+   */
+  async getMessageResource(
+    params: { messageId: string; fileKey: string; type: 'image' | 'file'; maxBytes: number },
+    signal?: AbortSignal
+  ): Promise<LarkImageResource> {
+    this.rest ??= new FeishuDirectTransport(this.restOptions)
+    return this.rest.getMessageResource(params, signal)
+  }
+
+  async probeMessageFileSize(params: { messageId: string; fileKey: string }, signal?: AbortSignal): Promise<number | undefined> {
+    this.rest ??= new FeishuDirectTransport(this.restOptions)
+    return this.rest.probeMessageFileSize(params, signal)
   }
 
   async sendCard(params: {

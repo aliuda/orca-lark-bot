@@ -29,11 +29,14 @@ import type { ScopeHelper, SettingsPatch } from './protocol'
 import { appendAllowedChatId, findBotRouteByName, parseAllowedGroups, resolveBotRoutes } from './routes'
 import { BridgeStore, STORAGE_KEYS } from './store'
 import {
+  DEFAULT_CONTEXT_IMAGES,
   DEFAULT_GROUP_RECENT_CONTEXT_MESSAGES,
   DEFAULT_REQUEST_TIMEOUT_SEC,
   isGroupReplyMode,
+  MAX_CONTEXT_IMAGES,
   MAX_GROUP_RECENT_CONTEXT_MESSAGES,
   parseRecentContextOverrides,
+  validateContextImages,
   validateGroupRecentContextMessages,
   MAX_REQUEST_TIMEOUT_SEC,
   MIN_REQUEST_TIMEOUT_SEC,
@@ -144,7 +147,8 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
       MAX_GROUP_RECENT_CONTEXT_MESSAGES,
       Math.max(0, Math.round(readNumber(raw, 'groupRecentContextMessages', DEFAULT_GROUP_RECENT_CONTEXT_MESSAGES)))
     ),
-    groupRecentContextOverrides: readString(raw, 'groupRecentContextOverrides', '')
+    groupRecentContextOverrides: readString(raw, 'groupRecentContextOverrides', ''),
+    contextImages: Math.min(MAX_CONTEXT_IMAGES, Math.max(0, Math.round(readNumber(raw, 'contextImages', DEFAULT_CONTEXT_IMAGES))))
   }
 }
 
@@ -484,7 +488,10 @@ export class BridgeWorkerController {
       onOpenThread: (input) => this.engine.handleBotOpenThread(input),
       onItemCard: (input) => this.engine.handleBotItemCard(input),
       onAsk: (input) => this.engine.handleBotAsk(input),
-      onChatHistory: (input) => this.engine.handleBotChatHistory(input)
+      onChatHistory: (input) => this.engine.handleBotChatHistory(input),
+      onGetImage: (input) => this.engine.handleBotGetImage(input),
+      onGetImages: (input) => this.engine.handleBotGetImages(input),
+      onReadFile: (input) => this.engine.handleBotReadFile(input)
     }
     const server = new LocalCallbackServer({
       port: this.settings.callbackPort,
@@ -656,6 +663,12 @@ export class BridgeWorkerController {
       if (!checked.ok) throw new Error(checked.error)
       groupRecentContextMessages = checked.value
     }
+    let contextImages: number | undefined
+    if (patch.contextImages !== undefined) {
+      const checked = validateContextImages(patch.contextImages)
+      if (!checked.ok) throw new Error(checked.error)
+      contextImages = checked.value
+    }
     if (patch.groupRecentContextOverrides !== undefined) {
       if (typeof patch.groupRecentContextOverrides !== 'string') {
         throw new Error('groupRecentContextOverrides must be a string')
@@ -689,6 +702,9 @@ export class BridgeWorkerController {
       }
       if (patch.groupRecentContextOverrides !== undefined) {
         await this.orca.settings.set('groupRecentContextOverrides', patch.groupRecentContextOverrides)
+      }
+      if (contextImages !== undefined) {
+        await this.orca.settings.set('contextImages', contextImages)
       }
     } finally {
       this.updatingSettingsFromPanel = false
@@ -979,7 +995,7 @@ export class BridgeWorkerController {
       scopes: [...GROUP_ITEM_TENANT_SCOPES],
       callbacks: [...GROUP_ITEM_CALLBACKS],
       manualSteps: [
-        '开发者后台 → 你的应用 → 权限管理：开通 im:message.group_msg（获取群组中所有消息，敏感权限；用于话题粘性、群里的引用消息和最近群聊上下文）和 im:chat:readonly（获取群组信息；用于群名和发言人名字）。',
+        '开发者后台 → 你的应用 → 权限管理：开通 im:message.group_msg（获取群组中所有消息，敏感权限；用于话题粘性、群里的引用消息和最近群聊上下文）和 im:chat:readonly（获取群组信息；群名和发言人名字都靠它。只想要发言人名字时，开 im:chat.members:read 也行，但群名仍要 im:chat:readonly）。看图片用已有的 im:message，不用另开权限。',
         '事件与回调 → 回调配置：订阅方式选「使用长连接接收回调」，添加回调「卡片回传交互」card.action.trigger（决策卡和事项卡按钮要用）。',
         '版本管理与发布：创建新版本并发布；企业开启了审核时需要管理员通过。',
         '回到 Lark Bot 面板点 Reconnect，让长连接按新配置重连。'

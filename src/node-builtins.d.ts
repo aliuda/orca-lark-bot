@@ -85,6 +85,8 @@ declare module 'node:fs/promises' {
 declare module 'node:zlib' {
   export function gzipSync(input: Uint8Array | string): NodeBufferLike
   export function gunzipSync(input: Uint8Array): NodeBufferLike
+  export function inflateSync(input: Uint8Array, options?: { maxOutputLength?: number }): NodeBufferLike
+  export function deflateSync(input: Uint8Array, options?: { level?: number }): NodeBufferLike
 }
 
 declare module 'node:url' {
