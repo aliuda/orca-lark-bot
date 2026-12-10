@@ -779,17 +779,31 @@ class RunReport:
         self.run_root_deleted = False
         self.cleanup_error = False
         self.proxy_audit: List[Tuple[str, str, int, int, int]] = []
+        self.listener_rejects = 0  # unauthenticated local clients (diagnostics only)
         self.wall_ms = 0
 
     def as_dict(self) -> Dict[str, Any]:
         return {"exit_code": self.exit_code, "stdout_bytes": self.stdout_bytes, "stderr_bytes": self.stderr_bytes,
                 "timed_out": self.timed_out, "overflow": self.overflow, "run_root_deleted": self.run_root_deleted,
                 "cleanup_error": self.cleanup_error, "proxy_audit": [list(a) for a in self.proxy_audit],
-                "wall_ms": self.wall_ms}
+                "listener_rejects": self.listener_rejects, "wall_ms": self.wall_ms}
+
+
+TRANSIENT_DENIALS = {"deny_upstream_unreachable", "deny_upstream_dns", "deny_deadline", "deny_closed"}
+
+
+def _transient(a: Sequence[Any]) -> bool:
+    return a[0] in TRANSIENT_DENIALS or (a[0] == "allow" and (a[2] == 429 or a[2] >= 500))
 
 
 def audit_error_kind(audit: Sequence[Tuple[str, str, int, int, int]]) -> Optional[str]:
-    """Content-free failure class derived from the forwarder audit, most severe first."""
+    """Content-free failure class derived from the forwarder audit, most severe first.
+
+    The audit holds AUTHORIZED outcomes only (unauthenticated local clients are listener
+    diagnostics, never a verdict). After the first transient authorized failure (DNS, connect,
+    deadline, 429/5xx), DSH's same-run retry is refused as ``deny_capability_spent`` without being
+    sent; that refusal is expected, and the FIRST failure stays the retry cause.
+    """
     decisions = [a[0] for a in audit]
     if "deny_withdrawn" in decisions:
         return "binding_withdrawn"  # nothing was sent: the binding/privacy/config gate refused
@@ -799,19 +813,20 @@ def audit_error_kind(audit: Sequence[Tuple[str, str, int, int, int]]) -> Optiona
         return "upstream_address"
     if any(a[0] == "allow" and a[2] in (401, 403) for a in audit):
         return "auth_rejected"
-    transient = {"deny_upstream_unreachable", "deny_upstream_dns", "deny_deadline", "deny_busy", "deny_closed"}
-    if any(a[0] == "allow" and (a[2] == 429 or a[2] >= 500) for a in audit):
-        # DSH retried a transient upstream failure; the single-use capability refused the retry
-        # (never sent). The Broker authorizes any retry separately, with a new launch reservation.
-        transient.add("deny_capability_spent")
-    if any(d.startswith("deny_") and d not in transient for d in decisions):
-        return "policy_violation"
-    if any(d in ("deny_upstream_unreachable", "deny_upstream_dns") for d in decisions):
+    first: Optional[Sequence[Any]] = None
+    for a in audit:
+        if _transient(a):
+            first = first or a
+        elif a[0] == "deny_capability_spent" and first is not None:
+            continue  # the refused same-run retry after a transient failure
+        elif a[0].startswith("deny_"):
+            return "policy_violation"
+    if first is None:
+        return None
+    if first[0] in ("deny_upstream_unreachable", "deny_upstream_dns"):
         return "upstream_unreachable"
-    if any(a[0] == "allow" and a[2] == 429 for a in audit):
-        return "rate_limited"
-    if any(a[0] == "allow" and a[2] >= 500 for a in audit):
-        return "upstream_error"
+    if first[0] == "allow":
+        return "rate_limited" if first[2] == 429 else "upstream_error"
     return None
 
 
@@ -825,23 +840,64 @@ RECORD_TMP_RE = re.compile(r"^[rp]-[^/]+\.pid\.[0-9a-f]{8}\.tmp$")
 GATE_EXIT = 97  # the launch gate's exit status when the Broker never released it
 
 
-def process_identity(pid: int) -> Optional[Dict[str, Any]]:
-    """Verifiable identity of a live process: start time and process group (``ps``) plus its current
-    directory (``lsof``). Unlike argv, all three survive ``sandbox-exec`` exec'ing Node. None when
-    the process is gone (or is a zombie without a cwd)."""
+class IdentityUnknown(Exception):
+    """A process lookup that was inconclusive (timeout, tool failure, unparsable output). Never
+    treated as "the process is gone": recovery state is retained until a lookup is conclusive."""
+
+
+def _pid_exists(pid: int) -> bool:
     try:
-        ps = subprocess.run(["/bin/ps", "-o", "lstart=,pgid=", "-p", str(int(pid))], capture_output=True, text=True,
-                            timeout=5)
-        line = ps.stdout.strip()
-        if ps.returncode != 0 or not line:
-            return None
-        start, pgid = line.rsplit(None, 1)
-        lsof = subprocess.run(["/usr/sbin/lsof", "-a", "-p", str(int(pid)), "-d", "cwd", "-Fn"], capture_output=True,
-                              text=True, timeout=5)
-    except (OSError, ValueError, subprocess.SubprocessError):
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, owned by someone else
+    return True
+
+
+def process_identity(pid: int) -> Optional[Dict[str, Any]]:
+    """Verifiable identity of a live process: start time, process group and state (``ps``) plus its
+    current directory (``lsof``). Unlike argv, all of them survive ``sandbox-exec`` exec'ing Node.
+
+    Returns None ONLY when the process is confirmed gone (``kill(pid, 0)`` says no such process).
+    A pid owned by another user is a reused pid (``{"foreign": True}``); a zombie has no cwd. Any
+    lookup that cannot be concluded raises ``IdentityUnknown``."""
+    pid = int(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
         return None
-    cwd = next((l[1:] for l in lsof.stdout.splitlines() if l.startswith("n")), None)
-    return {"start": " ".join(start.split()), "pgid": int(pgid), "cwd": cwd}
+    except PermissionError:
+        return {"start": None, "pgid": None, "cwd": None, "foreign": True}
+    try:
+        ps = subprocess.run(["/bin/ps", "-o", "lstart=,pgid=,stat=", "-p", str(pid)], capture_output=True, text=True,
+                            timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        raise IdentityUnknown("ps")
+    line = ps.stdout.strip()
+    if ps.returncode != 0 or not line:
+        if not _pid_exists(pid):
+            return None
+        raise IdentityUnknown("ps")
+    try:
+        start, pgid, stat = line.rsplit(None, 2)
+        ident: Dict[str, Any] = {"start": " ".join(start.split()), "pgid": int(pgid), "cwd": None}
+    except ValueError:
+        raise IdentityUnknown("ps_output")
+    if stat.startswith("Z"):
+        ident["zombie"] = True
+        return ident
+    try:
+        lsof = subprocess.run(["/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True,
+                              text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        raise IdentityUnknown("lsof")
+    ident["cwd"] = next((l[1:] for l in lsof.stdout.splitlines() if l.startswith("n")), None)
+    if ident["cwd"] is None:
+        if not _pid_exists(pid):
+            return None
+        raise IdentityUnknown("lsof")
+    return ident
 
 
 def spawn_supervised(argv: Sequence[str], cwd: str, env: Dict[str, str], record: str,
@@ -869,7 +925,10 @@ def spawn_supervised(argv: Sequence[str], cwd: str, env: Dict[str, str], record:
         finally:
             os.close(rfd)
         try:
-            ident = process_identity(proc.pid)
+            try:
+                ident = process_identity(proc.pid)
+            except IdentityUnknown:
+                ident = None
             if ident is None or ident["pgid"] != proc.pid or ident["cwd"] != cwd:
                 raise ClassifierError("spawn_failed", "launch identity could not be verified")
             _write_record(record, dict(ident, state="running", pid=proc.pid))
@@ -893,23 +952,37 @@ def spawn_supervised(argv: Sequence[str], cwd: str, env: Dict[str, str], record:
             os.close(wfd)
 
 
+def _same_child(rec: Dict[str, Any], ident: Optional[Dict[str, Any]]) -> bool:
+    """Start time and run-owned cwd match: the live process is the recorded child."""
+    return (bool(ident) and not ident.get("foreign") and ident["start"] == rec.get("start")
+            and ident["cwd"] == rec.get("cwd"))
+
+
 def _same_process(rec: Dict[str, Any], ident: Optional[Dict[str, Any]]) -> bool:
-    return bool(ident) and ident["start"] == rec.get("start") and ident["cwd"] == rec.get("cwd")
+    """The live process IS the recorded child: start time, run-owned cwd and process group."""
+    return (bool(ident) and not ident.get("foreign") and ident["start"] == rec.get("start")
+            and ident["cwd"] == rec.get("cwd") and ident["pgid"] == rec.get("pgid"))
 
 
 def recover_orphans(run_parent: str, kill: Callable[[int], None] = lambda pgid: os.killpg(pgid, signal.SIGKILL),
                     identity: Callable[[int], Optional[Dict[str, Any]]] = process_identity,
                     confirm_s: float = 5.0) -> Dict[str, int]:
     """Run under the Broker instance lock at startup. A child that outlived a dead Broker is killed
-    (by process group) only when its live identity (start time + run-owned cwd) equals the record.
-    The record and run root are removed only once that child is confirmed gone; otherwise both are
-    kept for the next start. Returns counts only: no prompts, paths or credentials are logged."""
+    (by process group) only when its live identity (start time + run-owned cwd + process group,
+    with the group led by the recorded pid) equals the record. The record and run root are removed
+    only once the child is CONFIRMED gone (or the pid confirmed reused); an inconclusive lookup
+    keeps both for the next start. Returns counts only: no prompts, paths or credentials are logged."""
     counts = {"killed": 0, "removed": 0, "errors": 0, "kept": 0}
     try:
         names = sorted(os.listdir(run_parent))
     except FileNotFoundError:
         return counts
     kept: set = set()
+
+    def keep(name: str) -> None:
+        counts["kept"] += 1
+        kept.add(name[:-4])
+
     for name in names:
         if not (name.endswith(".pid") and RUN_NAME_RE.match(name[:-4])):
             continue
@@ -923,20 +996,37 @@ def recover_orphans(run_parent: str, kill: Callable[[int], None] = lambda pgid: 
             rec = {}
         pid = rec.get("pid")
         if rec.get("state") == "running" and isinstance(pid, int) and pid > 1:
-            if _same_process(rec, identity(pid)):
+            try:
+                ident = identity(pid)
+            except IdentityUnknown:
+                keep(name)  # inconclusive: never treated as gone
+                continue
+            if _same_child(rec, ident) and (ident["pgid"] != rec.get("pgid") or rec.get("pgid") != pid):
+                # Our child (start + cwd) but its live group is not the recorded group led by the
+                # recorded pid: signalling the group could hit others. Never signalled; kept.
+                keep(name)
+                continue
+            if _same_process(rec, ident):
                 try:
-                    kill(int(rec["pgid"]))
+                    kill(pid)
                     counts["killed"] += 1
-                except (OSError, KeyError, ValueError):
+                except (OSError, ValueError):
                     pass
                 deadline = time.monotonic() + confirm_s
-                while _same_process(rec, identity(pid)) and time.monotonic() < deadline:
+                gone = False
+                while True:
+                    try:
+                        gone = not _same_child(rec, identity(pid))
+                    except IdentityUnknown:
+                        gone = False
+                    if gone or time.monotonic() >= deadline:
+                        break
                     time.sleep(0.05)
-                if _same_process(rec, identity(pid)):
-                    counts["kept"] += 1  # not confirmed dead: keep the state for the next start
-                    kept.add(name[:-4])
+                if not gone:
+                    keep(name)  # not confirmed dead: keep the state for the next start
                     continue
-        # "pending" (died before the handshake released the gate: nothing ran), gone, or reused pid.
+        # "pending" (died before the handshake released the gate: nothing ran), confirmed gone, or
+        # a confirmed reused pid (another identity).
         try:
             os.unlink(record)
         except OSError:
@@ -1094,6 +1184,7 @@ class DshClassifier:
                         pass
             forwarder.stop()
             report.proxy_audit = forwarder.audit_snapshot()
+            report.listener_rejects = sum(forwarder.listener_snapshot().values())
             if root is not None:
                 if self._inspect_run_root is not None:
                     self._inspect_run_root(root)

@@ -191,12 +191,22 @@ def atomic_write(path: str, text: str, mode: int = 0o600) -> None:
         raise
 
 
+DSH_REQUIRED = ("base_url", "model", "effort", "keychain_service", "keychain_account")
+DSH_OPTIONAL = ("node", "dsh_root")
+
+
 def load_config(paths: Paths) -> Dict[str, Any]:
+    """The full effective config, validated as a whole (SystemExit when invalid). Only an absent
+    file means defaults; an unreadable, non-JSON or non-object file is invalid, never defaults."""
     try:
         with open(paths.config, encoding="utf-8") as fh:
             cfg = json.load(fh)
-    except (OSError, ValueError):
+    except FileNotFoundError:
         cfg = {}
+    except (OSError, ValueError):
+        raise SystemExit("broker.json: unreadable or not JSON")
+    if not isinstance(cfg, dict):
+        raise SystemExit("broker.json: must be a JSON object")
     merged = json.loads(json.dumps(DEFAULT_CONFIG))
     merged.update({k: v for k, v in cfg.items() if k in DEFAULT_CONFIG})
     if merged.get("role") != "shadow" or merged.get("notify") != "off":
@@ -204,7 +214,26 @@ def load_config(paths: Paths) -> Dict[str, Any]:
     limits = merged.get("limits")
     if not isinstance(limits, dict) or not all(_positive_int(limits.get(k)) for k in ("hourly_launch_cap", "daily_launch_cap")):
         raise SystemExit("broker.json: launch caps must be positive integers")
+    if merged.get("dsh") is not None:
+        _validate_dsh(merged["dsh"])
     return merged
+
+
+def _validate_dsh(d: Any) -> None:
+    """A complete DSH block or SystemExit: every field the classifier and fingerprint read."""
+    if not isinstance(d, dict) or not set(d) <= set(DSH_REQUIRED + DSH_OPTIONAL):
+        raise SystemExit("broker.json: dsh must be an object with known fields only")
+    if not all(isinstance(d.get(k), str) and d.get(k) for k in DSH_REQUIRED):
+        raise SystemExit("broker.json: dsh requires base_url, model, effort, keychain_service, keychain_account")
+    if not all(isinstance(d[k], str) and os.path.isabs(d[k]) for k in DSH_OPTIONAL if k in d):
+        raise SystemExit("broker.json: dsh node/dsh_root must be absolute paths")
+    try:
+        proxy_mod.host_port_from_base_url(d["base_url"])
+        proxy_mod.messages_path(d["base_url"])
+        dc.render_patch(d["base_url"], d["model"], d["effort"], "placeholder rubric")
+        dc.validate_keychain_ids(d["keychain_service"], d["keychain_account"])
+    except (ValueError, dc.ClassifierError):
+        raise SystemExit("broker.json: invalid dsh configuration")
 
 
 def _positive_int(v: Any) -> bool:
@@ -279,7 +308,10 @@ def configure_dsh(root: str, base_url: str, model: str, effort: str, service: st
         raise SystemExit(str(exc))
     if not (_positive_int(daily_cap) and _positive_int(hourly_cap)):
         raise SystemExit("launch caps must be positive integers (stop the LaunchAgent to pause)")
-    cfg = load_config(paths)
+    try:
+        cfg = load_config(paths)
+    except SystemExit:
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))  # configure-dsh is how an invalid file is corrected
     cfg["backend"] = "dsh"
     cfg["dsh"] = {"base_url": base_url, "model": model, "effort": effort, "keychain_service": service,
                   "keychain_account": account, "node": dc.DEFAULT_NODE, "dsh_root": dc.DEFAULT_DSH_ROOT}
@@ -394,7 +426,9 @@ class Broker:
         self.log = Log(self.paths, echo)
         self.config = load_config(self.paths)
         self.config_ok = True
-        self.conn = broker_db.connect(self.paths.db)
+        # Mutable state is opened only through a VERIFIED tree (require_tree / tree_ok); the startup
+        # backoff path of a failed tree never opens the database, a probe or scratch files.
+        self.conn: Any = broker_db.connect(self.paths.db) if self.tree is not None else None
         self.context = launch_context()
         self.stuck: Dict[str, Stuck] = {}
         self.classifier_factory = classifier_factory or self._default_classifier
@@ -523,6 +557,14 @@ class Broker:
         return broker_db.current_scope_of(binding)
 
     # -- inbox ---------------------------------------------------------------------------------
+    def require_tree(self) -> None:
+        """Guard for EVERY entry point that opens mutable state, runs a probe or creates scratch
+        files (drain, health-check, status): the shadow tree must verify right now."""
+        if not self.tree_intact():
+            raise SystemExit("shadow tree failed verification (a directory was replaced or redirected)")
+        if self.conn is None:
+            self.conn = broker_db.connect(self.paths.db)
+
     def tree_intact(self) -> bool:
         try:
             ids = tree_ids(self.paths)
@@ -979,6 +1021,8 @@ class Broker:
         return delay
 
     def tree_ok(self) -> None:
+        if self.conn is None:
+            self.conn = broker_db.connect(self.paths.db)
         if self.tree_backoff is not None:
             self.tree_backoff = None
             self.log("tree_verified")
@@ -1019,6 +1063,9 @@ class Broker:
         """Synthetic acceptance for the CURRENT installation, policy, route and context: Seatbelt
         denial probe, then a positive and a negative classification whose wire request the trusted
         forwarder accepted exactly once with upstream 200. Only then is the approval recorded."""
+        self.require_tree()  # before the database, the probe or any scratch file
+        if not self.recovered:
+            self.recover()
         config = self.reload_config()
         if not config or not config.get("dsh"):
             raise SystemExit("run configure-dsh first (broker.json missing or invalid)")
@@ -1037,6 +1084,7 @@ class Broker:
             content = prev.get("content_sha256") if prev.get("content_key") == content_key else None
             if not content:
                 content = dc.install_content_sha256(node, dsh_root)
+            self.require_tree()  # the install digest takes minutes: verify again right before scratch
             probe = dc.seatbelt_probe(self.paths.run, self.deny_paths(), {
                 "outside": self.paths.config, "orca_dir": os.path.join(os.path.expanduser("~"), ".orca"),
                 "db": self.paths.db, "write_outside": os.path.join(self.paths.root, "probe-should-not-exist")},
@@ -1094,7 +1142,8 @@ class Broker:
             return False
 
     def close(self) -> None:
-        self.conn.close()
+        if self.conn is not None:
+            self.conn.close()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1232,6 +1281,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(json.dumps({"ok": True, "stats": broker.drain(once=args.once)}))
                 return 0
             if args.cmd in ("status", "shadow-report"):
+                broker.require_tree()
                 print(json.dumps(broker_db.status_counts(broker.conn), sort_keys=True))
                 return 0
         finally:

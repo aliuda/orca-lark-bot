@@ -9,16 +9,19 @@ enforces everything a compromised client could otherwise skip:
 
 * request authority: only ``POST http://<approved-host>[:80]<messages path> HTTP/1.1`` with one
   matching ``Host`` header, a strict header grammar, one ``Content-Length`` and no transfer coding;
-* request content: one strict JSON object (no duplicate keys, no NaN), no ``tools`` or
-  ``tool_choice``, the exact model, ``system`` equal to the approved rubric, the approved effort and
-  exactly one user turn of text blocks;
+* request content: one strict JSON object (no duplicate keys, no NaN) with a strict field allowlist
+  at every level, no ``tools`` or ``tool_choice``, the exact model, ``system`` equal to the approved
+  rubric, the approved effort and exactly one user turn of text blocks. The upstream request is then
+  REBUILT from trusted values (pinned provider headers, policy model/rubric/effort/limit, the bound
+  observation); the caller's bytes and headers are never forwarded;
 * caller authentication: the child is given a fresh random single-use capability per launch (as
   its ``x-api-key``). It is compared in constant time BEFORE the body is read, and the request is
   bound to the exact rendered observation and output-token limit of that launch. The capability
   is consumed atomically before anything is sent upstream, so a second request (a replay, another
   local process, or a retry) is refused and never spends the provider credential;
 * live authorization: an optional ``authorize`` callback (binding, privacy mode, configuration) is
-  re-evaluated immediately before the body is transmitted;
+  evaluated before network setup and AGAIN after TLS succeeds, immediately before the credential
+  or any byte of the request is transmitted;
 * credentials: inbound credential headers are dropped. The Broker injects the Keychain key here,
   so the key never enters the sandbox;
 * upstream identity: the approved name is resolved here, and every non-public address (loopback,
@@ -30,9 +33,11 @@ enforces everything a compromised client could otherwise skip:
   audit ring buffer, every active socket closed and worker threads joined (bounded) on ``stop()``.
   Parse errors become fixed denial codes; no traceback with caller-controlled text is ever printed.
 
-The audit keeps only ``(decision, label, upstream_status, bytes_up, bytes_down)``. The label is a
-fixed word (``approved`` / ``other``), never a caller-controlled hostname. No headers, bodies or
-credentials are ever recorded.
+The audit keeps only ``(decision, label, upstream_status, bytes_up, bytes_down)`` for requests that
+presented this launch's capability. Rejections of unauthenticated local clients are separate
+listener diagnostics (fixed label -> count), so unrelated local traffic can never decide a run's
+outcome. The label is a fixed word (``approved`` / ``other``), never a caller-controlled hostname.
+No headers, bodies or credentials are ever recorded.
 """
 
 import collections
@@ -64,11 +69,20 @@ CONNECT_TIMEOUT_S = 10.0
 DNS_TIMEOUT_S = 5.0
 STOP_JOIN_S = 2.0
 
-# Request headers passed upstream (everything else is dropped; credentials are injected).
-FORWARD_REQUEST_HEADERS = {"content-type", "accept", "anthropic-version", "anthropic-beta", "user-agent"}
+# Process-wide bound on name-resolution threads. A slot is held until the lookup itself returns
+# (getaddrinfo cannot be cancelled), so stalled lookups can never accumulate threads across runs.
+DNS_MAX_INFLIGHT = 4
+_DNS_SLOTS = threading.BoundedSemaphore(DNS_MAX_INFLIGHT)
+
+# The pinned provider format. The upstream request is rebuilt from trusted values: these are the
+# only body fields a request may carry, and the only headers sent upstream are fixed here.
+BODY_FIELDS = {"model", "system", "messages", "max_tokens", "stream", "thinking", "output_config"}
+THINKING_TYPES = {"enabled", "disabled", "adaptive"}
+ANTHROPIC_VERSION = "2023-06-01"
+DUPLICATE_MARK = " duplicate"  # not a valid header token: cannot collide with a received name
+ACCEPT_VALUES = {"text/event-stream", "application/json"}
 # Response headers passed back to the child.
 FORWARD_RESPONSE_HEADERS = {"content-type", "request-id", "x-request-id", "retry-after", "anthropic-ratelimit-requests-remaining"}
-DROP_ALWAYS = {"authorization", "x-api-key", "proxy-authorization", "cookie"}
 
 
 class ForwarderError(Exception):
@@ -153,33 +167,61 @@ class Policy:
         return Policy(self.base_url, self.model, self.effort, self.rubric, expected_text, max_tokens)
 
     def check_body(self, body: Any) -> None:
+        """Strict allowlist: every top-level, message and block field is known and validated."""
         if not isinstance(body, dict):
             raise ForwarderError("body_not_object")
         if "tools" in body or "tool_choice" in body or "mcp_servers" in body:
             raise ForwarderError("body_tools")
+        if not set(body) <= BODY_FIELDS:
+            raise ForwarderError("body_field")
         if body.get("model") != self.model:
             raise ForwarderError("body_model")
         if body.get("system") != self.rubric:
             raise ForwarderError("body_system")
+        oc = body.get("output_config")
         if self.effort != "off":
-            oc = body.get("output_config")
-            if not isinstance(oc, dict) or oc.get("effort") != self.effort:
+            if not isinstance(oc, dict) or set(oc) != {"effort"} or oc.get("effort") != self.effort:
                 raise ForwarderError("body_effort")
+        elif oc is not None:
+            raise ForwarderError("body_effort")
+        if "stream" in body and not isinstance(body["stream"], bool):
+            raise ForwarderError("body_field")
+        if "thinking" in body:
+            th = body["thinking"]
+            if not (isinstance(th, dict) and set(th) == {"type"} and th["type"] in THINKING_TYPES):
+                raise ForwarderError("body_field")
         msgs = body.get("messages")
         if not (isinstance(msgs, list) and len(msgs) == 1 and isinstance(msgs[0], dict) and msgs[0].get("role") == "user"):
             raise ForwarderError("body_turns")
+        if set(msgs[0]) != {"role", "content"}:
+            raise ForwarderError("body_field")
         content = msgs[0].get("content")
         blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
         if not isinstance(blocks, list) or not blocks or any(
                 not isinstance(b, dict) or b.get("type") != "text" or not isinstance(b.get("text"), str)
-                or not set(b) <= {"type", "text", "cache_control"} for b in blocks):
+                or set(b) != {"type", "text"} for b in blocks):
             raise ForwarderError("body_content")
         if self.expected_text is not None and (len(blocks) != 1 or blocks[0]["text"] != self.expected_text):
             raise ForwarderError("body_observation")
-        if self.max_tokens is not None:
-            mt = body.get("max_tokens")
-            if not isinstance(mt, int) or isinstance(mt, bool) or mt != self.max_tokens:
-                raise ForwarderError("body_max_tokens")
+        mt = body.get("max_tokens")
+        if not isinstance(mt, int) or isinstance(mt, bool) or mt <= 0 or (self.max_tokens is not None and mt != self.max_tokens):
+            raise ForwarderError("body_max_tokens")
+
+    def outbound_body(self, body: Dict[str, Any]) -> bytes:
+        """The upstream request, rebuilt from trusted values (only the validated stream/thinking
+        switches come from the caller); the caller's bytes are never forwarded."""
+        content = body["messages"][0]["content"]
+        text = content if isinstance(content, str) else content[0]["text"]
+        out: Dict[str, Any] = {"model": self.model, "max_tokens": self.max_tokens if self.max_tokens is not None
+                               else body["max_tokens"], "system": self.rubric,
+                               "messages": [{"role": "user", "content": [{"type": "text", "text": text}]}]}
+        if "stream" in body:
+            out["stream"] = bool(body["stream"])
+        if "thinking" in body:
+            out["thinking"] = {"type": body["thinking"]["type"]}
+        if self.effort != "off":
+            out["output_config"] = {"effort": self.effort}
+        return json.dumps(out, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 class _Deadline:
@@ -217,7 +259,10 @@ class TrustedForwarder:
         self._resolve_override = dict(_resolve_override or {})
         self._allow_private = _allow_private
         self._cafile = _cafile
+        # Authorized-run outcomes only (callers that presented this launch's capability).
         self._audit: Deque[Tuple[str, str, int, int, int]] = collections.deque(maxlen=AUDIT_MAX)
+        # Unauthenticated listener noise (any local client): fixed labels -> counts, diagnostics only.
+        self._listener: Dict[str, int] = {}
         self._lock = threading.Lock()
         self._active: Set[socket.socket] = set()
         self._server: Optional[socketserver.ThreadingTCPServer] = None
@@ -228,9 +273,19 @@ class TrustedForwarder:
         with self._lock:
             self._audit.append((decision, label, int(status), int(up), int(down)))
 
+    def _noise(self, decision: str) -> None:
+        with self._lock:
+            self._listener[decision] = self._listener.get(decision, 0) + 1
+
     def audit_snapshot(self) -> List[Tuple[str, str, int, int, int]]:
+        """Outcomes of authenticated requests only (the classifier's health derives from these)."""
         with self._lock:
             return list(self._audit)
+
+    def listener_snapshot(self) -> Dict[str, int]:
+        """Unauthenticated listener rejections (diagnostics; never a classifier verdict)."""
+        with self._lock:
+            return dict(self._listener)
 
     # -- lifecycle -----------------------------------------------------------------------------
     def start(self) -> Tuple[str, int]:
@@ -247,7 +302,7 @@ class TrustedForwarder:
                 # Capacity is taken BEFORE any worker thread exists: excess clients are refused
                 # and closed on the accept thread at once.
                 if fwd._stopped or not fwd._slots.acquire(blocking=False):
-                    fwd._record("deny_busy", "other", 503)
+                    fwd._noise("deny_busy")
                     fwd._respond(request, 503)
                     self.shutdown_request(request)
                     return
@@ -266,7 +321,7 @@ class TrustedForwarder:
                 try:
                     self.finish_request(request, client_address)
                 except Exception:  # noqa: BLE001 - never print a traceback with caller-controlled text
-                    fwd._record("deny_internal", "other", 500)
+                    fwd._noise("deny_internal")
                 finally:
                     fwd._slots.release()
                     self.shutdown_request(request)
@@ -350,35 +405,47 @@ class TrustedForwarder:
             self._spent = True
 
     def _handle(self, client: socket.socket) -> None:
+        authed = False
+
+        def deny(decision: str, label: str, status: int) -> None:
+            if authed:
+                self._record(decision, label, status)
+            else:
+                self._noise(decision)  # not this launch's caller: never a classifier outcome
+
         try:
             self._track(client)
             deadline = _Deadline(self.connection_deadline_s)
             try:
                 head, rest = self._read_head(client, deadline)
-                headers, length = self._parse_request(head)
+                line, headers = self._parse_head(head)
                 self._check_capability(headers)  # unauthenticated callers never get their body read
+                authed = True
+                length = self._check_request(line, headers)
                 body_raw = self._read_body(client, rest, length, deadline)
                 try:
                     body = _strict_json(body_raw)
                 except (ValueError, UnicodeDecodeError, RecursionError):
                     raise ForwarderError("body_json")
                 self.policy.check_body(body)
+                outbound = self.policy.outbound_body(body)
+                del body_raw, body
                 self._consume()
                 if self._authorize is not None and not self._authorize():
                     raise ForwarderError("withdrawn")
-                self._forward(client, headers, body_raw, deadline)
+                self._forward(client, headers, outbound, deadline)
             except ForwarderError as exc:
-                self._record("deny_" + exc.kind, "approved" if exc.kind.startswith(("body_", "upstream_", "deadline")) else "other",
-                             exc.status)
+                deny("deny_" + exc.kind, "approved" if exc.kind.startswith(("body_", "upstream_", "deadline")) else "other",
+                     exc.status)
                 self._respond(client, exc.status)
             except socket.timeout:
                 # A client that trickles bytes is cut at the absolute deadline with a definite answer.
-                self._record("deny_deadline", "other", 408)
+                deny("deny_deadline", "other", 408)
                 self._respond(client, 408)
             except OSError:
-                self._record("client_error", "other")
+                deny("client_error", "other", 0)
             except Exception:  # noqa: BLE001 - fixed denial, never a traceback with request text
-                self._record("deny_internal", "other", 500)
+                deny("deny_internal", "other", 500)
                 self._respond(client, 500)
         finally:
             self._untrack(client)
@@ -400,9 +467,34 @@ class TrustedForwarder:
         head, rest = buf.split(b"\r\n\r\n", 1)
         return head, rest
 
-    def _parse_request(self, head: bytes) -> Tuple[Dict[str, str], int]:
+    def _parse_head(self, head: bytes) -> Tuple[List[bytes], Dict[str, str]]:
+        """Syntax only (request line split, header grammar): enough to read the capability. A
+        duplicated header is reported AFTER authentication (``_check_request``), unless it is the
+        capability header itself."""
         lines = head.split(b"\r\n")
-        parts = lines[0].split(b" ")
+        if len(lines) - 1 > MAX_HEADERS:
+            raise ForwarderError("header_count")
+        headers: Dict[str, str] = {}
+        duplicate = False
+        for line in lines[1:]:
+            name, sep, value = line.partition(b":")
+            if not sep or not TOKEN_RE.match(name) or not HEADER_VALUE_RE.match(value):
+                raise ForwarderError("header_syntax", 400)
+            key = name.decode("ascii").lower()
+            if key in headers:
+                if key == "x-api-key":
+                    raise ForwarderError("header_duplicate", 400)
+                duplicate = True
+                continue
+            headers[key] = value.decode("ascii").strip()
+        if duplicate:
+            headers[DUPLICATE_MARK] = "1"
+        return lines[0].split(b" "), headers
+
+    def _check_request(self, parts: List[bytes], headers: Dict[str, str]) -> int:
+        """The authenticated request's method, authority, framing and headers; returns the length."""
+        if DUPLICATE_MARK in headers:
+            raise ForwarderError("header_duplicate", 400)
         if len(parts) != 3 or parts[0] != b"POST" or parts[2] != b"HTTP/1.1":
             raise ForwarderError("method")
         target = parts[1].decode("ascii", "strict") if parts[1].isascii() else ""
@@ -416,17 +508,6 @@ class TrustedForwarder:
                 or u.username or u.password or u.query or u.fragment or u.path != self.policy.path
                 or target != "http://%s%s%s" % (self.policy.host, ":80" if port == 80 else "", self.policy.path)):
             raise ForwarderError("target")
-        headers: Dict[str, str] = {}
-        if len(lines) - 1 > MAX_HEADERS:
-            raise ForwarderError("header_count")
-        for line in lines[1:]:
-            name, sep, value = line.partition(b":")
-            if not sep or not TOKEN_RE.match(name) or not HEADER_VALUE_RE.match(value):
-                raise ForwarderError("header_syntax", 400)
-            key = name.decode("ascii").lower()
-            if key in headers:
-                raise ForwarderError("header_duplicate", 400)
-            headers[key] = value.decode("ascii").strip()
         if headers.get("host") not in (self.policy.host, "%s:80" % self.policy.host):
             raise ForwarderError("host")
         if "transfer-encoding" in headers or "expect" in headers or "upgrade" in headers:
@@ -439,7 +520,12 @@ class TrustedForwarder:
             raise ForwarderError("body_too_large", 413)
         if not headers.get("content-type", "").lower().startswith("application/json"):
             raise ForwarderError("content_type", 415)
-        return headers, length
+        # Provider-format headers are pinned: a version or beta switch is never passed through.
+        if headers.get("anthropic-version", ANTHROPIC_VERSION) != ANTHROPIC_VERSION or "anthropic-beta" in headers:
+            raise ForwarderError("header_provider")
+        if headers.get("accept", "text/event-stream") not in ACCEPT_VALUES:
+            raise ForwarderError("header_provider")
+        return length
 
     def _read_body(self, client: socket.socket, rest: bytes, length: int, deadline: _Deadline) -> bytes:
         body = rest
@@ -454,17 +540,28 @@ class TrustedForwarder:
         return body
 
     def _getaddrinfo(self, deadline: _Deadline) -> List[Any]:
-        """Name resolution bounded by DNS_TIMEOUT_S and the connection deadline (getaddrinfo itself
-        has no timeout, so it runs on a daemon thread that is abandoned on expiry)."""
+        """Name resolution bounded by DNS_TIMEOUT_S and the connection deadline. getaddrinfo has no
+        timeout, so it runs on a resolver thread that may be abandoned on expiry; it holds one of the
+        process-wide DNS_MAX_INFLIGHT slots until the lookup really returns, so stalled lookups can
+        never accumulate threads (no free slot: the request fails at once as a DNS failure)."""
+        if not _DNS_SLOTS.acquire(blocking=False):
+            raise ForwarderError("upstream_dns", 502)
         box: Dict[str, Any] = {}
+        host, port = self.policy.host, self.policy.port
 
         def work() -> None:
             try:
-                box["infos"] = socket.getaddrinfo(self.policy.host, self.policy.port, type=socket.SOCK_STREAM)
+                box["infos"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
             except Exception:  # noqa: BLE001 - OSError, UnicodeError (IDNA): never a thread traceback
                 box["error"] = True
+            finally:
+                _DNS_SLOTS.release()
         t = threading.Thread(target=work, name="triage-forwarder-dns", daemon=True)
-        t.start()
+        try:
+            t.start()
+        except RuntimeError:
+            _DNS_SLOTS.release()
+            raise ForwarderError("upstream_dns", 502)
         t.join(min(DNS_TIMEOUT_S, deadline.left()))
         if t.is_alive() or "infos" not in box:
             raise ForwarderError("upstream_dns", 502)
@@ -510,12 +607,16 @@ class TrustedForwarder:
                 raise ForwarderError("upstream_unreachable", 502)
             self._track(upstream)
             try:
+                # FINAL authorization: DNS, TCP and TLS all happened since the first check. Nothing
+                # (credential, headers or body) has been sent yet; a withdrawal or privacy switch
+                # during network setup is honoured here.
+                if self._authorize is not None and not self._authorize():
+                    raise ForwarderError("withdrawn")
                 authority = self.policy.host if self.policy.port == 443 else "%s:%d" % (self.policy.host, self.policy.port)
                 out = ["POST %s HTTP/1.1" % self.policy.path, "Host: %s" % authority,
-                       "Content-Length: %d" % len(body), "Connection: close", "Accept-Encoding: identity"]
-                for k in sorted(headers):
-                    if k in FORWARD_REQUEST_HEADERS and k not in DROP_ALWAYS:
-                        out.append("%s: %s" % (k, headers[k]))
+                       "Content-Length: %d" % len(body), "Connection: close", "Accept-Encoding: identity",
+                       "content-type: application/json", "accept: %s" % headers.get("accept", "text/event-stream"),
+                       "anthropic-version: %s" % ANTHROPIC_VERSION, "user-agent: lark-triage-broker"]
                 out.append("x-api-key: %s" % self._api_key())
                 upstream.settimeout(deadline.left())
                 upstream.sendall(("\r\n".join(out) + "\r\n\r\n").encode("latin-1") + body)

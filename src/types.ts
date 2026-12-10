@@ -166,6 +166,8 @@ export interface WatchStatusSnapshot {
   watchPublished: number
   watchDropped: number
   watchSkippedCounts: Partial<Record<string, number>>
+  /** A revocation (inactive descriptor) has not landed yet; it is retried until it does. */
+  revocationPending?: boolean
 }
 
 export interface BotRouteEntry {

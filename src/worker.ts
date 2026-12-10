@@ -26,6 +26,7 @@ import { createLarkTransport } from './lark/node-sdk-transport'
 import {
   isWatchTextMode,
   OwnerMentionWatch,
+  watchIdentityValid,
   parseWatchChatIds,
   resolveWatchInboxDir,
   type WatchClock,
@@ -523,11 +524,12 @@ export class BridgeWorkerController {
       this.engine.setOwnerWatch(current, info)
       return
     }
-    // Replacement: descriptor writes are serialized across instances. When the inbox root moves,
-    // the old instance first DEACTIVATES its root (inactive descriptor), and the new instance
-    // publishes its own descriptor only after that write settled.
+    // Replacement: descriptor writes are serialized across instances. The old instance first
+    // DEACTIVATES its root (inactive descriptor, retried until it lands) when the root moves or
+    // when the successor has no valid identity to publish (e.g. the App ID was cleared while chats
+    // stay watched); the new instance publishes only after that revocation succeeded.
     if (current) {
-      current.dispose({ revoke: current.inboxRoot !== config.inboxRoot })
+      current.dispose({ revoke: current.inboxRoot !== config.inboxRoot || !watchIdentityValid(config) })
       this.watchBindingTail = current.bindingSettled()
     }
     const watch = new OwnerMentionWatch({
@@ -628,10 +630,13 @@ export class BridgeWorkerController {
 
   async connectTransport(): Promise<{ ok: boolean; state: ConnectionSnapshot['state']; error?: string }> {
     const generation = ++this.connectGeneration
+    const superseded = () => ({ ok: false, state: this.transportStatus.state, error: 'Superseded by a newer connection' })
     await this.reloadConfig()
     if (this.stopped) {
       return { ok: false, state: 'offline', error: 'Worker stopped' }
     }
+    // Checked after EVERY await: a losing (older) connect never touches the winning transport.
+    if (generation !== this.connectGeneration) return superseded()
     if (!this.hasCredentialsReady()) {
       this.transportStatus = {
         state: 'unconfigured',
@@ -643,13 +648,17 @@ export class BridgeWorkerController {
       return { ok: false, state: 'unconfigured', error: this.transportStatus.error }
     }
 
-    if (this.transport) {
-      await this.transport.stop().catch(() => undefined)
+    // Tear down only the transport this generation found, and detach it BEFORE awaiting its stop.
+    const previous = this.transport
+    if (previous) {
       this.transport = null
+      await previous.stop().catch(() => undefined)
+      if (generation !== this.connectGeneration) return superseded()
     }
 
     if (this.hasAnyWebhookConfigured() || this.overrides?.startCallbackServer === true) {
       await this.ensureCallbackServer()
+      if (generation !== this.connectGeneration) return superseded()
     }
 
     try {
@@ -664,9 +673,7 @@ export class BridgeWorkerController {
         transportMode: this.settings.transportMode,
         secret
       }
-      if (generation !== this.connectGeneration) {
-        return { ok: false, state: this.transportStatus.state, error: 'Superseded by a newer connection' }
-      }
+      if (generation !== this.connectGeneration) return superseded()
       const transport = this.overrides?.createTransport
         ? await this.overrides.createTransport(snapshot.settings, snapshot.secret)
         : await createLarkTransport(snapshot.transportMode, {
@@ -680,17 +687,17 @@ export class BridgeWorkerController {
         await transport.stop().catch(() => undefined)
         return { ok: false, state: 'offline', error: 'Worker stopped' }
       }
-      const superseded =
+      const stale =
         generation !== this.connectGeneration ||
         this.settings.appId !== snapshot.appId ||
         this.settings.domain !== snapshot.domain ||
         this.settings.transportMode !== snapshot.transportMode ||
         this.appSecret !== snapshot.secret
-      if (superseded) {
+      if (stale) {
         // Settings or a newer connect changed while the factory was pending: this transport never
         // becomes live and never gets a message callback (it cannot emit under any App ID).
         await transport.stop().catch(() => undefined)
-        return { ok: false, state: this.transportStatus.state, error: 'Superseded by a newer connection' }
+        return superseded()
       }
 
       this.transport = transport
@@ -717,6 +724,7 @@ export class BridgeWorkerController {
         // Card button callbacks: answered (toast / updated card) inside the ACK.
         (action) => this.engine.acceptCardAction(action)
       )
+      if (generation !== this.connectGeneration) return superseded() // a newer connect owns the status now
 
       this.transportStatus = transport.getStatus()
       this.engine.emitSnapshot()
@@ -725,6 +733,7 @@ export class BridgeWorkerController {
       // transport reports its first real handshake (`connected`), which may be after `start()`.
       return { ok: true, state: this.transportStatus.state }
     } catch (err) {
+      if (generation !== this.connectGeneration) return superseded()
       const error = err instanceof Error ? err.message : String(err)
       this.transportStatus = {
         state: 'error',
@@ -772,9 +781,10 @@ export class BridgeWorkerController {
 
   async disconnectTransport(): Promise<void> {
     this.connectGeneration++ // a connect still awaiting its factory is discarded when it returns
-    if (this.transport) {
-      await this.transport.stop().catch(() => undefined)
+    const previous = this.transport
+    if (previous) {
       this.transport = null
+      await previous.stop().catch(() => undefined)
     }
     this.transportStatus = {
       state: this.hasCredentialsReady() ? 'offline' : 'unconfigured',

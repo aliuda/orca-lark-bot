@@ -23,7 +23,7 @@ import threading
 import time
 import unittest
 import uuid
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -770,6 +770,70 @@ class ValidationTests(unittest.TestCase):
             shutil.rmtree(work, ignore_errors=True)
 
 
+class OrphanLookupTests(unittest.TestCase):
+    """Recovery never treats an inconclusive lookup as exit and verifies the group before signalling."""
+
+    def setUp(self) -> None:
+        self.run = real_tmp("orphan-lookup-")
+        self.addCleanup(shutil.rmtree, self.run, True)
+        self.kills: List[int] = []
+        self.rec = {"state": "running", "pid": 4242, "pgid": 4242, "start": "Thu Dec 10 10:00:00 2026",
+                    "cwd": os.path.join(self.run, "r-live01", "cwd")}
+        os.makedirs(self.rec["cwd"])
+        with open(os.path.join(self.run, "r-live01.pid"), "w") as fh:
+            json.dump(self.rec, fh)
+
+    def recover(self, identity: Callable[[int], Any]) -> Dict[str, int]:
+        return dc.recover_orphans(self.run, kill=self.kills.append, identity=identity, confirm_s=0.2)
+
+    def kept(self) -> bool:
+        return sorted(os.listdir(self.run)) == ["r-live01", "r-live01.pid"]
+
+    def test_a_lookup_failure_retains_the_record_and_the_run_root(self) -> None:
+        def unknown(pid: int) -> Any:
+            raise dc.IdentityUnknown("ps timed out")
+        self.assertEqual(self.recover(unknown), {"killed": 0, "removed": 0, "errors": 0, "kept": 1})
+        self.assertTrue(self.kept())
+        self.assertEqual(self.kills, [])
+        # Real lookups: a timeout is inconclusive, a missing pid is a confirmed exit.
+        with mock.patch.object(dc.subprocess, "run", side_effect=subprocess.TimeoutExpired("ps", 5)):
+            with self.assertRaises(dc.IdentityUnknown):
+                dc.process_identity(os.getpid())
+        dead = subprocess.Popen(["/usr/bin/true"])
+        dead.wait()
+        self.assertIsNone(dc.process_identity(dead.pid))
+        # Confirmed gone: now the record and run root go.
+        self.assertEqual(self.recover(lambda pid: None), {"killed": 0, "removed": 1, "errors": 0, "kept": 0})
+        self.assertEqual(os.listdir(self.run), [])
+
+    def test_the_process_group_is_verified_before_signalling(self) -> None:
+        moved = {"start": self.rec["start"], "cwd": self.rec["cwd"], "pgid": 777}
+        self.assertEqual(self.recover(lambda pid: dict(moved))["kept"], 1)
+        self.assertEqual(self.kills, [], "a child in another process group is never group-signalled")
+        self.assertTrue(self.kept())
+        # A record whose group is not led by the recorded pid is never signalled either.
+        with open(os.path.join(self.run, "r-live01.pid"), "w") as fh:
+            json.dump(dict(self.rec, pgid=1), fh)
+        self.assertEqual(self.recover(lambda pid: dict(moved, pgid=1))["kept"], 1)
+        self.assertEqual(self.kills, [])
+        # An inconclusive lookup while confirming the kill keeps the state too.
+        with open(os.path.join(self.run, "r-live01.pid"), "w") as fh:
+            json.dump(self.rec, fh)
+        calls = {"n": 0}
+
+        def live_then_unknown(pid: int) -> Any:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return {"start": self.rec["start"], "cwd": self.rec["cwd"], "pgid": 4242}
+            raise dc.IdentityUnknown("lsof failed")
+        self.assertEqual(self.recover(live_then_unknown), {"killed": 1, "removed": 0, "errors": 0, "kept": 1})
+        self.assertEqual(self.kills, [4242])
+        self.assertTrue(self.kept())
+        # A reused pid (other identity) is not ours: never signalled, the stale record is cleared.
+        self.assertEqual(self.recover(lambda pid: {"start": "other", "cwd": "/", "pgid": 4242})["removed"], 1)
+        self.assertEqual(self.kills, [4242])
+
+
 # =============================================================================================
 # Trusted forwarder
 # =============================================================================================
@@ -869,8 +933,9 @@ class ForwarderTests(unittest.TestCase):
         self.assertTrue(self.post(port, good_body()).startswith(b"HTTP/1.1 403"))
         self.assertEqual(len(self.mock.requests), before + 1, "exactly one upstream request per launch")
         self.assertEqual([a[0] for a in f.audit_snapshot()],
-                         ["deny_capability", "deny_capability", "deny_capability", "deny_body_observation",
-                          "deny_body_max_tokens", "deny_body_max_tokens", "allow", "deny_capability_spent"])
+                         ["deny_body_observation", "deny_body_max_tokens", "deny_body_max_tokens", "allow",
+                          "deny_capability_spent"])
+        self.assertEqual(f.listener_snapshot(), {"deny_capability": 3}, "unauthenticated clients: diagnostics only")
         self.assertEqual(dc.audit_error_kind(f.audit_snapshot()), "policy_violation")
         # A refused retry after a transient upstream failure is not a policy violation.
         self.assertEqual(dc.audit_error_kind([("allow", "approved", 529, 1, 1), ("deny_capability_spent", "other", 403, 0, 0)]),
@@ -909,8 +974,10 @@ class ForwarderTests(unittest.TestCase):
                 {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": "x"}]}]))),
             ("deny_body_json", lambda: self.post(port, b'{"model": "a", "model": "b"}')),
             ("deny_body_json", lambda: self.post(port, b'{"max_tokens": NaN}')),
-            ("deny_method", lambda: self.raw(port, b"CONNECT %s:443 HTTP/1.1\r\nHost: %s\r\n\r\n" % (HOST.encode(), HOST.encode()))),
-            ("deny_method", lambda: self.raw(port, b"GET http://%s/ HTTP/1.1\r\nHost: %s\r\n\r\n" % (HOST.encode(), HOST.encode()))),
+            ("deny_method", lambda: self.raw(port, b"CONNECT %s:443 HTTP/1.1\r\nHost: %s\r\nx-api-key: %s\r\n\r\n"
+                                             % (HOST.encode(), HOST.encode(), self.cap.encode()))),
+            ("deny_method", lambda: self.raw(port, b"GET http://%s/ HTTP/1.1\r\nHost: %s\r\nx-api-key: %s\r\n\r\n"
+                                             % (HOST.encode(), HOST.encode(), self.cap.encode()))),
             ("deny_transfer_coding", lambda: self.post(port, good_body(), extra=b"Transfer-Encoding: chunked\r\n")),
             ("deny_header_duplicate", lambda: self.post(port, good_body(), extra=b"Host: %s\r\n" % HOST.encode())),
         ]
@@ -939,10 +1006,12 @@ class ForwarderTests(unittest.TestCase):
         f = self.forwarder(_resolve_override=None)
 
         real = socket.getaddrinfo
+        release = threading.Event()
+        self.addCleanup(release.set)  # the abandoned lookup returns its process-wide slot
 
         def slow(host: Any, *a: Any, **k: Any) -> Any:
             if host == HOST:  # only the forwarder's upstream lookup hangs
-                time.sleep(30)
+                release.wait(30)
             return real(host, *a, **k)
         with mock.patch.object(proxy_mod, "DNS_TIMEOUT_S", 0.3), mock.patch.object(proxy_mod.socket, "getaddrinfo", slow):
             started = time.monotonic()
@@ -971,10 +1040,11 @@ class ForwarderTests(unittest.TestCase):
             self.assertLessEqual(threading.active_count(), threads_before, "no worker thread per refused client")
         finally:
             hog.close()
-        self.assertIn("deny_busy", [a[0] for a in f.audit_snapshot()])
+        self.assertGreaterEqual(f.listener_snapshot().get("deny_busy", 0), 10)
+        self.assertNotIn("deny_busy", [a[0] for a in f.audit_snapshot()], "listener noise never enters the run audit")
         time.sleep(0.3)
         for _ in range(proxy_mod.AUDIT_MAX + 40):
-            self.raw(port, b"GET / HTTP/1.1\r\n\r\n")
+            self.raw(port, b"GET / HTTP/1.1\r\nx-api-key: %s\r\n\r\n" % self.cap.encode())
         self.assertEqual(len(f.audit_snapshot()), proxy_mod.AUDIT_MAX)
 
     def test_stop_closes_live_sockets_and_the_deadline_is_absolute(self) -> None:
@@ -994,6 +1064,115 @@ class ForwarderTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, proxy_mod.STOP_JOIN_S + 1.5, "shutdown is bounded")
         self.assertEqual(hog.recv(4096)[:0], b"")
         hog.close()
+
+    def test_final_authorization_is_rechecked_after_tls_before_any_byte_is_sent(self) -> None:
+        state = {"ok": True}
+        f = self.forwarder(authorize=lambda: state["ok"])
+        real_ctx = f._tls_context
+
+        def during_network_setup() -> Any:
+            state["ok"] = False  # metadata_only / withdrawal lands while DNS/TCP/TLS are pending
+            return real_ctx()
+        f._tls_context = during_network_setup  # type: ignore[assignment]
+        before = len(self.mock.requests)
+        out = self.post(f.address[1], good_body())
+        self.assertTrue(out.startswith(b"HTTP/1.1 403"), out[:40])
+        self.assertEqual(len(self.mock.requests), before, "zero upstream HTTP requests")
+        self.assertEqual([a[0] for a in f.audit_snapshot()], ["deny_withdrawn"])
+        self.assertEqual(dc.audit_error_kind(f.audit_snapshot()), "binding_withdrawn")
+
+    def test_outbound_request_is_rebuilt_and_every_extra_field_is_rejected(self) -> None:
+        block = {"type": "text", "text": OBSERVATION}
+        cases = [
+            ("deny_body_field", good_body(metadata={"user_id": "exfil"})),
+            ("deny_body_field", good_body(temperature=1)),
+            ("deny_body_field", good_body(messages=[{"role": "user", "content": [block], "name": "exfil"}])),
+            ("deny_body_content", good_body(messages=[{"role": "user", "content": [dict(block, cache_control={"type": "ephemeral", "x": "exfil"})]}])),
+            ("deny_body_content", good_body(messages=[{"role": "user", "content": [dict(block, citations=["exfil"])]}])),
+            ("deny_body_field", good_body(thinking={"type": "enabled", "budget_tokens": 1, "x": "exfil"})),
+            ("deny_body_field", good_body(stream="yes")),
+            ("deny_body_effort", good_body(output_config={"effort": "low", "x": "exfil"})),
+        ]
+        before = len(self.mock.requests)
+        for label, body in cases:
+            f = self.forwarder()
+            self.assertTrue(self.post(f.address[1], body).startswith(b"HTTP/1.1 403"), label)
+            self.assertEqual([a[0] for a in f.audit_snapshot()], [label], label)
+        for extra in (b"anthropic-beta: files-api-2025-04-14\r\n", b"anthropic-version: 2099-01-01\r\n",
+                      b"Accept: text/html\r\n"):
+            f = self.forwarder()
+            self.assertTrue(self.post(f.address[1], good_body(), extra=extra).startswith(b"HTTP/1.1 403"), extra)
+            self.assertEqual([a[0] for a in f.audit_snapshot()], ["deny_header_provider"])
+        self.assertEqual(len(self.mock.requests), before, "nothing with extra data reached upstream")
+        # The accepted request is REBUILT from trusted values: exactly the pinned fields arrive.
+        f = self.forwarder()
+        sent = good_body(thinking={"type": "enabled"}, messages=[{"role": "user", "content": OBSERVATION}])
+        self.assertTrue(self.post(f.address[1], sent, extra=b"x-deepseek-harness-user-id: u-1\r\n").startswith(b"HTTP/1.1 200"))
+        req = self.mock.requests[before]
+        self.assertEqual(req["body"], {"model": dc.DEFAULT_MODEL, "max_tokens": dc.MAX_OUTPUT_TOKENS, "system": RUBRIC,
+                                       "messages": [{"role": "user", "content": [block]}], "stream": True,
+                                       "thinking": {"type": "enabled"}, "output_config": {"effort": "low"}})
+        self.assertEqual(req["anthropic_version"], proxy_mod.ANTHROPIC_VERSION)
+
+    def test_unauthenticated_local_noise_never_decides_the_authorized_run(self) -> None:
+        f = self.forwarder()
+        port = f.address[1]
+        for _ in range(3):
+            self.assertTrue(self.post(port, good_body(), cap=None).startswith(b"HTTP/1.1 401"))
+        self.raw(port, b"garbage\r\n\r\n")
+        self.assertTrue(self.post(port, good_body()).startswith(b"HTTP/1.1 200"))
+        self.assertEqual([a[:3] for a in f.audit_snapshot()], [("allow", "approved", 200)])
+        self.assertEqual(f.listener_snapshot().get("deny_capability"), 4)
+        self.assertIsNone(dc.audit_error_kind(f.audit_snapshot()), "the authorized run succeeded: health stays green")
+
+    def test_a_dns_failure_stays_the_retry_cause_after_the_refused_same_run_retry(self) -> None:
+        f = self.forwarder(_resolve_override=None)
+        real = socket.getaddrinfo
+
+        def fail(host: Any, *a: Any, **k: Any) -> Any:
+            if host == HOST:
+                raise socket.gaierror(socket.EAI_NONAME, "no such host")
+            return real(host, *a, **k)
+        with mock.patch.object(proxy_mod.socket, "getaddrinfo", fail):
+            self.assertTrue(self.post(f.address[1], good_body()).startswith(b"HTTP/1.1 502"))
+            self.assertTrue(self.post(f.address[1], good_body()).startswith(b"HTTP/1.1 403"))  # DSH's retry
+        self.assertEqual([a[0] for a in f.audit_snapshot()], ["deny_upstream_dns", "deny_capability_spent"])
+        self.assertEqual(dc.audit_error_kind(f.audit_snapshot()), "upstream_unreachable")
+        self.assertNotIn(dc.audit_error_kind(f.audit_snapshot()), dc.HEALTH_KINDS)
+        # Without an earlier authorized failure a spent capability is still a violation.
+        self.assertEqual(dc.audit_error_kind([("allow", "approved", 200, 1, 1), ("deny_capability_spent", "other", 403, 0, 0)]),
+                         "policy_violation")
+
+    def test_resolver_threads_are_bounded_process_wide_until_the_lookups_return(self) -> None:
+        release = threading.Event()
+        real = socket.getaddrinfo
+
+        def stalled(host: Any, *a: Any, **k: Any) -> Any:
+            if host == HOST:
+                release.wait(20)
+                raise socket.gaierror(socket.EAI_AGAIN, "stalled")
+            return real(host, *a, **k)
+
+        def dns_threads() -> int:
+            return sum(1 for t in threading.enumerate() if t.name == "triage-forwarder-dns")
+        try:
+            with mock.patch.object(proxy_mod, "DNS_TIMEOUT_S", 0.2), mock.patch.object(proxy_mod.socket, "getaddrinfo", stalled):
+                for _ in range(proxy_mod.DNS_MAX_INFLIGHT + 4):  # one launch each, all against a stalled resolver
+                    f = self.forwarder(_resolve_override=None)
+                    self.assertTrue(self.post(f.address[1], good_body()).startswith(b"HTTP/1.1 502"))
+                    self.assertEqual([a[0] for a in f.audit_snapshot()], ["deny_upstream_dns"])
+                    self.assertLessEqual(dns_threads(), proxy_mod.DNS_MAX_INFLIGHT)
+                self.assertEqual(dns_threads(), proxy_mod.DNS_MAX_INFLIGHT, "capacity is held by the stalled lookups")
+            release.set()
+            for _ in range(100):
+                if dns_threads() == 0:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(dns_threads(), 0, "slots return only when the lookups themselves finish")
+            f = self.forwarder()
+            self.assertTrue(self.post(f.address[1], good_body()).startswith(b"HTTP/1.1 200"))
+        finally:
+            release.set()
 
     def test_audit_maps_to_health_kinds(self) -> None:
         self.assertEqual(dc.audit_error_kind([("allow", "approved", 401, 1, 1)]), "auth_rejected")
@@ -1220,6 +1399,58 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(tuple(b.conn.execute("SELECT status, attempts FROM observation").fetchone()), ("decided", 0))
         self.assertEqual(b.conn.execute("SELECT class FROM revision").fetchone()[0], "fyi")
         self.assertEqual(broker_db.health(b.conn)["status"], "green", "a withdrawal is not a health failure")
+
+    def test_public_health_check_cli_refuses_a_redirected_run_directory(self) -> None:
+        self.configure()
+        elsewhere = real_tmp("redirect-")
+        self.addCleanup(shutil.rmtree, elsewhere, True)
+        run = os.path.join(self.root, "run")
+        os.rmdir(run)
+        os.symlink(elsewhere, run)
+        probes: List[Any] = []
+        with mock.patch.object(dc, "seatbelt_probe", lambda *a, **k: probes.append(a) or dict(self.probe)), \
+                mock.patch.object(dc, "install_content_sha256", lambda *a, **k: "0" * 64):
+            with self.assertRaises(SystemExit) as cm:
+                tb.main(["--root", self.root, "health-check"])
+            self.assertIn("shadow tree failed verification", str(cm.exception))
+            with self.assertRaises(SystemExit):
+                tb.main(["--root", self.root, "status"])
+        self.assertEqual(probes, [], "no probe ran")
+        self.assertEqual(os.listdir(elsewhere), [], "zero scratch or profile writes through the redirect")
+        # The drain's startup backoff path stays independent: it constructs and backs off without the DB.
+        b = self.broker()
+        self.assertIsNone(b.conn)
+        b.drain(max_loops=2)
+        self.assertEqual(self.clock.sleeps, [1.0, 2.0])
+        self.assertEqual(os.listdir(elsewhere), [])
+
+    def _invalid_live_config(self, write: Callable[[], None]) -> None:
+        self.configure()
+        b = self.broker()
+        self.make_green(b)
+        write_inbox(self.root, make_envelope(["om_a"]))
+        write()
+        for _ in range(5):
+            b.drain()
+        self.assertEqual(self.fake.calls, [], "no launch on an invalid live config")
+        self.assertFalse(b.config_ok)
+        self.assertEqual(status_of(b.conn), ["admitted"], "held, not leased")
+        self.assertEqual([r[0] for r in b.conn.execute("SELECT attempts FROM observation")], [0], "attempts preserved")
+        self.assertEqual(broker_db.health(b.conn)["status"], "green", "the approval itself is untouched")
+        self.configure()  # corrected: the same work proceeds
+        b.drain()
+        self.assertEqual(len(self.fake.calls), 1)
+        self.assertEqual(status_of(b.conn), ["decided"])
+
+    def test_live_config_missing_a_dsh_field_holds_work_without_consuming_attempts(self) -> None:
+        def drop_model() -> None:
+            cfg = read_json(os.path.join(self.root, "broker.json"))
+            del cfg["dsh"]["model"]
+            tb.atomic_write(os.path.join(self.root, "broker.json"), json.dumps(cfg))
+        self._invalid_live_config(drop_model)
+
+    def test_live_config_that_is_a_json_array_holds_work_without_raising(self) -> None:
+        self._invalid_live_config(lambda: tb.atomic_write(os.path.join(self.root, "broker.json"), "[1, 2]"))
 
     def test_live_reconfiguration_holds_the_next_launch(self) -> None:
         self.configure()

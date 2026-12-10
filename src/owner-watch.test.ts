@@ -23,6 +23,7 @@ import {
   utf8Bytes,
   validateWatchEnvelope,
   WATCH_LIMITS,
+  writeBindingDescriptor,
   type EnvelopeInput,
   type WatchClock,
   type WatchEnvelope,
@@ -1406,6 +1407,151 @@ test('global byte cap: the entry just appended to competes for "oldest" (it is e
     await h.watch.idle()
     const ids = (await readEnvelopes(h.root)).map((e) => e.body.triggers[0].message_id).sort()
     assert.deepEqual(ids, ['om_b1', 'om_c1'])
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------------------------
+// Review R3: revocation on an invalid successor, retried root-move revocation, losing reconnect
+// ---------------------------------------------------------------------------------------------
+
+async function bindingAt(root: string): Promise<Record<string, unknown> | null> {
+  try {
+    return JSON.parse(await readFile(join(root, 'watch-binding.json'), 'utf8')) as Record<string, unknown>
+  } catch {
+    return null
+  }
+}
+
+test('engine: clearing the App ID while chats stay watched revokes the previous binding (last valid identity)', async () => {
+  const h = await worker(true, { ...LEGACY_OWNER, pairingEpoch: EPOCH_A })
+  try {
+    const ctl = getActiveBridgeController()!
+    const first = ctl.engine.getOwnerWatch()!
+    await first.idle()
+    assert.equal((await bindingAt(h.root))?.active, true)
+    await (ctl as unknown as SettingsHandle).orca.settings.set('appId', '')
+    await new Promise((r) => setTimeout(r, 20))
+    const second = ctl.engine.getOwnerWatch()!
+    assert.notEqual(second, first)
+    assert.equal(second.getStatus().watchError, 'invalid_app_id')
+    await first.bindingSettled()
+    await second.idle()
+    const d = await bindingAt(h.root)
+    assert.equal(d?.active, false, 'the Broker stops classifying the previous app backlog')
+    assert.equal(d?.app_id, 'cli_team_app', 'revoked under the last valid identity')
+  } finally {
+    await rm(h.root, { recursive: true, force: true })
+  }
+})
+
+test('an instance without a valid identity deactivates an active descriptor an earlier run left on its root', async () => {
+  const root = await tempRoot()
+  try {
+    const clock = new FakeClock(T0)
+    const seed = new OwnerMentionWatch({
+      config: { appId: 'cli_team_app', watchChatIdsRaw: WATCHED, textMode: 'full', inboxRoot: root },
+      getTransport: () => null,
+      getOwnerState: () => ({ ownerOpenId: OWNER_ID, pairingEpoch: EPOCH_A, pairingAppId: 'cli_team_app' }),
+      clock,
+      protectedDirs: []
+    })
+    await seed.startMaintenance()
+    assert.equal((await bindingAt(root))?.active, true)
+    const invalid = new OwnerMentionWatch({
+      config: { appId: '', watchChatIdsRaw: WATCHED, textMode: 'full', inboxRoot: root },
+      getTransport: () => null,
+      getOwnerState: () => ({}),
+      clock,
+      protectedDirs: []
+    })
+    assert.equal(invalid.enabled, false)
+    await invalid.startMaintenance()
+    const d = await bindingAt(root)
+    assert.deepEqual([d?.active, d?.app_id, d?.pairing_epoch], [false, 'cli_team_app', EPOCH_A])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('root move: a failed old-root deactivation is retained and retried; the new root activates only after it lands', async () => {
+  const oldRoot = await tempRoot()
+  const newRoot = await tempRoot()
+  try {
+    const clock = new FakeClock(T0)
+    const owner = { ownerOpenId: OWNER_ID, pairingEpoch: EPOCH_A, pairingAppId: 'cli_team_app' } as OwnerPairingState
+    const make = (root: string, predecessor?: Promise<void>) =>
+      new OwnerMentionWatch({
+        config: { appId: 'cli_team_app', watchChatIdsRaw: WATCHED, textMode: 'full', inboxRoot: root },
+        getTransport: () => null,
+        getOwnerState: () => owner,
+        clock,
+        protectedDirs: [],
+        ...(predecessor ? { predecessor } : {})
+      })
+    const a = make(oldRoot)
+    await a.startMaintenance()
+    assert.equal((await bindingAt(oldRoot))?.active, true)
+    // The old root's descriptor cannot be replaced (a directory sits at its name): the write fails.
+    const descriptor = join(oldRoot, 'watch-binding.json')
+    await rm(descriptor)
+    await mkdir(descriptor)
+    a.dispose({ revoke: true })
+    for (let i = 0; i < 100 && !a.getStatus().watchError; i++) await new Promise((r) => setTimeout(r, 5))
+    assert.ok(a.getStatus().watchError, 'the failure is surfaced, not swallowed')
+    assert.equal(a.getStatus().revocationPending, true)
+    let settled = false
+    void a.bindingSettled().then(() => (settled = true))
+    const b = make(newRoot, a.bindingSettled())
+    const started = b.startMaintenance()
+    await new Promise((r) => setTimeout(r, 30))
+    assert.equal(settled, false, 'a failed revocation never counts as settled')
+    assert.equal(await bindingAt(newRoot), null, 'the new root is not activated while the old one is active')
+    assert.ok(clock.pending() > 0, 'the revocation is retained for retry')
+    await rm(descriptor, { recursive: true })
+    clock.advance(1_000)
+    await started
+    assert.equal(settled, true)
+    assert.equal((await bindingAt(oldRoot))?.active, false, 'old root deactivated on retry')
+    assert.equal((await bindingAt(newRoot))?.active, true)
+    assert.equal(a.getStatus().revocationPending, undefined)
+  } finally {
+    await rm(oldRoot, { recursive: true, force: true })
+    await rm(newRoot, { recursive: true, force: true })
+  }
+})
+
+test('transport generations: a losing (older) reconnect that resumes late never stops the winning transport', async () => {
+  const h = await worker(false, LEGACY_OWNER)
+  try {
+    const ctl = getActiveBridgeController()!
+    const live = () => (ctl as unknown as { transport: unknown }).transport
+    assert.equal(live(), h.transport)
+    let releaseStop!: () => void
+    const stopGate = new Promise<void>((r) => (releaseStop = r))
+    let stopCalled = false
+    const realStop = h.transport.stop.bind(h.transport)
+    h.transport.stop = async () => {
+      stopCalled = true
+      await stopGate
+      return realStop()
+    }
+    const winner = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+    const overrides = (ctl as unknown as { overrides: { createTransport: () => Promise<MockLarkTransport> } }).overrides
+    overrides.createTransport = async () => winner
+    const older = h.mounted.request('bridge.reconnect', undefined) as Promise<{ ok: boolean }>
+    for (let i = 0; i < 100 && !stopCalled; i++) await new Promise((r) => setTimeout(r, 2))
+    assert.ok(stopCalled, 'the older reconnect is tearing down the previous transport')
+    const newer = (await h.mounted.request('bridge.reconnect', undefined)) as { ok: boolean }
+    assert.equal(newer.ok, true)
+    assert.equal(live(), winner)
+    releaseStop()
+    const late = await older
+    assert.equal(late.ok, false, 'the older reconnect reports it was superseded')
+    assert.equal(live(), winner, 'the winning transport stays installed')
+    assert.equal(winner.getStatus().state, 'connected', 'and running')
+    await winner.simulateIncoming(msg({ messageId: 'om_after_race', chatId: 'oc_other' }))
   } finally {
     await rm(h.root, { recursive: true, force: true })
   }

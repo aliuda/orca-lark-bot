@@ -14,7 +14,7 @@
 
 import { createHash, randomUUID } from 'node:crypto'
 import { renameSync } from 'node:fs'
-import { chmod, lstat, mkdir, open, readdir, realpath, rename, stat, unlink } from 'node:fs/promises'
+import { chmod, lstat, mkdir, open, readdir, readFile, realpath, rename, stat, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { OwnerPairingState, WatchStatusSnapshot, WatchTextMode } from '../types'
@@ -693,6 +693,46 @@ export async function writeBindingDescriptor(root: string, d: WatchBindingDescri
   await fsyncDir(root)
 }
 
+/**
+ * The descriptor currently on disk (regular file, bounded, strictly shaped), or null. Used to
+ * deactivate the LAST VALID identity when the current configuration has none of its own.
+ */
+export async function readBindingDescriptor(root: string): Promise<WatchBindingDescriptor | null> {
+  const path = join(root, WATCH_BINDING_FILE)
+  const before = await lstat(path).catch(() => null)
+  if (!before || !before.isFile() || before.size > 4096) return null
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(await readFile(path, 'utf8'))
+  } catch {
+    return null
+  }
+  const after = await lstat(path).catch(() => null)
+  if (!after || after.ino !== before.ino || after.dev !== before.dev) return null
+  if (!isRecord(parsed) || parsed.schema_version !== 1 || parsed.kind !== 'watch_binding') return null
+  if (typeof parsed.active !== 'boolean' || typeof parsed.app_id !== 'string' || !APP_ID_RE.test(parsed.app_id)) return null
+  if (typeof parsed.paired !== 'boolean' || (parsed.pairing_epoch !== null && typeof parsed.pairing_epoch !== 'string')) return null
+  if (parsed.watch_text_mode !== 'full' && parsed.watch_text_mode !== 'metadata_only') return null
+  return {
+    schema_version: 1,
+    kind: 'watch_binding',
+    active: parsed.active,
+    app_id: parsed.app_id,
+    paired: parsed.paired,
+    pairing_epoch: parsed.pairing_epoch as string | null,
+    watch_text_mode: parsed.watch_text_mode,
+    updated_at_ms: typeof parsed.updated_at_ms === 'number' ? parsed.updated_at_ms : 0
+  }
+}
+
+/** Whether a watch configuration has an identity it can publish (a valid App ID). */
+export function watchIdentityValid(config: Pick<WatchConfig, 'appId'>): boolean {
+  return APP_ID_RE.test(config.appId)
+}
+
+/** Revocation retry backoff: 1 s, 2 s, 4 s ... capped at 60 s, until the write lands. */
+const REVOKE_RETRY_MAX_MS = 60_000
+
 // ---------------------------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------------------------
@@ -892,6 +932,7 @@ export class OwnerMentionWatch {
   /** UTF-8 bytes retained by pending AND in-flight batches. */
   private retainedBytes = 0
   private compactTimer: unknown = null
+  private revokeTimer: unknown = null
   private disposed = false
   private readonly status: WatchStatus
   private readonly running = new Set<Promise<void>>()
@@ -984,6 +1025,13 @@ export class OwnerMentionWatch {
 
   /** Validates and prepares the tree, removes this producer's own debris, publishes the binding. */
   async startMaintenance(): Promise<number> {
+    if (this.configError && this.watchSet.size > 0 && !this.disposed) {
+      // No valid identity of its own (e.g. App ID cleared while chats stay watched): the
+      // descriptor a valid predecessor (or an earlier run) left active on this root is revoked.
+      this.deactivateStale()
+      await this.bindingChain
+      return 0
+    }
     if (!this.enabled) return 0
     try {
       const paths = await this.preparedPaths()
@@ -1023,22 +1071,70 @@ export class OwnerMentionWatch {
     if (key === this.lastBindingKey) return
     this.lastBindingKey = key
     this.bindingChain = this.bindingChain
-      .then(async () => {
-        // A revocation also reaches a root this instance never prepared (an earlier run may have
-        // left an active descriptor there); the same physical-root checks apply before any write.
-        const paths = this.prepared && (await pathsIntact(this.prepared)) ? this.prepared : await this.preparedPaths()
-        if (!(await pathsIntact(paths))) throw new WatchPathError('root_changed')
-        await writeBindingDescriptor(paths.root, d)
-      })
+      .then(() => this.writeDescriptor(d))
       .catch((err: unknown) => {
         this.lastBindingKey = ''
         this.fail(err)
       })
   }
 
+  /** One descriptor write under the physical-root checks (also for a root never prepared before). */
+  private async writeDescriptor(d: WatchBindingDescriptor): Promise<void> {
+    const paths = this.prepared && (await pathsIntact(this.prepared)) ? this.prepared : await this.preparedPaths()
+    if (!(await pathsIntact(paths))) throw new WatchPathError('root_changed')
+    await writeBindingDescriptor(paths.root, d)
+  }
+
   /**
-   * Stops the instance. `revoke` additionally publishes an inactive binding, so the Broker holds
-   * this instance's work (used when the watch is switched off).
+   * Revocation is never swallowed: an inactive descriptor for this instance's (last valid)
+   * identity is retried with backoff until it lands. `bindingSettled()` resolves only then, so a
+   * successor publishes nothing until its predecessor's root is deactivated.
+   */
+  private revoke(): void {
+    if (this.configError) return // no identity was ever published by this instance
+    const d = this.bindingDescriptor(false)
+    this.lastBindingKey = JSON.stringify({ ...d, updated_at_ms: 0 })
+    this.status.revocationPending = true
+    this.bindingChain = this.bindingChain.then(
+      () =>
+        new Promise<void>((resolve) => {
+          let attempt = 0
+          const tryOnce = (): void => {
+            this.revokeTimer = null
+            this.writeDescriptor({ ...d, updated_at_ms: this.clock.now() }).then(
+              () => {
+                delete this.status.revocationPending
+                this.onStatusChanged?.()
+                resolve()
+              },
+              (err: unknown) => {
+                this.fail(err)
+                attempt++
+                const wait = Math.min(REVOKE_RETRY_MAX_MS, 1_000 * 2 ** Math.min(attempt - 1, 6))
+                this.revokeTimer = this.clock.setTimeout(tryOnce, wait)
+              }
+            )
+          }
+          tryOnce()
+        })
+    )
+  }
+
+  /** Deactivates the descriptor left on this root by the last valid identity (if still active). */
+  private deactivateStale(): void {
+    this.bindingChain = this.bindingChain
+      .then(async () => {
+        const paths = await this.preparedPaths()
+        const existing = await readBindingDescriptor(paths.root)
+        if (!existing || !existing.active) return
+        await this.writeDescriptor({ ...existing, active: false, updated_at_ms: this.clock.now() })
+      })
+      .catch((err: unknown) => this.fail(err))
+  }
+
+  /**
+   * Stops the instance. `revoke` additionally publishes an inactive binding (retried until it
+   * lands), so the Broker holds this instance's work (switch-off, root move, invalid successor).
    */
   dispose(options: { revoke?: boolean } = {}): void {
     if (this.disposed) return
@@ -1049,7 +1145,7 @@ export class OwnerMentionWatch {
     if (this.compactTimer !== null) this.clock.clearTimeout(this.compactTimer)
     this.compactTimer = null
     this.status.enabled = false
-    if (options.revoke) this.syncBinding({ active: false })
+    if (options.revoke) this.revoke()
   }
 
   /**
