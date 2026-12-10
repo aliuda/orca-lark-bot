@@ -813,7 +813,7 @@ function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode 
             <Text size="xs" muted>
               提示词很短：群聊、话题和按钮的完整规则在插件目录的 docs/bot-bridge-protocol.md，Bot 遇到时按需读取
               {setupInfo.pluginDir ? '。' : '（命令里的 <PLUGIN_DIR> 同样要换成插件目录）。'}
-              --runs-in new 每个请求开一个新会话；想让请求都进 Bot 的主聊天（Home Chat）接着聊，改成 --runs-in chat。
+              {'--runs-in new 每次运行新开一个会话（不记得上一轮，但仍在同一个 Bot 的目录里、用它的记忆和工具）；--runs-in chat 接着 Bot 的主聊天（Home Chat）运行；--runs-in chat:<CHAT_ID> 接着指定聊天运行，见下面的按群自动化。'}
             </Text>
             <Text size="xs" muted>
               然后在 Orca 里打开这条自动化的卡片，点 Copy URL，粘贴到这里。Orca 没有命令能打印这个 URL，只能手动复制。

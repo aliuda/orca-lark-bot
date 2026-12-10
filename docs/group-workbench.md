@@ -88,11 +88,11 @@
    ```sh
    orca automations create \
      --bot <BotName> \
-     --name "Feishu Bot Bridge (<群名>)" \
+     --name 'Feishu Bot Bridge (<群名>)' \
      --runs-in 'chat:<CHAT_ID>' \
      --results-to none \
-     --on "webhook.call subject-from=body.conversation_key pick=body.request_id,body.conversation_key,body.chat_type,body.chat_name,body.text,body.thread_id,body.target_bot,body.thread_bound,body.thread_link,body.source,body.action,body.option_labels" \
-     --prompt "<README 第 3 节 Step 2 里按群自动化的那段提示词>"
+     --on 'webhook.call subject-from=body.conversation_key pick=body.request_id,body.conversation_key,body.chat_type,body.chat_name,body.text,body.thread_id,body.target_bot,body.thread_bound,body.thread_link,body.source,body.action,body.option_labels' \
+     --prompt '<README 第 3 节 Step 2 里按群自动化的那段提示词>'
    ```
 
    `pick=` 最多 12 个路径，这一行已经是 12 个，不要再加；其余字段（`question_id`、`message_id` 等）在每次运行附带的完整请求体文件里。
@@ -121,7 +121,7 @@
 
 ```sh
 orca automations list
-orca automations edit <id> --prompt "<README 第 3 节 Step 2 里对应的那段提示词>"
+orca automations edit <id> --prompt '<README 第 3 节 Step 2 里对应的那段提示词>'
 ```
 
 `<id>` 是 `orca automations list` 里这条自动化的 id。按群自动化用按群那段（把 `<群名>` 换成群名），默认自动化用默认那段；触发条件和 Webhook URL 不变。换成短提示词以后，规则跟着插件里的协议文档更新；只要插件目录不变（面板「接入向导」里显示），以后升级不用再改提示词。
