@@ -194,7 +194,7 @@ export interface BridgeRequestRecord {
   repliedInThread?: boolean
   reactionId?: string
   /** Present when a group request is answered privately in the Owner DM (`groupReplyMode: owner-dm`). */
-  ownerDm?: { chatId?: string; openId: string }
+  ownerDm?: { chatId?: string; openId: string; pairingRevision?: string }
   progressHistory: ProgressEntry[]
   finalAnswer?: string
   errorMessage?: string
@@ -242,6 +242,22 @@ export interface ConversationBinding {
   lastRequestId: string
   lastMessageId: string
   createdAt: number
+  updatedAt: number
+}
+
+/** A private return address with an independent group or thread read scope. */
+export interface ReplyHandleBinding {
+  conversationKey: string
+  visibility: 'owner-dm'
+  sourceChatId: string
+  sourceChatName?: string
+  sourceThreadId?: string
+  ownerOpenId: string
+  ownerDmChatId?: string
+  /** Opaque revision of the paired Owner and configured Feishu app. */
+  pairingRevision: string
+  targetBot: string
+  lastMessageId: string
   updatedAt: number
 }
 
@@ -322,7 +338,8 @@ export interface QuestionRecord {
   questionId: string
   conversationKey: string
   tenantAppScope: string
-  chatId: string
+  /** Unavailable for a private card sent via open_id; the callback is still bound to its message. */
+  chatId?: string
   chatType: FeishuChatType
   /** The card message; a button press is only accepted from this message. */
   messageId: string
@@ -376,6 +393,8 @@ export interface OwnerPairingState {
   ownerOpenId?: string
   ownerDmChatId?: string
   pairedAt?: number
+  /** Distinguishes separate pairings even when the account and timestamp match. */
+  pairingId?: string
   pendingCode?: PendingPairingCode
   /**
    * open_id of the person who confirmed one-click app creation. It is NOT an Owner: it only

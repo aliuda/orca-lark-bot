@@ -11,7 +11,7 @@
   - 按钮请求（`source=card_action`）按 `action` 处理，见第 9 节。
 - **字段。** `pick=` 只取了 12 个字段；没列出的（`question_id`、`message_id`、`sender_name`、`received_at`）在本次运行附带的完整请求体文件里。
 - **每个 request_id 都要收尾。** 同一会话的几条消息可能并进同一轮（按 `conversation_key` 合并的自动化），每个 `request_id` 都要各自用 `lark_bridge_complete` 或 `lark_bridge_fail` 收尾，否则会超时。
-- **记住 conversation_key。** 把 `conversation_key` 记在本会话里，供后续轮次和异步推送使用。
+- **记住 conversation_key。** 原样保存 webhook 里的不透明 `conversation_key`，供后续轮次和异步推送使用。
 - **飞书只看得到工具发出的内容。** 本轮的普通回复（最终消息）飞书看不到，只留在 Orca 聊天里；要让主人看到的内容都用 `lark_bridge_*` 工具发出去，处理完在 Orca 里写一行结论即可。
 - **不泄露。** 不要在飞书里贴密钥、token、口令、配对码、Webhook URL 或机器细节。
 
@@ -25,13 +25,15 @@
 
 ## 4. 群聊（chat_type=group）：先确认回复去向
 
-负载中的 `conversation_key` 指向来源群聊或话题。无法确认当前群聊回复方式时，在响应窗口内用 `lark_bridge_complete` 或 `lark_bridge_fail` 收尾，由插件按该请求的回复方式投递。需要继续跟进时，把事项和结果留在 Orca。
+插件在收到请求时确定回复去向。无法确认当前群聊回复方式时，在响应窗口内用 `lark_bridge_complete` 或 `lark_bridge_fail` 收尾，由插件按该请求的回复方式投递。
 
 ### 私密回复（groupReplyMode=owner-dm）
 
-- 来自群聊或话题的消息，进度、失败和结果（包括超时后收到的迟到结果）都私信给 Owner。请在响应窗口内用 `lark_bridge_complete(request_id, answer)` 交付完整结果。`lark_bridge_report_progress` 不延长响应窗口。
-- 来不及完成时，在响应窗口内调用 `lark_bridge_fail(request_id, error)`，说明结果会留在 Orca，勿对来源群聊或话题的 `conversation_key` 调用 `lark_bridge_notify`。
-- `lark_bridge_open_thread` 和面向群聊或话题的 `lark_bridge_notify`、`lark_bridge_ask`、`lark_bridge_item_card` 都返回 `forbidden`。已有配对 Owner 私聊的 `conversation_key` 时，可以显式用该私聊 key 调用 `lark_bridge_notify` 或 `lark_bridge_ask`。
+- 插件签发私密回复句柄（Reply Handle），通过现有的 `conversation_key` 传给 Bot。`priv_` 前缀标记私密回复，调用工具时原样传入整个 key。同一配对、同一 Bot、同一来源群或话题的句柄保持稳定，现有自动化的 `subject-from` 和 `pick=` 可直接使用。
+- 来自群聊或话题的消息，进度、失败和结果（包括超时后收到的迟到结果）都私信给 Owner。用 `lark_bridge_complete(request_id, answer)` 收尾，失败时用 `lark_bridge_fail(request_id, error)`。`lark_bridge_report_progress` 不延长响应窗口。
+- 用负载里的句柄调用 `lark_bridge_notify` 或 `lark_bridge_ask`，推送和决策卡都发到 Owner 私聊。Owner 点选后，新的 `card_action` 请求带同一个句柄，进度和结果继续私发。即使后来切换到 `in-place`，已签发的句柄仍只向 Owner 私聊投递。
+- `lark_bridge_chat_history` 用该句柄读来源群或话题的历史，要求 Owner 的配对仍有效且来源群仍在白名单内。撤销配对、重新配对或更换飞书应用都会拒绝使用旧句柄。
+- `lark_bridge_open_thread` 和 `lark_bridge_item_card` 仅用于公开话题，对私密请求或句柄返回 `forbidden`。`owner-dm` 模式下，用此前保存的公开群或话题 key 进行主动推送、发决策卡或更新事项卡也返回 `forbidden`。
 
 ### 群内回复（groupReplyMode=in-place）
 
@@ -58,11 +60,11 @@
 
 ## 8. 决策卡（lark_bridge_ask）
 
-要主人拍板时两边同时问：`lark_bridge_ask(conversation_key, question, options, recommended_index, multi)` 发到话题（`options` 为 `[{ label, detail? }]`），同时 orca bot item set --status needs-you 带同样的问题和选项。主人的回答以按钮请求回来（见第 9 节），也可能直接在话题里打字回答（按第 6 节处理）。
+公开话题里要主人拍板时两边同时问：`lark_bridge_ask(conversation_key, question, options, recommended_index, multi)` 发到话题（`options` 为 `[{ label, detail? }]`），同时 orca bot item set --status needs-you 带同样的问题和选项。主人的回答以按钮请求回来（见第 9 节），也可能直接在话题里打字回答（按第 6 节处理）。私密回复按第 4 节发决策卡。
 
 ## 9. 按钮（source=card_action）
 
-`source=card_action` 表示主人点了按钮。负载总带 `action`，`text` 是 `[按钮] 选择：<选项>`（多选用「、」连接）或 `[按钮] 完成` / `[按钮] 取消` / `[按钮] 暂缓` / `[按钮] 重开`；只有 `action=answer` 还带 `option_labels`（主人选的选项）和 `question_id`（决策卡 id，在请求体文件里）。先按第 5 节找回事项，再：
+`source=card_action` 表示主人点了按钮。负载总带 `action`，`text` 是 `[按钮] 选择：<选项>`（多选用「、」连接）或 `[按钮] 完成` / `[按钮] 取消` / `[按钮] 暂缓` / `[按钮] 重开`；只有 `action=answer` 还带 `option_labels`（主人选的选项）和 `question_id`（决策卡 id，在请求体文件里）。私密决策卡按第 4 节处理选择并收尾。公开话题中的按钮先按第 5 节找回事项，再执行对应操作。
 
 | action | 含义 | Orca 里做什么 |
 | --- | --- | --- |
@@ -77,7 +79,7 @@
 ## 10. 异步结果与 Orca 一侧的变化
 
 - 私聊结果在本轮结束之后才出来时，先用 `lark_bridge_complete` 回一句已开工，拿到结果后再用 `lark_bridge_notify(conversation_key, 结果 Markdown)` 推送。
-- 群聊请求按第 4 节处理。确认是 `in-place` 且结果应公开时，也可先回已开工，之后使用群聊的 `conversation_key` 显式向群内推送，使用话题的 key 则发到话题里。`lark_bridge_notify` 不需要 `request_id`。
+- 群聊请求按第 4 节处理。私密回复可先回已开工，之后用同一个私密句柄推送结果。确认是 `in-place` 且结果应公开时，用该请求的公开群或话题 key 推送。`lark_bridge_notify` 不需要 `request_id`。
 - 群内回复模式下，Orca 里事项的变化（worker 结果、主人在 Orca 里的评论和回答、状态变化）也要推到话题。从事项描述第一行取 `conversation_key`，用 `lark_bridge_notify` 推送并更新事项卡。
 
 ## 11. 按群自动化（固定在一个 Orca 聊天里）

@@ -9,7 +9,7 @@
 | ![Lark Bot Bridge status and owner pairing](docs/screenshot-status.png) | ![Lark Bot Bridge settings and recent requests](docs/screenshot-settings-requests.png) |
 
 - **确定性双向通信**：入站经 `webhook.call`（`subject-from=body.request_id`）唤醒本机 Orca Bot（内置网络异常/超时/429/5xx 指数退避自动重试与底层原因透出），Bot 通过零依赖本地 Stdio MCP（`scripts/mcp-bridge.mjs`）凭不透明 `request_id` 回传阶段进度与最终结果，并发乱序零串台，Bot 零接触飞书密钥与会话 ID。
-- **Orca → 飞书主动推送**：Bot 可随时凭不透明 `conversation_key` 调用 `lark_bridge_notify` 往原飞书会话发新消息（请求已关闭、超时或插件重启后均可用），适合 worker 长任务、定时任务、自动化的异步结果回推；请求超时后 Bot 才回传的 complete/fail 也会以新消息送达原会话，不再丢弃。
+- **Orca → 飞书主动推送**：Bot 可凭 webhook 中的 `conversation_key` 调用 `lark_bridge_notify` 异步推送结果。群聊使用 `owner-dm` 时，插件签发的私密回复句柄把推送送到 Owner 私聊。请求超时后回传的 complete/fail 也会按该请求的回复去向以新消息送达。
 - **群聊事项（话题即事项侧边栏）**：白名单群里 Owner `@机器人 <需求>`，插件只加一个「处理中」表情，由 Bot 像在 Orca 聊天里一样判断：快答直接回在群里；要跟进的建成 Orca 事项，Bot 在原消息下开话题（`lark_bridge_open_thread`），话题首条是可原地更新的**事项卡**（完成 / 暂缓 / 取消按钮），决策点发**决策卡**（`lark_bridge_ask`，推荐项、多选），Owner 在话题里直接回复（不用 @）就是事项评论，按钮点击经长连接卡片回调回到 Bot。详见第 4 节。
 - **`/<BotName>` 路径式多 Bot 路由 + 按群路由**：白名单群里 `@机器人 <需求>` 交给默认 `targetBot`，`@机器人 /<BotName> <需求>` 精准触发对应 Orca Bot（大小写不敏感，无硬编码指令）；`allowedChatIds` 每行可写 `oc_xxx = <webhook>`，让每个群固定进自己的 Orca 聊天。私聊默认直通 `targetBot`，亦支持 `/<BotName> <需求>` 按需路由到 `botRoutes` 中的其他 Bot。
 - **跨会话上下文**：转发给机器人的**合并转发聊天记录**会递归展开为按时间排序的文字记录；**引用回复**（`parent_id`）会自动附带被引用消息（被引用的是合并转发时同样展开）。图片 / 文件 / 卡片 / 富文本均转为可读描述；发言人显示为 `Owner`（已认主的你）、`Bot`（本机器人）、群成员的飞书名字（读不到时 `User N`），不向 Bot 泄露 open_id / app_id。
@@ -150,11 +150,11 @@ orca automations create \
 | `lark_bridge_report_progress` | `request_id`, `text`, `stage?` | 私聊（及 owner-dm 模式）更新进度卡。群聊在 Bot 选定回复方式之前**不在群里发任何东西**（进度只记在面板）；话题打开后，进度发到话题里的一张进度卡并原地更新 |
 | `lark_bridge_complete` | `request_id`, `answer`, `reply_mode?: "inline" \| "thread"` | 回传最终 Markdown 答复。群聊：`inline`（默认）回复原消息、留在群里不开话题；`thread` 在原消息下的话题里回答（没有话题就开一个并绑定，结果带 `conversation_key` / `thread_link`）。已在话题里的消息、已开过话题的请求，答复都回到话题。私聊忽略 `reply_mode`。若请求已超时，则以**新消息**发到原会话（结果中 `delivery: "new_message"`），仅送达一次 |
 | `lark_bridge_fail` | `request_id`, `error` | 标记失败并展示错误；超时后调用同样以新消息送达 |
-| `lark_bridge_notify` | `conversation_key`, `text` | **主动推送**：不绑定 `request_id`，往 `conversation_key` 对应的飞书会话发一条新的 Markdown 卡片消息；`owner-dm` 模式仅允许推送到已配对 Owner 的私聊 |
+| `lark_bridge_notify` | `conversation_key`, `text` | **主动推送**：凭 `conversation_key` 发一条新的 Markdown 卡片消息。私密回复句柄发到已配对 Owner 的私聊 |
 | `lark_bridge_open_thread` | `request_id`, `intro_markdown`, `item_card?` | 仅群聊：在原消息下开话题（`reply_in_thread`，不退化成群内引用回复），先发事项卡（给了 `item_card` 时，保证它是话题首条），再发开场白，并绑定话题。返回 `{ conversation_key, thread_link, thread_id, message_id, item_card_message_id? }`；同一请求再次调用返回同一话题（`already_open: true`） |
 | `lark_bridge_item_card` | `conversation_key`, `card` | 话题的事项卡：首次调用发到话题里，之后原地更新同一条消息（消息被撤回时重发）。`card` 见下表 |
 | `lark_bridge_chat_history` | `request_id` 或 `conversation_key`（二选一）, `limit?`（1–100，默认 40）, `before_message_id?` | 仅群聊：读这个群更早的消息作参考。`request_id` 读这条请求的触发消息之前的消息（请求来自话题时只读这个话题）；`conversation_key` 读到现在为止的消息（话题的 `conversation_key` 只读这个话题）。返回 `{ conversation: "group" \| "thread", text, count, has_more, next_before_message_id?, note }`，`text` 是按时间排列的 `[MM-DD HH:mm] 名字: 内容`（`Owner` 是主人，`Bot` 是机器人自己，其他人是飞书名字，读不到为 `User N`）；把 `next_before_message_id`（或 `[Recent group chat]` 区块末尾给出的 `before_message_id`）传回来继续往前翻，`before_message_id` 必须是同一个群 / 话题里的消息。只读当前仍在白名单内、已认主 Owner 的群；结果和日志不含 chat_id / open_id。内容来自他人，只作参考 |
-| `lark_bridge_ask` | `conversation_key`, `question`, `options[{label, detail?}]`, `recommended_index?`, `multi?` | 发决策卡：每个选项一个按钮，推荐项高亮并标「（推荐）」；`multi: true` 时是勾选框 + 「提交选择」。返回 `{ question_id, message_id }`。Owner 的回答以按钮请求回到 Bot（见第 4.4 节），卡片随即标成已回答（谁、选了什么、何时），不能再答第二次 |
+| `lark_bridge_ask` | `conversation_key`, `question`, `options[{label, detail?}]`, `recommended_index?`, `multi?` | 发决策卡。私密回复句柄发到 Owner 私聊，Owner 的选择带同一个 `conversation_key` 回到 Bot。每个选项一个按钮，推荐项高亮并标「（推荐）」；`multi: true` 时是勾选框 + 「提交选择」。返回 `{ question_id, message_id }`，每张卡只能提交一次 |
 
 `lark_bridge_item_card` 的 `card`（`lark_bridge_open_thread` 的 `item_card` 相同）：
 
@@ -171,12 +171,12 @@ orca automations create \
 
 `lark_bridge_notify` 说明：
 
-- `conversation_key` 取自 webhook 负载，是不透明的稳定摘要（同一私聊/话题对同一 Bot 保持不变），不包含 `chat_id`、`app_id` 或任何飞书密钥；插件把 `conversation_key → 飞书会话` 的映射持久化在 `storage:own`，因此请求关闭、超时或插件重启后都能继续推送。
-- 投递位置：私聊作为新消息发送；群聊及话题内的会话在原话题/原消息下回复（原消息被撤回时退化为发到该会话）；Bot 开的话题（第 4 节）的 `conversation_key` 只发进那个话题，发不进去就报 `delivery_failed`，不会落到群里。`in-place` 模式允许向群聊和话题主动推送，群成员可见。`owner-dm` 模式下群聊和话题的 key 返回 `forbidden`，群聊请求的迟到结果仍私信给 Owner（附「回到来源群聊」跳转）。
-- 安全边界：每次发送前重新校验——只允许已认主 Owner 的私聊，以及**当前仍在** `allowedChatIds` 中的白名单群；未知或已失效的 `conversation_key`、群被移出白名单、Owner 被核销/换绑、或切换了飞书应用后都会明确报错拒绝（`not_found` / `forbidden`），错误信息与日志不回显 `chat_id`。
+- 原样使用 webhook 负载里的 `conversation_key`。插件在 `storage:own` 保存有数量上限的映射，支持请求关闭、超时或插件重启后的推送。同一个 Owner 配对下，同一 Bot 收到同一来源群或话题的私密请求时，句柄保持稳定，兼容现有的 `subject-from=body.conversation_key`。
+- 私密句柄用于 `notify` 和 `ask` 时发到 Owner 私聊，即使后来切换到 `in-place`。用它调用 `lark_bridge_chat_history` 时，仍读取白名单内的来源群或话题。公开 key 在 `in-place` 下可向白名单群或话题发消息，在 `owner-dm` 下写入返回 `forbidden`。私密请求和句柄也禁用 `open_thread` 与 `item_card`。
+- 每次使用句柄时，插件校验 Owner 配对和飞书应用。撤销或重新配对后旧句柄失效。来源群被移出白名单后，历史读取会被拒绝，私密推送和决策卡仍可发给当前配对的 Owner 私聊。
 - 每次推送都会记入右侧面板「最近飞书请求」流，带 `Notify` 标记；超时后迟到送达的结果带 `Late` 标记。
 
-私聊或明确要公开推送的 `in-place` 群聊可以按下面的方式异步交付。`owner-dm` 群聊请求用 `lark_bridge_complete` 在响应窗口内交付，来不及时用 `lark_bridge_fail` 通知 Owner 结果将留在 Orca。
+私聊、`owner-dm` 私密回复和明确要公开推送的 `in-place` 群聊都可按下面的方式异步交付。沿用唤醒本轮的 webhook 提供的 `conversation_key`，已有 Bot 提示词和 `pick=` 配置可直接使用。
 
 ```text
 第 1 轮（webhook 唤醒）: lark_bridge_complete(request_id, "已开工，完成后通知你")  → 记下 conversation_key，派发 worker
@@ -238,7 +238,7 @@ Reviewer=https://<webhook-url-for-reviewer>
 | `allowGroupPrefixWithoutMention` | `false` | 开启后，白名单群内**仅已配对 Owner** 可直接发送 `/<BotName> <需求>`（如 `/Rotta 看下构建`、`/ayuta 修一下 flaky test`）触发，无需 `@机器人`。需 `im:message.group_msg` 权限；其他成员未 @ 的消息静默忽略。 |
 | `groupRecentContextMessages` | `40` | 群聊请求附上触发消息之前最近多少条群聊（`[Recent group chat]`，见「最近群聊上下文」），`0` 关闭，最多 `100`。需 `im:message.group_msg`；发言人显示名字需 `im:chat:readonly`。 |
 | `groupRecentContextOverrides` | 空 | 按群覆盖上面的条数，每行 `oc_xxx = 条数`（`0` 表示这个群关闭），`#` 开头为注释。 |
-| `groupReplyMode` | `in-place` | `in-place`：群聊请求只加「处理中」表情，由 Bot 选群内快答或开话题（第 4 节）。`owner-dm`：群聊触发的请求不在群内加表情或发卡片，进度 / 结果 / 失败 / 超时卡片全部发到 Owner 与机器人的私聊（优先 `ownerDmChatId`，缺失或失败时改用 Owner `open_id`），卡片附「回到来源群聊」按钮（`https://applink.feishu.cn/client/chat/open?openChatId=<chat_id>`，Lark 为 `applink.larksuite.com`）；这种模式下 `reply_mode` 被忽略；`lark_bridge_open_thread` 以及面向群聊和话题的 `lark_bridge_notify` / `lark_bridge_ask` / `lark_bridge_item_card` 返回 `forbidden`。私聊请求不受影响。 |
+| `groupReplyMode` | `in-place` | `in-place`：群聊请求只加「处理中」表情，由 Bot 选群内快答或开话题（第 4 节）。`owner-dm`：进度、结果和失败都发给 Owner 私聊，卡片标明来源并可跳回群聊。Webhook 中的 `conversation_key` 是私密回复句柄，`notify` 和 `ask` 也发给 Owner 私聊。私密请求禁用开话题与事项卡，写入公开群或话题会返回 `forbidden`。 |
 
 ### 飞书原生斜杠指令（可选）
 
@@ -301,7 +301,7 @@ webhook 负载字段一览（推荐自动化的 `pick=` 只取其中 12 个，�
 | 字段 | 说明 |
 | --- | --- |
 | `request_id` | 本次请求的不透明 id（回调工具都用它）。按 `conversation_key` 合并的自动化里，一轮可能收到几条请求，每个 `request_id` 都要各自 complete / fail |
-| `conversation_key` | 不透明会话 id（私聊 / 群消息 / 话题），可长期保存给 `lark_bridge_notify` / `lark_bridge_item_card` / `lark_bridge_ask` 用 |
+| `conversation_key` | 不透明会话 key。对 `owner-dm` 群聊请求，插件签发私密回复句柄，用于向 Owner 私聊投递和读取来源群或话题的历史 |
 | `chat_type` | `p2p` / `group` |
 | `chat_name` | 群名或 `私聊` |
 | `message_id` / `thread_id` | 触发消息（按钮请求为卡片消息）及其所在话题 |
