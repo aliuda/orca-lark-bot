@@ -276,6 +276,8 @@ export interface ItemCardState {
   pendingAction?: { action: ItemAction; at: number; requestId?: string; stage?: CardReceiptStage }
   /** A press the Bot never got or did not finish (dispatch failed / request failed or timed out). */
   actionIssue?: CardActionIssue
+  /** The last receipt PATCH of this card did not go through; retried on reconnect. */
+  receiptPatchPending?: boolean
 }
 
 /** Honest button receipt: the press is being handed to the Bot, or the Bot has it. */
@@ -345,6 +347,8 @@ export interface QuestionRecord {
   }
   /** Last press whose hand-off to the Bot failed; the card is reopened with a red note. */
   dispatchIssue?: CardActionIssue
+  /** The last receipt PATCH of this card did not go through; retried on reconnect. */
+  receiptPatchPending?: boolean
   createdAt: number
   updatedAt: number
 }

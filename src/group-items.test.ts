@@ -95,6 +95,7 @@ async function setup(options: {
   owner?: OwnerPairingState
   transport?: MockLarkTransport
   host?: ReturnType<typeof mockHost>
+  receiptPatchDelayMs?: number
 } = {}) {
   let fakeNow = NOW
   const transport = options.transport ?? new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
@@ -115,7 +116,7 @@ async function setup(options: {
     createDispatcher: () => dispatcher,
     startCallbackServer: false,
     now: () => fakeNow,
-    receiptPatchDelayMs: 0
+    receiptPatchDelayMs: options.receiptPatchDelayMs ?? 0
   })
   const host =
     options.host ??
@@ -1551,4 +1552,97 @@ test('T0.2: a Bot answer during the hand-off never PATCHes ahead of the ACK; the
   const patches = transport.cardPatches.filter((p) => p.messageId === asked.message_id)
   assert.equal(patches.length, 1)
   assert.equal((patches[0].card as CardJson).header?.title.content, '已决定：发 · Rotta 已处理')
+})
+
+/** Polls (bounded) until `check` holds. */
+async function until(check: () => boolean, what: string): Promise<void> {
+  for (let i = 0; i < 200 && !check(); i++) await new Promise((r) => setTimeout(r, 1))
+  assert.ok(check(), what)
+}
+
+test('T0.2 R1: dispose() cancels the receipt delay; a stopped engine never PATCHes or writes the receipt', async () => {
+  const ctx = await setup({ receiptPatchDelayMs: 60_000 })
+  const { key } = await openThread(ctx, 'om_root')
+  const { transport, engine, controller } = ctx
+  const asked = await engine.handleBotAsk({ conversationKey: key, args: { question: '发吗？', options: ['发', '不发'] } })
+  const accepted = await engine.acceptCardAction(
+    action({ messageId: asked.message_id, value: { lbb: 1, kind: 'ask', q: asked.question_id, i: 0 } })
+  )
+  await until(() => ctx.dispatched.at(-1)?.payload.source === 'card_action', 'the press is dispatched')
+  const started = Date.now()
+  engine.dispose()
+  await accepted.completion
+  assert.ok(Date.now() - started < 1000, 'the 60 s receipt delay was cancelled, not waited out')
+  assert.equal(transport.cardPatches.some((p) => p.messageId === asked.message_id), false)
+  assert.equal(controller.store.getQuestion(asked.question_id!)?.answered?.stage, 'submitting')
+})
+
+test('T0.2 R1: startup recovers presses left submitting by a restart (decision card handed over, lost item press reopened)', async () => {
+  const first = await setup({ receiptPatchDelayMs: 60_000 })
+  const { key } = await openThread(first, 'om_root', { title: '迁移', status: 'in_progress' })
+  const asked = await first.engine.handleBotAsk({ conversationKey: key, args: { question: '发吗？', options: ['发', '不发'] } })
+  const pressed = await first.engine.acceptCardAction(
+    action({ messageId: asked.message_id, value: { lbb: 1, kind: 'ask', q: asked.question_id, i: 0 } })
+  )
+  await until(() => first.controller.store.getRequest(first.dispatched.at(-1)!.payload.request_id)?.status === 'dispatched', 'press dispatched')
+  // An item press whose hand-off failed, with its completion lost to the restart.
+  const itemMessageId = first.controller.store.getThread(key)!.itemCard!.messageId
+  first.webhook.down = true
+  const itemPress = await first.engine.acceptCardAction(action({ messageId: itemMessageId, value: { lbb: 1, kind: 'item', action: 'done' } }))
+  await until(() => first.controller.store.getRequest(first.dispatched.at(-1)!.payload.request_id)?.outcome === 'failed', 'item dispatch failed')
+  await main.deactivate()
+  await Promise.all([pressed.completion, itemPress.completion])
+  assert.equal(first.controller.store.getQuestion(asked.question_id!)?.answered?.stage, 'submitting')
+  assert.equal(first.controller.store.getThread(key)?.itemCard?.pendingAction?.stage, 'submitting')
+
+  const transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+  const second = await setup({ host: first.host, transport })
+  assert.equal(second.controller.store.getQuestion(asked.question_id!)?.answered?.stage, 'dispatched')
+  const card = second.controller.store.getThread(key)?.itemCard
+  assert.equal(card?.pendingAction, undefined)
+  assert.equal(card?.actionIssue?.kind, 'dispatch_failed')
+  await until(() => transport.cardPatches.some((p) => p.messageId === asked.message_id), 'decision card PATCHed after the restart')
+  assert.match(JSON.stringify(lastPatch(transport, asked.message_id!)), /已交给 Rotta：发/)
+  await until(() => transport.cardPatches.some((p) => p.messageId === itemMessageId), 'item card PATCHed after the restart')
+  assert.match(JSON.stringify(lastPatch(transport, itemMessageId)), /没能交给 Rotta/)
+})
+
+test('T0.2 R1: a reopen PATCH that failed is retried on reconnect, so the buttons do not stay disabled', async () => {
+  const ctx = await setup()
+  const { key } = await openThread(ctx, 'om_root')
+  const { transport, engine, controller } = ctx
+  const asked = await engine.handleBotAsk({ conversationKey: key, args: { question: '发吗？', options: ['发', '不发'] } })
+  ctx.webhook.down = true
+  transport.failPatchForMessageIds.add(asked.message_id!)
+  transport.simulateStatus('error', 'WebSocket connection closed')
+  await transport.simulateCardAction(action({ messageId: asked.message_id, value: { lbb: 1, kind: 'ask', q: asked.question_id, i: 0 } }))
+  const q = controller.store.getQuestion(asked.question_id!)
+  assert.equal(q?.answered, undefined)
+  assert.equal(q?.receiptPatchPending, true)
+  assert.equal(transport.cardPatches.some((p) => p.messageId === asked.message_id), false)
+
+  transport.failPatchForMessageIds.clear()
+  transport.simulateStatus('connected')
+  await until(() => transport.cardPatches.some((p) => p.messageId === asked.message_id), 'reopen PATCH retried')
+  const reopened = lastPatch(transport, asked.message_id!)
+  assert.deepEqual(buttonNodes(reopened).map((b) => b.disabled), [undefined, undefined])
+  assert.match(JSON.stringify(reopened), /没能交给 Rotta/)
+  await until(() => controller.store.getQuestion(asked.question_id!)?.receiptPatchPending === undefined, 'flag cleared')
+})
+
+test('T0.2 R1: a late failure after a timeout turns the item timeout note into a failure note', async () => {
+  const ctx = await setup()
+  const { key } = await openThread(ctx, 'om_root', { title: '迁移', status: 'in_progress' })
+  const { transport, engine, controller, dispatched } = ctx
+  const itemMessageId = controller.store.getThread(key)!.itemCard!.messageId
+  await transport.simulateCardAction(action({ messageId: itemMessageId, value: { lbb: 1, kind: 'item', action: 'done' } }))
+  const requestId = dispatched.at(-1)!.payload.request_id
+  ctx.advance(61_000)
+  await engine.sweepTimeouts()
+  assert.equal(controller.store.getThread(key)?.itemCard?.actionIssue?.kind, 'timeout')
+  await engine.handleBotFail({ requestId, error: '对账失败' })
+  const card = controller.store.getThread(key)?.itemCard
+  assert.equal(card?.pendingAction, undefined)
+  assert.equal(card?.actionIssue?.kind, 'failed')
+  assert.match(JSON.stringify(lastPatch(transport, itemMessageId)), /「完成」没处理成：Rotta 报告失败（对账失败）/)
 })

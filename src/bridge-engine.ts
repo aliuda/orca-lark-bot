@@ -73,6 +73,7 @@ import {
   type BridgeRequestRecord,
   type BridgeSettings,
   type BridgeSnapshot,
+  type CardActionIssue,
   type ConnectionSnapshot,
   type ConversationBinding,
   type FeishuSignals,
@@ -320,6 +321,8 @@ export class BridgeEngine {
   private readonly receiptPatchDelayMs: number
   /** Button requests whose press completion (Beat 2) is still running in this process. */
   private readonly receiptsInFlight = new Set<string>()
+  /** Pending `waitForReceiptAck` delays; `dispose()` cancels them (the completion then stops). */
+  private readonly receiptDelays = new Set<{ timer: ReturnType<typeof setTimeout>; resolve: () => void }>()
   /**
    * Per-request progress PATCH throttle: when the last progress frame went out, and the pending
    * flush of the latest coalesced frame. Cleared on every terminal transition and on dispose, so a
@@ -380,6 +383,7 @@ export class BridgeEngine {
         }
       }
     }
+    await this.recoverOrphanedReceipts()
     this.emitSnapshot()
   }
 
@@ -392,6 +396,11 @@ export class BridgeEngine {
     for (const requestId of Array.from(this.progressThrottles.keys())) {
       this.clearProgressThrottle(requestId)
     }
+    for (const delay of this.receiptDelays) {
+      clearTimeout(delay.timer)
+      delay.resolve()
+    }
+    this.receiptDelays.clear()
   }
 
   /**
@@ -1529,6 +1538,16 @@ export class BridgeEngine {
       })
       if (res?.ok) delivered.push(req.requestId)
     }
+    // Card receipts whose PATCH did not go through (e.g. a reopened decision card still showing
+    // disabled buttons): re-sent with the card's current state.
+    for (const q of this.store.listQuestions()) {
+      if (q.receiptPatchPending) await this.patchQuestionCard(q.questionId)
+    }
+    for (const t of this.store.listThreads()) {
+      if (t.itemCard?.receiptPatchPending) {
+        await this.withRequestLock(`thread:${t.conversationKey}`, () => this.patchItemCardLocked(t.conversationKey))
+      }
+    }
     if (delivered.length > 0) this.emitSnapshot()
     return delivered
   }
@@ -2033,7 +2052,8 @@ export class BridgeEngine {
       const pressedAt = Date.now()
       this.receiptsInFlight.add(requestId)
       const completion = this.dispatchCardRequest(prepared, route).then(async (result) => {
-        await this.waitForReceiptAck(pressedAt)
+        // Stopped meanwhile: the next engine recovers this receipt from the stored records.
+        if (!(await this.waitForReceiptAck(pressedAt))) return result
         if (result.reason === 'dispatch_failed') {
           // Beat 2, failed: the Bot never got the answer. Reopen the card with the reason.
           const reason = shortReason(this.store.getRequest(requestId)?.errorMessage)
@@ -2148,7 +2168,7 @@ export class BridgeEngine {
       const pressedAt = Date.now()
       this.receiptsInFlight.add(requestId)
       const completion = this.dispatchCardRequest(prepared, route).then(async (result) => {
-        await this.waitForReceiptAck(pressedAt)
+        if (!(await this.waitForReceiptAck(pressedAt))) return result
         const req = this.store.getRequest(requestId)
         await this.updateItemReceipt(key, (card) => {
           if (card.pendingAction?.requestId !== requestId) return undefined
@@ -2174,74 +2194,179 @@ export class BridgeEngine {
     })
   }
 
-  /** Waits until at least `receiptPatchDelayMs` (real time) passed since a press was answered. */
-  private async waitForReceiptAck(pressedAt: number): Promise<void> {
+  /**
+   * Waits until at least `receiptPatchDelayMs` (real time) passed since a press was answered.
+   * False once the engine is disposed: a stopped engine never touches the card or the store again.
+   */
+  private async waitForReceiptAck(pressedAt: number): Promise<boolean> {
     const wait = this.receiptPatchDelayMs - (Date.now() - pressedAt)
-    if (wait > 0) await new Promise<void>((resolve) => setTimeout(resolve, wait))
+    if (wait > 0 && !this.disposed) {
+      await new Promise<void>((resolve) => {
+        const delay = {
+          timer: setTimeout(() => {
+            this.receiptDelays.delete(delay)
+            resolve()
+          }, wait),
+          resolve
+        }
+        this.receiptDelays.add(delay)
+      })
+    }
+    return !this.disposed
+  }
+
+  /** One receipt PATCH (tracked for the shutdown drain); false when it was not delivered. */
+  private sendReceiptPatch(messageId: string, card: Record<string, unknown>): Promise<boolean> {
+    const transport = this.getTransport()
+    if (!transport || this.disposed) return Promise.resolve(false)
+    const sent = transport.patchCard(messageId, card).then(
+      () => true,
+      (err) => {
+        this.log(`card receipt PATCH failed: ${errText(err)}`)
+        return false
+      }
+    )
+    const tracked = sent.then(() => undefined)
+    this.inFlightProgressPatches.add(tracked)
+    void tracked.finally(() => this.inFlightProgressPatches.delete(tracked))
+    return sent
   }
 
   /**
-   * Applies a receipt change to a decision card answered by `requestId` and PATCHes it. Queued per
-   * question, so the last PATCH always shows the latest state. `next` returns undefined for no change.
+   * Applies a receipt change to a decision card answered by `requestId` (`next` returns undefined
+   * for no change), then PATCHes it. The PATCH runs outside the question queue, so a tap is never
+   * answered late because of it.
    */
   private async updateQuestionReceipt(
     questionId: string,
     requestId: string,
     next: (cur: QuestionRecord) => QuestionRecord | undefined
   ): Promise<void> {
-    await this.withRequestLock(`q:${questionId}`, async () => {
+    const changed = await this.withRequestLock(`q:${questionId}`, async () => {
+      if (this.disposed) return false
       let changed = false
-      const updated = await this.store
+      await this.store
         .updateQuestion(questionId, (cur) => {
           const proposed = cur.answered?.requestId === requestId ? next(cur) : undefined
           changed = Boolean(proposed)
           return proposed ?? cur
         })
         .catch((err) => {
+          changed = false
           this.log(`decision card receipt update failed for ${questionId}: ${errText(err)}`)
-          return null
         })
-      if (!updated || !changed) return
-      await this.getTransport()
-        ?.patchCard(
-          updated.messageId,
-          buildQuestionCard({ record: updated, botName: updated.targetBot, botColor: this.botColorFor(updated.targetBot) })
-        )
-        .catch((err) => this.log(`decision card receipt PATCH failed for ${questionId}: ${errText(err)}`))
-      this.emitSnapshot()
+      return changed
+    })
+    if (!changed) return
+    this.emitSnapshot()
+    await this.patchQuestionCard(questionId)
+  }
+
+  /**
+   * PATCHes a decision card with its current state. Queued per card, so the last PATCH always shows
+   * the latest state; a PATCH that did not go through is retried on reconnect.
+   */
+  private async patchQuestionCard(questionId: string): Promise<void> {
+    await this.withRequestLock(`q-card:${questionId}`, async () => {
+      const cur = this.store.getQuestion(questionId)
+      if (!cur || this.disposed) return
+      const card = buildQuestionCard({ record: cur, botName: cur.targetBot, botColor: this.botColorFor(cur.targetBot) })
+      const ok = await this.sendReceiptPatch(cur.messageId, card)
+      if (this.disposed || ok === !cur.receiptPatchPending) return
+      await this.store
+        .updateQuestion(questionId, (q) => ({ ...q, receiptPatchPending: ok ? undefined : true }))
+        .catch((err) => this.log(`decision card receipt flag update failed for ${questionId}: ${errText(err)}`))
     })
   }
 
   /** Same as `updateQuestionReceipt` for the item card of thread `key` (queued with Bot card updates). */
   private async updateItemReceipt(key: string, next: (card: ItemCardState) => ItemCardState | undefined): Promise<void> {
     await this.withRequestLock(`thread:${key}`, async () => {
+      if (this.disposed) return
       let changed = false
-      const updated = await this.store
+      await this.store
         .updateThread(key, (cur) => {
           const proposed = cur.itemCard ? next(cur.itemCard) : undefined
           changed = Boolean(proposed)
           return proposed ? { ...cur, itemCard: proposed } : cur
         })
         .catch((err) => {
+          changed = false
           this.log(`item card receipt update failed: ${errText(err)}`)
-          return null
         })
-      const card = updated?.itemCard
-      if (!card || !changed) return
-      await this.getTransport()
-        ?.patchCard(
-          card.messageId,
-          buildItemCard({
-            spec: card.spec,
-            botName: updated.targetBot,
-            botColor: this.botColorFor(updated.targetBot),
-            pendingAction: card.pendingAction,
-            actionIssue: card.actionIssue
-          })
-        )
-        .catch((err) => this.log(`item card receipt PATCH failed: ${errText(err)}`))
+      if (!changed) return
       this.emitSnapshot()
+      await this.patchItemCardLocked(key)
     })
+  }
+
+  /** PATCHes thread `key`'s item card with its current state; must run in the `thread:<key>` queue. */
+  private async patchItemCardLocked(key: string): Promise<void> {
+    const thread = this.store.getThread(key)
+    const card = thread?.itemCard
+    if (!thread || !card || this.disposed) return
+    const ok = await this.sendReceiptPatch(
+      card.messageId,
+      buildItemCard({
+        spec: card.spec,
+        botName: thread.targetBot,
+        botColor: this.botColorFor(thread.targetBot),
+        pendingAction: card.pendingAction,
+        actionIssue: card.actionIssue
+      })
+    )
+    if (this.disposed || ok === !card.receiptPatchPending) return
+    await this.store
+      .updateThread(key, (cur) =>
+        cur.itemCard?.messageId === card.messageId
+          ? { ...cur, itemCard: { ...cur.itemCard, receiptPatchPending: ok ? undefined : true } }
+          : cur
+      )
+      .catch((err) => this.log(`item card receipt flag update failed: ${errText(err)}`))
+  }
+
+  /**
+   * After a restart: presses still `submitting` lost their hand-off completion. Settle them from
+   * their request record (handed over / settled; a hand-off that failed or left no record reopens
+   * the card). Requests never dispatched are settled by their timeout. Cards are PATCHed now, or on
+   * reconnect when offline.
+   */
+  private async recoverOrphanedReceipts(): Promise<void> {
+    const orphan = (requestId: string | undefined) => {
+      if (!requestId || this.receiptsInFlight.has(requestId)) return null
+      const req = this.store.getRequest(requestId)
+      if (req && !req.outcome && req.status === 'received') return null
+      return { requestId, req, lost: !req || (req.outcome === 'failed' && !req.dispatchedAt) }
+    }
+    const lostIssue = (o: NonNullable<ReturnType<typeof orphan>>, action?: ItemAction): CardActionIssue => ({
+      kind: 'dispatch_failed',
+      at: this.now(),
+      reason: shortReason(o.req?.errorMessage) ?? '插件重启，没能确认',
+      action,
+      requestId: o.requestId
+    })
+    for (const q of this.store.listQuestions()) {
+      if (q.answered?.stage !== 'submitting') continue
+      const o = orphan(q.answered.requestId)
+      if (!o) continue
+      await this.updateQuestionReceipt(q.questionId, o.requestId, (cur) => {
+        if (cur.answered?.stage !== 'submitting') return undefined
+        if (o.lost) return { ...cur, answered: undefined, dispatchIssue: lostIssue(o), updatedAt: this.now() }
+        return { ...cur, answered: { ...cur.answered, ...questionReceipt(o.req?.outcome, o.req?.errorMessage) }, updatedAt: this.now() }
+      })
+    }
+    for (const t of this.store.listThreads()) {
+      const pending = t.itemCard?.pendingAction
+      if (pending?.stage !== 'submitting') continue
+      const o = orphan(pending.requestId)
+      if (!o) continue
+      await this.updateItemReceipt(t.conversationKey, (card) => {
+        if (card.pendingAction?.requestId !== o.requestId || card.pendingAction.stage !== 'submitting') return undefined
+        if (o.lost) return { ...card, pendingAction: undefined, actionIssue: lostIssue(o, pending.action) }
+        if (o.req?.outcome === 'failed' || o.req?.outcome === 'timeout') return itemIssueFor(card, o.req, this.now())
+        return { ...card, pendingAction: { ...card.pendingAction, stage: 'dispatched' } }
+      })
+    }
   }
 
   /**
@@ -2270,7 +2395,11 @@ export class BridgeEngine {
         // A late answer after a timeout: the timeout note no longer applies.
         return card.actionIssue?.requestId === requestId ? { ...card, actionIssue: undefined } : undefined
       }
-      if (card.pendingAction?.requestId !== requestId) return undefined
+      if (card.pendingAction?.requestId !== requestId) {
+        // A late failure after a timeout replaces that press's timeout note, like a normal failure.
+        if (outcome !== 'failed' || card.actionIssue?.requestId !== requestId || card.actionIssue.kind !== 'timeout') return undefined
+        return { ...card, actionIssue: { ...card.actionIssue, kind: 'failed', at: this.now(), reason: shortReason(record.errorMessage) } }
+      }
       if (card.pendingAction.stage === 'submitting' && handOverRunning) return undefined
       return itemIssueFor(card, { outcome, errorMessage: record.errorMessage }, this.now())
     })
