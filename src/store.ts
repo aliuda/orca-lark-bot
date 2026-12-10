@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import {
   BoundedCollection,
   STORAGE_VALUE_BYTES,
@@ -39,8 +40,16 @@ export const STORAGE_KEYS = {
   /** Non-allowlisted groups that @-mentioned the bot (panel only). */
   discoveredGroups: 'bridge:groups:discovered:v1',
   /** Group display names read from Feishu (cache). */
-  chatNames: 'bridge:groups:names:v1'
+  chatNames: 'bridge:groups:names:v1',
+  /**
+   * Read-only watch: inbox roots whose binding descriptor may still be ACTIVE on disk. Added when
+   * an active descriptor is published, removed only once its deactivation durably succeeded, so a
+   * restart can still revoke a root the watch was switched away from while the worker was stopped.
+   */
+  watchRoots: 'bridge:watch-roots:v1'
 } as const
+
+const MAX_WATCH_ROOTS = 16
 
 export const MAX_THREAD_ENTRIES = 300
 export const MAX_QUESTION_ENTRIES = 200
@@ -366,14 +375,54 @@ export class BridgeStore {
     })
   }
 
+  /** Roots that may hold an active watch descriptor (see `STORAGE_KEYS.watchRoots`). */
+  async listWatchRoots(): Promise<string[]> {
+    return this.enqueue(async () => parseWatchRoots(await this.storage.get(STORAGE_KEYS.watchRoots)))
+  }
+
+  async addWatchRoot(root: string): Promise<void> {
+    await this.enqueue(async () => {
+      const roots = parseWatchRoots(await this.storage.get(STORAGE_KEYS.watchRoots))
+      if (roots.includes(root)) return
+      await this.storage.set(STORAGE_KEYS.watchRoots, [...roots, root].slice(-MAX_WATCH_ROOTS))
+    })
+  }
+
+  async removeWatchRoot(root: string): Promise<void> {
+    await this.enqueue(async () => {
+      const roots = parseWatchRoots(await this.storage.get(STORAGE_KEYS.watchRoots))
+      if (!roots.includes(root)) return
+      await this.storage.set(STORAGE_KEYS.watchRoots, roots.filter((r) => r !== root))
+    })
+  }
+
   async saveOwnerState(nextState: OwnerPairingState): Promise<OwnerPairingState> {
     return this.enqueue(async () => {
       await this.load()
       // Durable first: a failed write keeps memory on the previous (still persisted) owner state.
-      const next = structuredClone(nextState)
+      const next = withPairingEpoch(this.ownerState, structuredClone(nextState))
       await writeBoundedValue(this.storage, STORAGE_KEYS.owner, next)
       this.ownerState = next
       return structuredClone(next)
+    })
+  }
+
+  /**
+   * Binds the current pairing's epoch to `appId`, durably. An epoch minted for another App ID (or
+   * by no App ID: a legacy record or a fresh pairing) is replaced by a NEW epoch, so work produced
+   * under an earlier app can never share an epoch with the new one. Never called on load (loading
+   * stays write-free); the engine calls it only when the read-only @Owner watch is enabled.
+   * Returns the current epoch, if paired.
+   */
+  async ensurePairingEpoch(appId: string): Promise<string | undefined> {
+    return this.enqueue(async () => {
+      await this.load()
+      if (!this.ownerState.ownerOpenId) return undefined
+      if (this.ownerState.pairingEpoch && this.ownerState.pairingAppId === appId) return this.ownerState.pairingEpoch
+      const next: OwnerPairingState = { ...structuredClone(this.ownerState), pairingEpoch: randomUUID(), pairingAppId: appId }
+      await writeBoundedValue(this.storage, STORAGE_KEYS.owner, next)
+      this.ownerState = next
+      return next.pairingEpoch
     })
   }
 
@@ -734,4 +783,32 @@ function parseRouteVerifications(raw: unknown): RouteVerification[] {
   return Array.from(byKey.values())
     .sort((a, b) => Date.parse(b.verifiedAt) - Date.parse(a.verifiedAt))
     .slice(0, MAX_ROUTE_VERIFICATIONS)
+}
+
+/**
+ * `pairingEpoch` is owned by the store, never by the guard: it is kept while the same pairing
+ * (same Owner open_id and `pairedAt`) is rewritten, minted afresh on every pair / re-pair (a new
+ * `pairedAt`), and dropped when no Owner is paired, so an unpair-then-re-pair always rotates it.
+ */
+function withPairingEpoch(prev: OwnerPairingState, next: OwnerPairingState): OwnerPairingState {
+  if (!next.ownerOpenId) {
+    delete next.pairingEpoch
+    delete next.pairingAppId
+    return next
+  }
+  const samePairing = prev.ownerOpenId === next.ownerOpenId && prev.pairedAt === next.pairedAt
+  if (samePairing && prev.pairingEpoch) {
+    next.pairingEpoch = prev.pairingEpoch
+    if (prev.pairingAppId) next.pairingAppId = prev.pairingAppId
+    else delete next.pairingAppId
+  } else if (!samePairing || !next.pairingEpoch) {
+    // A new pairing: a new epoch, bound to an App ID only by ensurePairingEpoch.
+    next.pairingEpoch = randomUUID()
+    delete next.pairingAppId
+  }
+  return next
+}
+
+function parseWatchRoots(raw: unknown): string[] {
+  return Array.isArray(raw) ? raw.filter((r): r is string => typeof r === 'string' && r.startsWith('/')) : []
 }

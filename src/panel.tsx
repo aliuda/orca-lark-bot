@@ -980,6 +980,45 @@ function renderGroupsCard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
   )
 }
 
+/** Read-only @Owner watch (P0.1 shadow pilot): status only, settings live in Orca's plugin settings. */
+function renderWatchCard(snap: BridgeSnapshot): OrcaNode {
+  const watch = snap.watch
+  if (!watch) return null
+  const skipped = Object.entries(watch.watchSkippedCounts)
+    .filter(([, n]) => typeof n === 'number' && n > 0)
+    .map(([reason, n]) => `${reason} ${n}`)
+    .join(' · ')
+  return sectionCard(
+    'card-watch',
+    sectionHeader(
+      '@Owner 旁路（Shadow 试点，只读）',
+      <Text size="xs" muted>
+        {`监视 ${watch.watchedChats} 个群 · ${watch.textMode === 'metadata_only' ? '仅元数据（不含正文）' : '脱敏正文'} · 不回复、不通知`}
+      </Text>
+    ),
+    <Stack gap="xs">
+      {diagnosticRow('收到监视群消息', signalBadge(watch.watchSeenAt, '已收到', '还没有'))}
+      {diagnosticRow('他人 @Owner', signalBadge(watch.watchMatchedAt, '已匹配', '还没有'))}
+      {diagnosticRow(
+        '写入 Broker inbox',
+        latestOutcomeBadge(watch.watchPublishedAt, watch.watchErrorAt, `已写入 ${watch.watchPublished} 份`, '写入失败')
+      )}
+      {watch.watchError && watch.watchErrorAt && (!watch.watchPublishedAt || watch.watchErrorAt > watch.watchPublishedAt) ? (
+        <Text size="xs" muted>
+          最近错误：{watch.watchError}
+        </Text>
+      ) : null}
+      <Text size="xs" muted>
+        丢弃 {watch.watchDropped} 条{skipped ? ` · 跳过：${skipped}` : ''}
+        {watch.invalidChatIds > 0 ? ` · ${watch.invalidChatIds} 个无效群 ID 已忽略` : ''}
+      </Text>
+      <Text size="xs" muted>
+        inbox：{watch.inboxDir}
+      </Text>
+    </Stack>
+  )
+}
+
 function renderThreadsSection(snap: BridgeSnapshot): OrcaNode {
   const threads = snap.threads ?? []
   if (threads.length === 0) return null
@@ -1764,6 +1803,7 @@ function renderSettingsTab(snap: BridgeSnapshot, busy: string | null, oneClickOn
       {renderCredentialsCard(snap, busy, oneClickOnTop)}
       {renderOwnerCard(snap, busy)}
       {renderGroupsCard(snap, busy)}
+      {renderWatchCard(snap)}
     </Stack>
   )
 }

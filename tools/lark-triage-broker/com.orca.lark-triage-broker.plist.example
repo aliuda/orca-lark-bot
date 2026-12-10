@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Example user LaunchAgent for the P0.1 shadow Triage Broker.
+
+  Install (after `triage_broker.py init-shadow` and `configure-dsh`, see README.md):
+    1. Replace /Users/YOU with your home directory (LaunchAgents do not expand ~).
+    2. cp com.orca.lark-triage-broker.plist.example ~/Library/LaunchAgents/com.orca.lark-triage-broker.plist
+    3. launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.orca.lark-triage-broker.plist
+    4. launchctl kickstart -k gui/$(id -u)/com.orca.lark-triage-broker
+       The agent runs the synthetic health check itself, in ITS OWN context (launchd sets
+       XPC_SERVICE_NAME to the Label; an interactive approval never authorizes the agent).
+       Confirm with `triage_broker.py status` (health.status green, context launchagent).
+
+  Keep the Label exactly com.orca.lark-triage-broker: the Broker recognizes its launch context by it.
+  No secrets belong in this file: the DSH API key is read from the login Keychain at run time and
+  handed only to the Broker's trusted forwarder (never to the sandboxed child).
+  No EnvironmentVariables are set on purpose (the classifier child gets an allowlisted environment).
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.orca.lark-triage-broker</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-I</string>
+    <string>/Users/YOU/path/to/orca-lark-bot-plugin/tools/lark-triage-broker/triage_broker.py</string>
+    <string>--root</string>
+    <string>/Users/YOU/Library/Application Support/orca-lark-events</string>
+    <string>drain</string>
+  </array>
+
+  <!-- Wake when a producer renames a file into one of the two leaf inbox directories only. -->
+  <key>QueueDirectories</key>
+  <array>
+    <string>/Users/YOU/Library/Application Support/orca-lark-events/inbox/plugin</string>
+    <string>/Users/YOU/Library/Application Support/orca-lark-events/inbox/supervisor</string>
+  </array>
+
+  <!-- Periodic wake for held_health probes, retention and anything left admitted. -->
+  <key>StartInterval</key>
+  <integer>300</integer>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>LowPriorityIO</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>/Users/YOU/Library/Application Support/orca-lark-events/logs/launchd.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/YOU/Library/Application Support/orca-lark-events/logs/launchd.err.log</string>
+</dict>
+</plist>
