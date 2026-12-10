@@ -1228,3 +1228,51 @@ test('step 6: presses are tied to their card message and chat; a failed dispatch
   assert.ok(controller.store.getQuestion(asked.question_id!)?.answered)
   assert.equal(dispatched.at(-1)?.payload.text, '[按钮] 选择：甲')
 })
+
+test('PR-UX1: notify, thread intro and decision cards (asked and answered) carry the real Bot text_tag color', async () => {
+  // Default Bot `anna` is indigo; `Rotta` is the first botRoutes entry, so violet.
+  const ctx = await setup({
+    settings: {
+      targetBot: 'anna',
+      webhookUrl: 'https://orca.local/webhook/anna',
+      botRoutes: 'Rotta=https://orca.local/webhook/rotta\nayuta=https://orca.local/webhook/ayuta'
+    }
+  })
+  const { transport, engine } = ctx
+  const headerTagColor = (card: unknown) =>
+    ((card as { header: { text_tag_list: Array<{ text: { content: string }; color: string }> } }).header.text_tag_list)[0]
+
+  await transport.simulateIncoming(at('/Rotta 建个事项跟进', { messageId: 'om_color' }))
+  const requestId = ctx.dispatched.at(-1)!.payload.request_id
+  assert.equal(ctx.dispatched.at(-1)!.payload.target_bot, 'Rotta')
+  const opened = await engine.handleBotOpenThread({ requestId, introMarkdown: '已建事项', itemCard: { title: '迁移计费表', status: 'in progress' } })
+  assert.equal(opened.ok, true, opened.message)
+  const [itemCard, intro] = transport.cardReplies.slice(-2)
+  assert.deepEqual(headerTagColor(itemCard.card), { tag: 'text_tag', text: { tag: 'plain_text', content: 'Rotta' }, color: 'violet' })
+  assert.match(JSON.stringify(intro.card), /<text_tag color='violet'>Rotta<\/text_tag>/, 'compact thread intro')
+
+  const notify = await engine.handleBotNotify({ conversationKey: opened.conversation_key!, text: '发版完成。' })
+  assert.equal(notify.ok, true, notify.message)
+  const notifyCard = transport.cardReplies.at(-1)!.card
+  assert.equal(headerTagColor(notifyCard).color, 'violet')
+  assert.equal((notifyCard as { header: { template: string } }).header.template, 'default')
+
+  const asked = await engine.handleBotAsk({
+    conversationKey: opened.conversation_key!,
+    args: { question: '何时发版？', options: [{ label: '周五' }, { label: '周一' }] }
+  })
+  assert.equal(asked.ok, true, asked.message)
+  assert.equal(headerTagColor(transport.cardReplies.at(-1)!.card).color, 'violet')
+
+  const chosen = await transport.simulateCardAction(
+    action({ messageId: asked.message_id, value: { lbb: 1, kind: 'ask', q: asked.question_id, i: 0 } })
+  )
+  assert.equal(chosen.toast?.type, 'success')
+  const answered = chosen.card?.data
+  assert.match(JSON.stringify(answered), /选择了：\*\*周五\*\*/)
+  assert.equal(headerTagColor(answered).color, 'violet', 'answered decision card keeps the Bot color')
+  const again = await transport.simulateCardAction(
+    action({ messageId: asked.message_id, value: { lbb: 1, kind: 'ask', q: asked.question_id, i: 1 } })
+  )
+  assert.equal(headerTagColor(again.card?.data).color, 'violet', 'already-answered refresh keeps the Bot color')
+})

@@ -1425,7 +1425,12 @@ export class BridgeEngine {
     }
 
     const notifyId = `ntf_${randomUUID()}`
-    const card = buildNotifyCard({ botName: binding.targetBot, notifyId, text: input.text })
+    const card = buildNotifyCard({
+      botName: binding.targetBot,
+      botColor: this.botColorFor(binding.targetBot),
+      notifyId,
+      text: input.text
+    })
     let reply: LarkReplyResult | undefined
     let errorMessage: string | undefined
     try {
@@ -1781,7 +1786,7 @@ export class BridgeEngine {
       sent = await this.postNewMessage(
         transport,
         this.newMessageTarget(target),
-        buildQuestionCard({ record, botName: record.targetBot }),
+        buildQuestionCard({ record, botName: record.targetBot, botColor: this.botColorFor(record.targetBot) }),
         record.questionId
       )
     } catch (err) {
@@ -1833,7 +1838,7 @@ export class BridgeEngine {
       if (!current) return { response: toastOnly('error', '这个问题已失效') }
       const botName = current.targetBot
       if (current.answered) {
-        return { response: cardResponse(buildQuestionCard({ record: current, botName }), { type: 'info', content: '这个问题已经回答过了' }) }
+        return { response: cardResponse(buildQuestionCard({ record: current, botName, botColor: this.botColorFor(botName) }), { type: 'info', content: '这个问题已经回答过了' }) }
       }
       const target = this.resolveSendTarget(current.conversationKey)
       const decision = target ? this.evaluateNotifyTarget(target.binding) : undefined
@@ -1885,14 +1890,14 @@ export class BridgeEngine {
           .catch(() => null)
         if (reopened && !reopened.answered) {
           await this.getTransport()
-            ?.patchCard(reopened.messageId, buildQuestionCard({ record: reopened, botName }))
+            ?.patchCard(reopened.messageId, buildQuestionCard({ record: reopened, botName, botColor: this.botColorFor(botName) }))
             .catch((err) => this.log(`re-opening decision card ${reopened.questionId} failed: ${errText(err)}`))
           this.emitSnapshot()
         }
         return result
       })
       return {
-        response: cardResponse(buildQuestionCard({ record: answered, botName }), {
+        response: cardResponse(buildQuestionCard({ record: answered, botName, botColor: this.botColorFor(botName) }), {
           type: 'success',
           content: `已提交给 ${botName}`
         }),
