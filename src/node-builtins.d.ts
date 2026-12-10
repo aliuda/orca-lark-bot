@@ -15,6 +15,7 @@ interface BufferConstructor {
   from(input: string, encoding?: NodeBufferEncoding): NodeBufferLike
   from(input: Uint8Array | ArrayBuffer | readonly number[]): NodeBufferLike
   concat(list: readonly Uint8Array[]): NodeBufferLike
+  byteLength(input: string, encoding?: NodeBufferEncoding): number
 }
 
 declare const Buffer: BufferConstructor
@@ -80,6 +81,34 @@ declare module 'node:fs/promises' {
   export function unlink(path: string): Promise<void>
   export function readFile(path: string, encoding: 'utf8'): Promise<string>
   export function access(path: string): Promise<void>
+  export interface FileHandle {
+    writeFile(data: string, options?: { encoding?: 'utf8' }): Promise<void>
+    sync(): Promise<void>
+    close(): Promise<void>
+  }
+  export function open(path: string, flags: 'wx' | 'r', mode?: number): Promise<FileHandle>
+  export function readdir(path: string): Promise<string[]>
+  export interface Stats {
+    mtimeMs: number
+    size: number
+    mode: number
+    dev: number
+    ino: number
+    isFile(): boolean
+    isDirectory(): boolean
+    isSymbolicLink(): boolean
+  }
+  export function lstat(path: string): Promise<Stats>
+  export function stat(path: string): Promise<Stats>
+  export function realpath(path: string): Promise<string>
+  export function symlink(target: string, path: string): Promise<void>
+  export function mkdtemp(prefix: string): Promise<string>
+  export function rm(path: string, options?: { recursive?: boolean; force?: boolean }): Promise<void>
+  export function utimes(path: string, atime: number, mtime: number): Promise<void>
+}
+
+declare module 'node:fs' {
+  export function renameSync(oldPath: string, newPath: string): void
 }
 
 declare module 'node:zlib' {
@@ -100,6 +129,7 @@ declare module 'node:os' {
 
 declare module 'node:path' {
   export function dirname(p: string): string
+  export function basename(p: string): string
   export function join(...paths: string[]): string
   export function resolve(...paths: string[]): string
 }

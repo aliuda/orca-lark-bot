@@ -292,6 +292,8 @@ export class FeishuNodeSdkTransport implements LarkTransport {
           threadId: msg.thread_id || undefined,
           senderOpenId: raw.sender?.sender_id?.open_id ?? '',
           senderType: raw.sender?.sender_type ?? 'user',
+          rawSenderType: typeof raw.sender?.sender_type === 'string' ? raw.sender.sender_type : undefined,
+          rawChatType: typeof msg.chat_type === 'string' ? msg.chat_type : undefined,
           messageType: msg.message_type ?? 'text',
           rawContent: msg.content ?? '',
           text: describeMessageContent(msg.message_type ?? 'text', msg.content ?? ''),

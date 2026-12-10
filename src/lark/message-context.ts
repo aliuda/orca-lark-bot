@@ -167,7 +167,11 @@ function describeOptionsFor(
   }
 }
 
-function itemText(
+/**
+ * One history item as plain text. Without `images` no image or file handle is issued (the read-only
+ * @Owner watch calls it that way), so the output then only says `[图片]` / `[文件: name]`.
+ */
+export function itemText(
   item: LarkMessageItem,
   maxRunes: number,
   images?: ResourceIssuer,
@@ -646,6 +650,8 @@ export interface HistoryQuery {
   /** Always left out (the trigger message, or the paging cursor). */
   excludeMessageId?: string
   signal?: AbortSignal
+  /** Pages scanned at most (default `RECENT_LIMITS.maxPages`); additive, the default is unchanged. */
+  maxPages?: number
 }
 
 export interface HistoryPage {
@@ -681,7 +687,8 @@ export async function fetchChatHistory(transport: LarkTransport, query: HistoryQ
     query.beforeMs !== undefined && query.container.type === 'chat' ? Math.floor(query.beforeMs / 1000) : undefined
   let pageToken: string | undefined
   let more = false
-  for (let page = 0; page < RECENT_LIMITS.maxPages; page++) {
+  const maxPages = Math.max(1, Math.min(RECENT_LIMITS.maxPages, Math.floor(query.maxPages ?? RECENT_LIMITS.maxPages)))
+  for (let page = 0; page < maxPages; page++) {
     query.signal?.throwIfAborted()
     const res = await transport.listMessages(
       { container: query.container, pageSize: RECENT_LIMITS.pageSize, pageToken, endTimeSec },
@@ -888,4 +895,96 @@ export function renderRecentChat(
     return truncateRunes(`${rendered.text}\n${note}`, RECENT_LIMITS.maxRunesTotal)
   }
   return rendered.text
+}
+
+// ---------------------------------------------------------------------------------------------
+// Read-only @Owner watch: one bounded history list per batch (design §1.3).
+// ---------------------------------------------------------------------------------------------
+
+export const WATCH_WINDOW_LIMITS = {
+  /** One page of Feishu history (its page_size cap). */
+  pageSize: 50,
+  /** Context messages kept after scope filtering. */
+  defaultLimit: 15,
+  timeoutMs: 5000
+} as const
+
+export type WatchContextScope = 'thread' | 'reply_chain' | 'chat_recent'
+
+export type WatchWindowFetch =
+  | {
+      ok: true
+      /** Oldest first, at most `limit`; trigger messages are not repeated here. */
+      items: LarkMessageItem[]
+      scope: WatchContextScope
+      /** Some trigger was not on the fetched page (deleted, too old, or another container). */
+      contextGap: boolean
+      /** IDs of triggers that were found on the page. */
+      triggersInPage: string[]
+    }
+  | { ok: false; reason: HistoryFailure }
+
+/**
+ * Exactly one unanchored `GET /open-apis/im/v1/messages` page (up to 50 items) for a watch batch,
+ * under one shared deadline (`timeoutMs`, plus an optional outer `signal` that cancels it early).
+ * Without a thread, a `rootId` narrows the page to that reply chain BEFORE the newest `limit`
+ * items are kept, so a related message beyond position 15 on the page still survives. Never
+ * resolves names or writes any cache; never throws.
+ */
+export async function fetchWatchWindow(params: {
+  transport: LarkTransport
+  container: LarkHistoryContainer
+  triggers: readonly string[]
+  rootId?: string
+  limit?: number
+  timeoutMs?: number
+  signal?: AbortSignal
+}): Promise<WatchWindowFetch> {
+  const limit = Math.max(0, Math.min(WATCH_WINDOW_LIMITS.pageSize, Math.floor(params.limit ?? WATCH_WINDOW_LIMITS.defaultLimit)))
+  const scope: WatchContextScope =
+    params.container.type === 'thread' ? 'thread' : params.rootId ? 'reply_chain' : 'chat_recent'
+  const controller = new AbortController()
+  const onOuterAbort = (): void => controller.abort()
+  if (params.signal?.aborted) return { ok: false, reason: 'timeout' }
+  params.signal?.addEventListener('abort', onOuterAbort, { once: true })
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<WatchWindowFetch>((resolve) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      resolve({ ok: false, reason: 'timeout' })
+    }, params.timeoutMs ?? WATCH_WINDOW_LIMITS.timeoutMs)
+  })
+  const aborted = new Promise<WatchWindowFetch>((resolve) => {
+    controller.signal.addEventListener('abort', () => resolve({ ok: false, reason: 'timeout' }), { once: true })
+  })
+  const work: Promise<WatchWindowFetch> = fetchChatHistory(params.transport, {
+    container: params.container,
+    limit: WATCH_WINDOW_LIMITS.pageSize,
+    maxPages: 1,
+    signal: controller.signal
+  }).then(
+    (page): WatchWindowFetch => {
+      const triggerSet = new Set(params.triggers)
+      const triggersInPage: string[] = []
+      const scoped: LarkMessageItem[] = []
+      for (const item of page.items) {
+        if (triggerSet.has(item.messageId)) {
+          triggersInPage.push(item.messageId)
+          continue
+        }
+        if (scope === 'reply_chain' && item.rootId !== params.rootId && item.messageId !== params.rootId) continue
+        scoped.push(item)
+      }
+      // `page.items` is newest first: keep the newest `limit`, then present oldest first.
+      const items = scoped.slice(0, limit).reverse()
+      return { ok: true, items, scope, contextGap: triggersInPage.length < triggerSet.size, triggersInPage }
+    },
+    (err: unknown): WatchWindowFetch => ({ ok: false, reason: classifyHistoryError(err) })
+  )
+  try {
+    return await Promise.race([work, deadline, aborted])
+  } finally {
+    clearTimeout(timer)
+    params.signal?.removeEventListener('abort', onOuterAbort)
+  }
 }

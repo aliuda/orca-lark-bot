@@ -155,6 +155,37 @@ export interface BridgeSettings {
   groupRecentContextOverrides: string
   /** Latest context images fetched ahead and viewed by default per request (0 = off, max 20). */
   contextImages: number
+  /**
+   * Read-only @Owner watch (P0.1 shadow pilot): groups (one `oc_xxx` per line) in which other
+   * people's explicit @Owner mentions are published to the Triage Broker inbox. Empty = off.
+   */
+  watchChatIds?: string
+  /** `metadata_only` publishes no message text at all. */
+  watchTextMode?: WatchTextMode
+  /** Root of `staging/` + `inbox/` (empty = `~/Library/Application Support/orca-lark-events`). */
+  watchInboxDir?: string
+}
+
+export type WatchTextMode = 'full' | 'metadata_only'
+
+/** Read-only watch status (memory only, this worker run). Never carries message text or ids. */
+export interface WatchStatusSnapshot {
+  enabled: boolean
+  watchedChats: number
+  textMode: WatchTextMode
+  /** A message from a watched group arrived. */
+  watchSeenAt?: number
+  /** Someone else explicitly @-mentioned the Owner in a watched group. */
+  watchMatchedAt?: number
+  /** An envelope reached the Broker inbox. */
+  watchPublishedAt?: number
+  watchError?: string
+  watchErrorAt?: number
+  watchPublished: number
+  watchDropped: number
+  watchSkippedCounts: Partial<Record<string, number>>
+  /** A revocation (inactive descriptor) has not landed yet; it is retried until it does. */
+  revocationPending?: boolean
 }
 
 export interface BotRouteEntry {
@@ -483,6 +514,17 @@ export interface OwnerPairingState {
   expectedOwnerSetAt?: number
   /** Last time a different account DMed the bot while the expectation was pending. */
   expectedOwnerMismatchAt?: number
+  /**
+   * Random UUID identifying this pairing (minted by the store on every pair / re-pair, dropped on
+   * unpair). Read-only @Owner watch envelopes are bound to it, so work produced under an earlier
+   * pairing can never be delivered under a later one.
+   */
+  pairingEpoch?: string
+  /**
+   * App ID the epoch was minted for. Feishu open_ids are app-scoped, so an App ID change
+   * invalidates the app-scoped pairing: the watch requires this to equal the configured App ID.
+   */
+  pairingAppId?: string
 }
 
 export type AppRegistrationState = 'idle' | 'waiting' | 'succeeded' | 'failed' | 'cancelled'
@@ -666,4 +708,6 @@ export interface BridgeSnapshot {
   /** Recently active bot-opened threads (item threads). */
   threads?: ThreadSummary[]
   signals?: FeishuSignals
+  /** Read-only @Owner watch settings and status (absent when the worker has no watch configured). */
+  watch?: WatchStatusSnapshot & { inboxDir: string; invalidChatIds: number }
 }

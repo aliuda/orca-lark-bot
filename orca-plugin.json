@@ -157,6 +157,38 @@
         "placeholder": "oc_xxxx = 20\noc_yyyy = 0"
       },
       {
+        "key": "watchChatIds",
+        "title": "@Owner Watch Groups (shadow pilot)",
+        "description": "Read-only: groups (one oc_xxx per line) in which other people's explicit @Owner mentions are batched and written to the local Triage Broker inbox. Never replies, never notifies, never changes commands. Needs im:message.group_msg. Empty = off.",
+        "type": "string",
+        "default": "",
+        "multiline": true,
+        "placeholder": "oc_xxxx"
+      },
+      {
+        "key": "watchTextMode",
+        "title": "@Owner Watch Text Mode",
+        "description": "full: redacted message text plus a small context window. metadata_only: no message text at all (ids, times and sender labels only).",
+        "type": "string",
+        "default": "full",
+        "enum": [
+          "full",
+          "metadata_only"
+        ],
+        "enumLabels": [
+          "Redacted text (default)",
+          "Metadata only (no message text)"
+        ]
+      },
+      {
+        "key": "watchInboxDir",
+        "title": "@Owner Watch Inbox Folder",
+        "description": "Optional override of the folder holding staging/plugin and inbox/plugin (default: ~/Library/Application Support/orca-lark-events).",
+        "type": "string",
+        "default": "",
+        "placeholder": "~/Library/Application Support/orca-lark-events"
+      },
+      {
         "key": "transportMode",
         "title": "Feishu Transport Mode",
         "description": "Use @larksuiteoapi/node-sdk when installed or the built-in zero-dependency WebSocket client.",

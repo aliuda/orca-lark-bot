@@ -140,6 +140,8 @@ export function parseFeishuReceiveEvent(rawPayload: Uint8Array | string): LarkIn
     threadId: msg.thread_id || undefined,
     senderOpenId: sender?.sender_id?.open_id ?? '',
     senderType: sender?.sender_type ?? 'user',
+    rawSenderType: typeof sender?.sender_type === 'string' ? sender.sender_type : undefined,
+    rawChatType: typeof msg.chat_type === 'string' ? msg.chat_type : undefined,
     messageType,
     rawContent,
     text: describeMessageContent(messageType, rawContent),

@@ -16,6 +16,16 @@ export interface LarkIncomingMessage {
   threadId?: string
   senderOpenId: string
   senderType: string
+  /**
+   * `sender.sender_type` exactly as on the wire (`user`, `app`, ...), with no default. Only the
+   * read-only @Owner watch uses it so it can fail closed; commands keep using `senderType`.
+   */
+  rawSenderType?: string
+  /**
+   * `message.chat_type` exactly as on the wire (`p2p`, `group`, `topic_group`, ...), with no
+   * default. Only the read-only @Owner watch uses it; commands keep using `chatType`.
+   */
+  rawChatType?: string
   senderName?: string
   messageType: string
   rawContent: string
