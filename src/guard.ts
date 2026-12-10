@@ -351,7 +351,7 @@ function evaluateUnpairedDm(msg: LarkIncomingMessage, ctx: GuardContext): GuardD
         ownerDmChatId: msg.chatId,
         pairedAt: now
       },
-      replyText: `已自动完成 Owner 认主：你就是一键创建这个飞书机器人的账号。请重新发送你的需求，或在白名单群内 \`@机器人 /${defaultRoute.name} <需求>\` 触发。`
+      replyText: '配对成功（本条仅用于认主）。现在请再发一条「测试」，验证端到端私聊闭环。'
     }
   }
   const decision = evaluatePairingVerification(msg, ownerState, now, defaultRoute.name)

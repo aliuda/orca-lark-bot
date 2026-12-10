@@ -2,6 +2,8 @@ import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { BotDispatchOptions, BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
 import type { LarkIncomingMessage } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
+import { buildSetupChecklist } from './setup-guide'
+import { STORAGE_KEYS } from './store'
 import * as main from './worker'
 import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
 import { maskFeishuId } from './types'
@@ -200,6 +202,161 @@ test('concurrent out-of-order completion routes each answer back to its exact me
   assert.deepEqual(worker.refusals, [])
 
   await worker.deactivate()
+})
+
+test('projects the effective default webhook separately from secondary and group routes', async () => {
+  setWorkerTestOverrides({ startCallbackServer: false })
+  const host = mockHost({ settings: { targetBot: 'MyBot', autoConnect: false } })
+  const worker = await mountWorker(main, { host })
+  const initial = await worker.request('bridge.getSnapshot')
+  assert.equal(initial.webhookConfigured, false)
+  assert.match(initial.defaultRouteRevision, /^[a-f0-9]{64}$/)
+
+  for (const patch of [
+    { botRoutes: 'OtherBot=https://orca.local/webhook/secondary' },
+    { botRoutes: '', allowedChatIds: 'oc_group = https://orca.local/webhook/group' }
+  ]) {
+    const snapshot = await worker.request('bridge.updateSettings', patch)
+    assert.equal(snapshot.webhookConfigured, true)
+    assert.equal(snapshot.defaultWebhookConfigured, false)
+    assert.equal(snapshot.defaultRouteOverriddenByBotRoutes, false)
+    assert.equal(snapshot.defaultRouteRevision, initial.defaultRouteRevision)
+    assert.equal(snapshot.webhookUrlPreview, '')
+    assert.equal(buildSetupChecklist(snapshot).find((step) => step.id === 'webhook')?.done, false)
+  }
+
+  const override = 'https://override.orca.local/webhook/default'
+  const overridden = await worker.request('bridge.updateSettings', {
+    webhookUrl: 'https://orca.local/webhook/default',
+    botRoutes: `mYbOt=${override}`
+  })
+  assert.equal(overridden.defaultWebhookConfigured, true)
+  assert.equal(overridden.defaultRouteOverriddenByBotRoutes, true)
+  assert.equal(overridden.webhookUrlPreview, 'https://override.orca.local/…')
+  assert.notEqual(overridden.defaultRouteRevision, initial.defaultRouteRevision)
+  assert.equal(JSON.stringify(overridden).includes(override), false)
+
+  for (const bad of ['missing-scheme.test/path', 'ftp://orca.local/hook', 'https://:443', 'https:///orca.local/hook']) {
+    await assert.rejects(worker.request('bridge.updateSettings', { targetBot: 'NeverSaved', webhookUrl: bad }), /HTTP\(S\)/)
+  }
+  assert.equal(host.data().settings.targetBot, 'MyBot')
+  assert.equal(host.data().settings.webhookUrl, 'https://orca.local/webhook/default')
+
+  const maskedEdit = await worker.request('bridge.updateSettings', { webhookUrl: 'http://orca.local/webhook/new' })
+  assert.equal(maskedEdit.defaultRouteRevision, overridden.defaultRouteRevision)
+  assert.equal(maskedEdit.defaultRouteOverriddenByBotRoutes, true)
+  const withoutOverride = await worker.request('bridge.updateSettings', { botRoutes: '' })
+  assert.notEqual(withoutOverride.defaultRouteRevision, overridden.defaultRouteRevision)
+  assert.equal(withoutOverride.defaultRouteOverriddenByBotRoutes, false)
+  assert.equal(withoutOverride.webhookUrlPreview, 'http://orca.local/…')
+})
+
+test('DM readiness requires a delivered completion on the current effective default route and persists across restart', async () => {
+  const originalUrl = 'https://orca.local/webhook/first'
+  const newUrl = 'https://orca.local/webhook/second'
+  const overrideUrl = 'https://orca.local/webhook/override'
+  let now = 1_795_666_800_000
+  const transport = new MockLarkTransport({ botOpenId: 'ou_bot' })
+  const { dispatcher, dispatched } = makeMockDispatcher()
+  setWorkerTestOverrides({
+    createTransport: async () => transport,
+    createDispatcher: () => dispatcher,
+    startCallbackServer: false,
+    now: () => now
+  })
+  const host = mockHost({
+    settings: {
+      appId: 'cli_ready', targetBot: 'MyBot', webhookUrl: originalUrl,
+      botRoutes: 'Reviewer=https://orca.local/webhook/reviewer',
+      allowedChatIds: 'oc_group', groupReplyMode: 'owner-dm', autoConnect: true
+    },
+    secrets: { [SECRET_APP_SECRET]: 'mock-secret' }
+  })
+  const worker = await mountWorker(main, { host })
+  const controller = getActiveBridgeController()!
+  const snapshot = () => worker.request('bridge.getSnapshot')
+  const complete = (requestId: string) => controller.engine.handleBotComplete({ requestId, answer: '测试成功' })
+  const send = async (messageId: string, overrides: Partial<LarkIncomingMessage> = {}) => {
+    await transport.simulateIncoming(makeMessage({ messageId, text: '测试', ...overrides }))
+    const request = dispatched.at(-1)!
+    assert.equal(request.payload.message_id, messageId)
+    return request.payload.request_id
+  }
+
+  const { code } = await worker.request('bridge.generatePairingCode')
+  await transport.simulateIncoming(makeMessage({ messageId: 'om_pair', text: `/pair ${code}` }))
+  assert.equal(dispatched.length, 0)
+  assert.equal((await snapshot()).dmProbeVerified, false)
+  assert.equal((await complete(await send('om_secondary', { text: '/Reviewer 测试' }))).ok, true)
+  assert.equal((await complete(await send('om_group', {
+    chatId: 'oc_group', chatType: 'group', text: '@MyBot 测试',
+    mentions: [{ key: '@_user_1', openId: 'ou_bot', name: 'MyBot' }]
+  }))).ok, true)
+  assert.equal((await snapshot()).dmProbeVerified, false, 'a group reply delivered privately is still group traffic')
+
+  const failed = await send('om_failed')
+  assert.equal((await controller.engine.handleBotFail({ requestId: failed, error: 'failed' })).ok, true)
+  assert.equal((await snapshot()).dmProbeVerified, false)
+
+  const first = await send('om_initial')
+  const progressMessageId = controller.store.getRequest(first)?.progressMessageId
+  assert.ok(progressMessageId)
+  transport.failPatchForMessageIds.add(progressMessageId!)
+  transport.failReplyForMessageIds.add('om_initial')
+  assert.equal((await complete(first)).code, 'delivery_failed')
+  assert.equal((await snapshot()).dmProbeVerified, false)
+  assert.equal(host.data().storage[STORAGE_KEYS.dmProbe], undefined)
+  transport.failPatchForMessageIds.clear()
+  transport.failReplyForMessageIds.clear()
+  now += 1000
+  assert.deepEqual(await controller.engine.flushPendingDeliveries(), [first])
+  const verified = await snapshot()
+  assert.equal(verified.dmProbeVerified, true)
+  assert.equal(verified.dmProbeVerifiedAt, new Date(now).toISOString())
+  const receipt = host.data().storage[STORAGE_KEYS.dmProbe]
+  assert.equal(JSON.stringify(receipt).includes(originalUrl), false)
+
+  const stale = await send('om_stale')
+  const changed = await worker.request('bridge.updateSettings', { webhookUrl: newUrl })
+  assert.equal(changed.webhookUrlPreview, verified.webhookUrlPreview)
+  assert.notEqual(changed.defaultRouteRevision, verified.defaultRouteRevision)
+  assert.equal(changed.dmProbeVerified, false)
+  assert.equal(changed.dmProbeVerifiedAt, undefined)
+  assert.equal((await complete(stale)).ok, true)
+  assert.equal((await snapshot()).dmProbeVerified, false)
+  assert.deepEqual(host.data().storage[STORAGE_KEYS.dmProbe], receipt)
+  assert.equal((await complete(await send('om_new_url'))).ok, true)
+  assert.equal(dispatched.at(-1)?.webhookUrl, newUrl)
+  assert.equal((await snapshot()).dmProbeVerified, true)
+
+  const withOverride = await worker.request('bridge.updateSettings', { botRoutes: `MyBot=${overrideUrl}` })
+  assert.notEqual(withOverride.defaultRouteRevision, changed.defaultRouteRevision)
+  assert.equal(withOverride.dmProbeVerified, false)
+  assert.equal((await complete(await send('om_override'))).ok, true)
+  assert.equal(dispatched.at(-1)?.webhookUrl, overrideUrl)
+  assert.equal((await snapshot()).dmProbeVerified, true)
+
+  const renamed = await worker.request('bridge.updateSettings', { targetBot: 'Renamed', webhookUrl: overrideUrl })
+  assert.notEqual(renamed.defaultRouteRevision, withOverride.defaultRouteRevision, 'the name alone changes the revision')
+  assert.equal(renamed.dmProbeVerified, false)
+  const late = await send('om_renamed')
+  assert.equal(dispatched.at(-1)?.payload.target_bot, 'Renamed')
+  assert.equal(await controller.engine.handleTimeout(late), true)
+  assert.equal((await snapshot()).dmProbeVerified, false)
+  assert.equal((await complete(late)).delivery, 'new_message')
+  assert.equal((await snapshot()).dmProbeVerified, true)
+
+  await worker.deactivate()
+  const restarted = await mountWorker(main, { host })
+  const restored = await restarted.request('bridge.getSnapshot')
+  assert.equal(restored.defaultRouteRevision, renamed.defaultRouteRevision)
+  assert.equal(restored.dmProbeVerified, true)
+  await restarted.request('bridge.revokePairing')
+  assert.equal((await restarted.request('bridge.getSnapshot')).dmProbeVerified, false)
+  now += 1000
+  const rePair = await restarted.request('bridge.generatePairingCode')
+  await transport.simulateIncoming(makeMessage({ messageId: 'om_repair', text: `/pair ${rePair.code}` }))
+  assert.equal((await restarted.request('bridge.getSnapshot')).dmProbeVerified, false)
 })
 
 test('dedupes duplicate message_id, blocks non-owner DM and repeated owner /pair without waking Bot, and recovers across restart', async () => {

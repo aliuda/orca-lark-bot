@@ -24,6 +24,10 @@ function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
     domain: 'https://open.feishu.cn',
     hasAppSecret: false,
     webhookConfigured: true,
+    defaultWebhookConfigured: true,
+    defaultRouteOverriddenByBotRoutes: false,
+    defaultRouteRevision: 'current-route',
+    dmProbeVerified: false,
     webhookUrlPreview: 'https://hooks.orca.test/…',
     routes: [
       {
@@ -298,6 +302,7 @@ test('one-click creation: start, waiting link with countdown, open in browser, c
     appId: '',
     hasAppSecret: false,
     webhookConfigured: false,
+    defaultWebhookConfigured: false,
     connection: { state: 'unconfigured', since: 1_795_666_800_000, transportKind: 'none' }
   })
   const starts: unknown[] = []
@@ -429,26 +434,26 @@ test('one-click creation with credentials configured asks to replace explicitly;
 })
 
 test('setup wizard: checklist, ready-to-paste commands with the real plugin path, placeholder fallback, and webhook paste', async () => {
-  let state = makeSnapshot({ webhookConfigured: false, webhookUrlPreview: '', routes: [] })
+  let state = makeSnapshot({ webhookConfigured: false, defaultWebhookConfigured: false, webhookUrlPreview: '', routes: [] })
   const patches: unknown[] = []
   const host = mockHost({
     requests: {
       'bridge.getSnapshot': () => state,
       'bridge.updateSettings': (patch) => {
         patches.push(patch)
-        state = { ...state, webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…' }
+        state = { ...state, webhookConfigured: true, defaultWebhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…' }
         return state
       }
     }
   })
   view = await mount(panel, { host })
 
-  for (const label of ['飞书凭证', '长连接', 'MCP 工具', 'Webhook URL', '已认主']) {
+  for (const label of ['飞书凭证', '长连接', 'MCP 工具', 'Webhook URL', '已认主', '私聊往返验证']) {
     const item = view.find({ type: 'ListItem', label })
     assert.ok(item, `${label} listed`)
     assert.match(item.text, /待完成/)
   }
-  assert.ok(view.find({ text: /还差 5 项/ }))
+  assert.ok(view.find({ text: /还差 6 项/ }))
 
   const commands = codeViews(view)
   assert.ok(
@@ -483,9 +488,13 @@ test('setup wizard: checklist, ready-to-paste commands with the real plugin path
   assert.ok(view.find({ text: /--runs-in chat 接着 Bot 的主聊天（Home Chat）运行；--runs-in chat:<CHAT_ID> 接着指定聊天运行/ }))
   assert.ok(view.find({ text: /两处\s*<群名>/ }))
 
-  // Not a URL: refused in the panel.
-  await view.type({ label: '粘贴 Webhook URL' }, 'not-a-url')
+  // A malformed HTTP(S) URL is refused from either form before writing settings.
+  await view.type({ label: '粘贴 Webhook URL' }, 'https://:443')
   await view.press({ text: '保存 Webhook URL' })
+  assert.ok(view.find({ text: /Copy URL 得到的 HTTP\(S\) 地址/ }))
+  await view.type({ label: 'Orca Bot Webhook URL' }, 'https://:443')
+  await view.press({ text: '保存基础配置' })
+  assert.ok(view.find({ text: /Copy URL 得到的 HTTP\(S\) 地址/ }))
   assert.equal(patches.length, 0)
 
   const hook = 'https://hooks.orca.test/webhook/secret-key-123'
@@ -514,10 +523,52 @@ test('setup wizard: checklist, ready-to-paste commands with the real plugin path
   assert.ok(unresolved?.includes('先读「<PLUGIN_DIR>/docs/bot-bridge-protocol.md」'), unresolved)
   assert.ok(view.find({ text: /命令里的 <PLUGIN_DIR> 同样要换成插件目录/ }))
   assert.match(view.find({ type: 'ListItem', label: 'MCP 工具' })?.text ?? '', /完成/)
+  assert.ok(view.find({ text: /最近一次 MCP 回调：.+任意 Bot 共享记录/ }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
   assert.deepEqual(view.refusals, [])
+})
+
+test('setup wizard checks the default webhook and waits for a delivered DM after pairing', async () => {
+  const readyToProbe = makeSnapshot({ hasAppSecret: true, ownerPairing: { ownerOpenId: 'ou_…owner' } })
+  readyToProbe.connection.state = 'connected'
+  readyToProbe.setup.mcpLastSeenAt = 1_795_666_900_000
+  const secondaryOnly = makeSnapshot({
+    ...readyToProbe,
+    defaultWebhookConfigured: false,
+    webhookUrlPreview: '',
+    routes: readyToProbe.routes.map((route) => route.isDefault
+      ? { ...route, webhookConfigured: false, webhookUrlPreview: '' }
+      : route)
+  })
+  const host = mockHost({ requests: { 'bridge.getSnapshot': () => secondaryOnly } })
+  view = await mount(panel, { host })
+
+  for (const state of [secondaryOnly, { ...secondaryOnly, routes: secondaryOnly.routes.filter((route) => route.isDefault) }]) {
+    await view.post('bridge.snapshot', state)
+    assert.match(view.find({ type: 'ListItem', label: 'Webhook URL' })?.text ?? '', /待完成/)
+    assert.ok(view.find({ text: 'Not Set' }))
+    assert.ok(view.find({ text: /还差 2 项/ }))
+    assert.equal(view.find({ text: /全部完成，可以在飞书里聊了/ }), null)
+  }
+
+  const overridden = { ...readyToProbe, defaultRouteOverriddenByBotRoutes: true }
+  await view.post('bridge.snapshot', overridden)
+  assert.ok(view.find({ text: /botRoutes 中的同名路由覆盖了默认 webhookUrl/ }))
+  assert.ok(view.find({ text: /还差 1 项/ }))
+  assert.ok(view.find({ text: /配对完成后，在飞书私聊发送「测试」，收到默认 Bot 回复即完成验证/ }))
+  assert.equal(view.find({ text: /全部完成，可以在飞书里聊了/ }), null)
+
+  const verifiedAt = '2026-11-26T08:05:00.000Z'
+  await view.post('bridge.snapshot', { ...overridden, dmProbeVerified: true, dmProbeVerifiedAt: verifiedAt })
+  assert.match(view.find({ type: 'ListItem', label: '私聊往返验证' })?.text ?? '', /已验证/)
+  assert.ok(view.findAll({ type: 'RelativeTime' }).some((el) => el.props.at === Date.parse(verifiedAt)))
+  assert.ok(view.find({ text: /全部完成，可以在飞书里聊了/ }))
+
+  await view.post('bridge.snapshot', { ...overridden, defaultRouteRevision: 'replacement' })
+  assert.match(view.find({ type: 'ListItem', label: '私聊往返验证' })?.text ?? '', /待完成/)
+  assert.equal(view.find({ text: /全部完成，可以在飞书里聊了/ }), null)
 })
 
 test('setup commands quote paths with spaces and quotes so both the shell and Orca split them correctly', () => {

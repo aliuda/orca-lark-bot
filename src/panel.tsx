@@ -32,6 +32,7 @@ import {
   type PanelContext
 } from 'orca'
 import { ITEM_ACTION_LABELS, ITEM_STATUS_META } from './lark/item-cards'
+import { isHttpWebhookUrl, WEBHOOK_URL_HELP } from './routes'
 import {
   buildAutomationCommand,
   buildGroupAutomationCommand,
@@ -149,6 +150,11 @@ async function handleClearSecret(): Promise<void> {
 
 async function handleSaveQuickConfig(): Promise<void> {
   const timeoutRaw = read(timeoutDraftAtom).trim()
+  const webhookUrl = read(webhookDraftAtom).trim()
+  if (webhookUrl && !isHttpWebhookUrl(webhookUrl)) {
+    set(noticeAtom, { tone: 'warning', text: WEBHOOK_URL_HELP })
+    return
+  }
   let requestTimeoutSec: number | undefined
   if (timeoutRaw) {
     const checked = validateRequestTimeoutSec(timeoutRaw)
@@ -162,7 +168,6 @@ async function handleSaveQuickConfig(): Promise<void> {
     const patch: SettingsPatch = {}
     const appId = read(appIdDraftAtom).trim()
     const targetBot = read(targetBotDraftAtom).trim()
-    const webhookUrl = read(webhookDraftAtom).trim()
     if (appId) patch.appId = appId
     if (targetBot) patch.targetBot = targetBot
     if (webhookUrl) patch.webhookUrl = webhookUrl
@@ -262,8 +267,8 @@ async function handleOpenExternal(url: string): Promise<void> {
 
 async function handleSaveWizardWebhook(): Promise<void> {
   const webhookUrl = read(wizardWebhookDraftAtom).trim()
-  if (!/^https?:\/\/\S+$/i.test(webhookUrl)) {
-    set(noticeAtom, { tone: 'warning', text: '请粘贴 Orca 自动化卡片上 Copy URL 得到的 https:// 地址。' })
+  if (!isHttpWebhookUrl(webhookUrl)) {
+    set(noticeAtom, { tone: 'warning', text: WEBHOOK_URL_HELP })
     return
   }
   await runAction('saveWebhook', async () => {
@@ -752,12 +757,12 @@ function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode 
   const steps = buildSetupChecklist(snap)
   const remaining = steps.filter((step) => !step.done).length
   const mcpDone = steps.some((step) => step.id === 'mcp' && step.done)
-  const webhookDone = snap.webhookConfigured
+  const webhookDone = snap.defaultWebhookConfigured
   const setupInfo = snap.setup
   return (
     <Card
       title="接入向导"
-      description={remaining === 0 ? '全部完成，可以在飞书里聊了' : `还差 ${remaining} 项：插件做不了的两步给出了现成命令`}
+      description={remaining === 0 ? '全部完成，可以在飞书里聊了' : `还差 ${remaining} 项`}
     >
       <Stack gap="sm">
         <List label="接入检查清单">
@@ -768,11 +773,18 @@ function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode 
               title={step.label}
               description={step.hint}
             >
-              <Badge tone={step.done ? 'success' : 'warning'}>{step.done ? '完成' : '待完成'}</Badge>
+              {step.id === 'dmProbe' && step.done && snap.dmProbeVerifiedAt ? (
+                <Row gap="xs" align="center">
+                  <Badge tone="success">已验证</Badge>
+                  <Text size="xs" muted>· <RelativeTime at={Date.parse(snap.dmProbeVerifiedAt)} /></Text>
+                </Row>
+              ) : (
+                <Badge tone={step.done ? 'success' : 'warning'}>{step.done ? '完成' : '待完成'}</Badge>
+              )}
             </ListItem>
           ))}
         </List>
-        <Collapsible title="第 2 步：给 Bot 挂回传工具（一次性）" defaultOpen={!mcpDone}>
+        <Collapsible title="第 3 步：给 Bot 挂回传工具（一次性）" defaultOpen={!mcpDone}>
           <Stack gap="xs">
             <Text size="xs" muted>
               在终端执行（插件目录和 Bot 名已填好）：
@@ -795,11 +807,11 @@ function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode 
               </Callout>
             )}
             <Text size="xs" muted>
-              执行后，Bot 下次运行时 MCP 工具会自动上报，清单里的「MCP 工具」会变成完成。
+              MCP 工具启动时会自动上报。新接 Bot 或升级工具后，请开新会话或重启该 Bot，再私聊发送「测试」。
             </Text>
           </Stack>
         </Collapsible>
-        <Collapsible title="第 3 步：创建 webhook 自动化并粘贴 URL（一次性）" defaultOpen={!webhookDone}>
+        <Collapsible title="第 4 步：创建 webhook 自动化并粘贴 URL（一次性）" defaultOpen={!webhookDone}>
           <Stack gap="xs">
             <Text size="xs" muted>
               在终端执行，给 {snap.targetBot} 建一条 webhook.call 自动化：
@@ -821,7 +833,7 @@ function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode 
             <Input
               label="粘贴 Webhook URL"
               type="password"
-              placeholder={webhookDone ? `已配置（${snap.webhookUrlPreview}），粘贴新地址可替换` : 'https://…'}
+              placeholder={webhookDone ? `当前默认路由（${snap.webhookUrlPreview}）` : 'https://…'}
               value={read(wizardWebhookDraftAtom)}
               onChange={(val) => set(wizardWebhookDraftAtom, val)}
               onSubmit={() => void handleSaveWizardWebhook()}
@@ -846,7 +858,7 @@ function renderSetupWizard(snap: BridgeSnapshot, busy: string | null): OrcaNode 
           </Stack>
         </Collapsible>
         <Text size="xs" muted>
-          最后私聊机器人发一句话：一键创建者核对一致会自动认主；否则在「Owner 认主配对」里生成配对码并发送 /pair。
+          一键创建者首次私聊会核对账号并认主。其他账号可在「Owner 认主配对」生成配对码，再发送 /pair。
         </Text>
       </Stack>
     </Card>
@@ -931,10 +943,10 @@ export default function LarkBotPanel() {
           </Row>
           <Row justify="between" align="center">
             <Text size="sm" muted>
-              Webhook 通道
+              默认 Bot Webhook 通道
             </Text>
-            <Badge tone={snap.webhookConfigured ? 'success' : 'warning'}>
-              {snap.webhookConfigured ? 'Configured' : 'Not Set'}
+            <Badge tone={snap.defaultWebhookConfigured ? 'success' : 'warning'}>
+              {snap.defaultWebhookConfigured ? 'Configured' : 'Not Set'}
             </Badge>
           </Row>
           <Row justify="between" align="center" wrap>
@@ -1188,9 +1200,11 @@ export default function LarkBotPanel() {
             label="Orca Bot Webhook URL"
             type="password"
             placeholder={
-              snap.webhookConfigured
-                ? `已配置（${snap.webhookUrlPreview}），留空保持不变`
-                : '粘贴 Bot 自动化卡片 Copy URL'
+              snap.defaultRouteOverriddenByBotRoutes
+                ? '同名 botRoutes 当前优先，留空保持不变'
+                : snap.defaultWebhookConfigured
+                  ? `已配置（${snap.webhookUrlPreview}），留空保持不变`
+                  : '粘贴 Bot 自动化卡片 Copy URL'
             }
             value={read(webhookDraftAtom)}
             onChange={(val) => set(webhookDraftAtom, val)}

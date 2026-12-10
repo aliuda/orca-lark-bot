@@ -158,6 +158,17 @@ export interface ProgressEntry {
   text: string
 }
 
+/** The effective DM route and Owner pairing under which the request was accepted. */
+export interface DmProbeScope {
+  revision: string
+  pairingRevision: string
+}
+
+export interface DmProbeReceipt extends DmProbeScope {
+  verifiedAt: string
+  botName: string
+}
+
 export interface BridgeRequestRecord {
   requestId: string
   /** Absent on records persisted before proactive notify existed; treated as `request`. */
@@ -174,6 +185,8 @@ export interface BridgeRequestRecord {
   rawText: string
   promptText: string
   targetBot: string
+  /** Only present on post-pairing Owner DMs addressed to the effective default Bot. */
+  dmProbeScope?: DmProbeScope
   status: BridgeRequestStatus
   outcome?: BridgeRequestOutcome
   progressMessageId?: string
@@ -364,7 +377,7 @@ export interface SetupSnapshot {
   /** Absolute path of scripts/mcp-bridge.mjs, or null when unresolved. */
   mcpBridgePath: string | null
   pluginDirSource: 'module' | 'cwd' | 'unresolved'
-  /** Last time the Bot's MCP bridge reached the authenticated callback server. */
+  /** Last authenticated MCP activity, shared across all Bots. */
   mcpLastSeenAt?: number
 }
 
@@ -474,7 +487,13 @@ export interface BridgeSnapshot {
   appId: string
   domain: string
   hasAppSecret: boolean
+  /** Any Bot or group webhook is configured. */
   webhookConfigured: boolean
+  defaultWebhookConfigured: boolean
+  defaultRouteOverriddenByBotRoutes: boolean
+  defaultRouteRevision: string
+  dmProbeVerified: boolean
+  dmProbeVerifiedAt?: string
   webhookUrlPreview: string
   routes: BotRouteSummary[]
   allowedChatIds: string[]
