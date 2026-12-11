@@ -261,22 +261,49 @@ export interface LarkTransport {
     signal?: AbortSignal
   ): Promise<{ imageKey: string }>
   /** `sendCard` for a non-card message (`content` is the JSON string Feishu expects for `msgType`). */
-  sendMessage?(params: {
-    target: LarkReceiveTarget
-    msgType: LarkRawMessageType
-    content: string
-    uuid?: string
-  }): Promise<{ messageId: string }>
-  /** `replyCard` for a non-card message, with the same thread / strict-thread semantics. */
-  replyMessage?(params: {
-    messageId: string
-    msgType: LarkRawMessageType
-    content: string
-    replyInThread: boolean
-    uuid?: string
-    strictThread?: boolean
-  }): Promise<LarkReplyResult>
+  sendMessage?(
+    params: {
+      target: LarkReceiveTarget
+      msgType: LarkRawMessageType
+      content: string
+      uuid?: string
+    },
+    signal?: AbortSignal
+  ): Promise<{ messageId: string }>
+  /**
+   * `replyCard` for a non-card message, with the same thread / strict-thread semantics, except
+   * that a non-strict thread reply falls back to a quoted reply (new uuid) only after a definite
+   * Feishu rejection (`isDefiniteFeishuRejection`), never after an ambiguous error.
+   */
+  replyMessage?(
+    params: {
+      messageId: string
+      msgType: LarkRawMessageType
+      content: string
+      replyInThread: boolean
+      uuid?: string
+      strictThread?: boolean
+    },
+    signal?: AbortSignal
+  ): Promise<LarkReplyResult>
 }
 
 /** Non-card message types the bridge sends through `sendMessage` / `replyMessage`. */
 export type LarkRawMessageType = 'image' | 'post'
+
+/**
+ * True only when Feishu answered with a business error (non-zero `code`, not a 5xx): the message
+ * was definitely not created, so retrying elsewhere cannot duplicate it. Timeouts, aborts, network
+ * errors, non-JSON bodies and 5xx are ambiguous (Feishu may have committed the message). Reads the
+ * direct transport's `feishuCode` / `httpStatus` and the SDK's Axios `response`.
+ */
+export function isDefiniteFeishuRejection(err: unknown): boolean {
+  const e = err as {
+    feishuCode?: unknown
+    httpStatus?: unknown
+    response?: { status?: unknown; data?: { code?: unknown } }
+  } | null
+  const code = typeof e?.feishuCode === 'number' ? e.feishuCode : e?.response?.data?.code
+  const status = typeof e?.httpStatus === 'number' ? e.httpStatus : e?.response?.status
+  return typeof code === 'number' && code !== 0 && !(typeof status === 'number' && status >= 500)
+}

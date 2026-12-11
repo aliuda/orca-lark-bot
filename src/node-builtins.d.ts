@@ -49,8 +49,11 @@ declare module 'node:http' {
   }
   export interface ServerResponse {
     statusCode: number
+    /** True once `end()` was called (a `close` before that means the caller went away). */
+    readonly writableEnded: boolean
     setHeader(name: string, value: string): void
     end(body?: string): void
+    on(event: 'close', listener: () => void): this
   }
   export interface AddressInfo {
     address: string

@@ -132,7 +132,11 @@ export class MockLarkTransport implements LarkTransport {
   readonly imageUploads: RecordedImageUpload[] = []
   /** When set, `uploadImage` throws it (simulated Feishu API error). */
   uploadImageError: Error | undefined
+  /** Runs inside `uploadImage` before it answers (simulates changes while an upload is in flight). */
+  onUploadImage: (() => void | Promise<void>) | undefined
   readonly rawMessages: RecordedRawMessage[] = []
+  /** Message ids whose raw `replyMessage` fails ambiguously (timeout, no Feishu code). */
+  readonly ambiguousReplyFailForMessageIds = new Set<string>()
 
   private onMessage?: LarkMessageHandler
   private onStatus?: LarkStatusHandler
@@ -388,7 +392,9 @@ export class MockLarkTransport implements LarkTransport {
     return { messageId }
   }
 
-  async uploadImage(params: { bytes: Uint8Array; fileName: string; mimeType: string }): Promise<{ imageKey: string }> {
+  async uploadImage(params: { bytes: Uint8Array; fileName: string; mimeType: string }, signal?: AbortSignal): Promise<{ imageKey: string }> {
+    signal?.throwIfAborted()
+    await this.onUploadImage?.()
     if (this.uploadImageError) throw this.uploadImageError
     const imageKey = `img_v3_mock_${++this.seq}`
     this.imageUploads.push({ imageKey, bytes: new Uint8Array(params.bytes), fileName: params.fileName, mimeType: params.mimeType })
@@ -396,12 +402,16 @@ export class MockLarkTransport implements LarkTransport {
   }
 
   /** Same failure switches as `sendCard`. */
-  async sendMessage(params: {
-    target: LarkReceiveTarget
-    msgType: LarkRawMessageType
-    content: string
-    uuid?: string
-  }): Promise<{ messageId: string }> {
+  async sendMessage(
+    params: {
+      target: LarkReceiveTarget
+      msgType: LarkRawMessageType
+      content: string
+      uuid?: string
+    },
+    signal?: AbortSignal
+  ): Promise<{ messageId: string }> {
+    signal?.throwIfAborted()
     if (this.failSendCardForReceiveIds.has(params.target.receiveId)) {
       throw new Error(`Simulated sendMessage failure for ${params.target.receiveIdType}`)
     }
@@ -410,17 +420,30 @@ export class MockLarkTransport implements LarkTransport {
     return { messageId }
   }
 
-  /** Same failure / thread-fallback switches as `replyCard`. */
-  async replyMessage(params: {
-    messageId: string
-    msgType: LarkRawMessageType
-    content: string
-    replyInThread: boolean
-    uuid?: string
-    strictThread?: boolean
-  }): Promise<LarkReplyResult> {
+  /**
+   * Same failure / thread-fallback switches as `replyCard`; a recalled anchor is a definite Feishu
+   * rejection (230011), `ambiguousReplyFailForMessageIds` a timeout without a Feishu answer.
+   */
+  async replyMessage(
+    params: {
+      messageId: string
+      msgType: LarkRawMessageType
+      content: string
+      replyInThread: boolean
+      uuid?: string
+      strictThread?: boolean
+    },
+    signal?: AbortSignal
+  ): Promise<LarkReplyResult> {
+    signal?.throwIfAborted()
+    if (this.ambiguousReplyFailForMessageIds.has(params.messageId)) {
+      throw new Error(`Simulated replyMessage timeout for ${params.messageId}`)
+    }
     if (this.failReplyForMessageIds.has(params.messageId)) {
-      throw new Error(`Simulated replyMessage failure (message recalled) for ${params.messageId}`)
+      throw Object.assign(new Error(`Simulated replyMessage failure (message recalled) for ${params.messageId}`), {
+        feishuCode: 230011,
+        httpStatus: 400
+      })
     }
     const shouldFallback = params.replyInThread && this.failThreadReplyForMessageIds.has(params.messageId)
     if (shouldFallback && params.strictThread) {

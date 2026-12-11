@@ -69,7 +69,9 @@ import type {
   LarkReplyResult,
   LarkTransport
 } from './lark/types'
-import { imageMessageContent, readLocalImage, redactSecrets } from './send-image'
+import { isDefiniteFeishuRejection } from './lark/types'
+import { redactSecrets } from './lark/redact'
+import { captionPayloadRefusal, imageMessageContent, readLocalImage } from './send-image'
 import {
   botTagColor,
   findBotRouteByName,
@@ -183,6 +185,8 @@ export interface BridgeEngineOptions {
   store: BridgeStore
   getSettings: () => BridgeSettings
   hasAppSecret: () => boolean
+  /** Configured App Secret, only to redact it from logs, results and panel history. */
+  getAppSecret?: () => string | null | undefined
   getTransport: () => LarkTransport | null
   getDispatcher: () => BotDispatcher
   getConnectionSnapshot: () => ConnectionSnapshot
@@ -359,15 +363,59 @@ function cardSender(transport: LarkTransport, card: Record<string, unknown>): Ou
   }
 }
 
-/** Undefined when the transport cannot send non-card messages. */
-function rawSender(transport: LarkTransport, msgType: LarkRawMessageType, content: string): OutboundSender | undefined {
+/** Undefined when the transport cannot send non-card messages. `signal` bounds every call. */
+function rawSender(
+  transport: LarkTransport,
+  msgType: LarkRawMessageType,
+  content: string,
+  signal?: AbortSignal
+): OutboundSender | undefined {
   const { replyMessage, sendMessage } = transport
   if (!replyMessage || !sendMessage) return undefined
   return {
-    reply: (params) => replyMessage.call(transport, { ...params, msgType, content }),
-    send: (params) => sendMessage.call(transport, { ...params, msgType, content })
+    reply: (params) => replyMessage.call(transport, { ...params, msgType, content }, signal),
+    send: (params) => sendMessage.call(transport, { ...params, msgType, content }, signal)
   }
 }
+
+/** Thrown by a guarded sender when a send may no longer happen; carries the outcome to return. */
+class SendRefusedError extends Error {
+  constructor(readonly outcome: CallbackOutcome) {
+    super(outcome.message ?? 'send refused')
+  }
+}
+
+/** Runs `check` (which throws `SendRefusedError`) right before every call: first try and fallbacks. */
+function guardedSender(sender: OutboundSender, check: () => void): OutboundSender {
+  return {
+    reply: async (params) => {
+      check()
+      return sender.reply(params)
+    },
+    send: async (params) => {
+      check()
+      return sender.send(params)
+    }
+  }
+}
+
+/** Two resolutions of a conversation_key still point at the same chat, thread and reply address. */
+function sameDestination(a: SendTarget, b: SendTarget): boolean {
+  return (
+    a.binding.chatId === b.binding.chatId &&
+    a.binding.chatType === b.binding.chatType &&
+    a.binding.threadOrRootId === b.binding.threadOrRootId &&
+    a.thread?.threadId === b.thread?.threadId &&
+    Boolean(a.replyHandle) === Boolean(b.replyHandle) &&
+    a.replyHandle?.ownerOpenId === b.replyHandle?.ownerOpenId
+  )
+}
+
+/**
+ * End-to-end budget of one `lark_bridge_send_image` (read, upload capped at 30 s, then the send
+ * calls on what is left), well inside an MCP caller's usual 60 s timeout.
+ */
+export const SEND_IMAGE_BUDGET_MS = 45_000
 
 /** Feishu's "app lacks the API scope" codes (or an error that names a scope). */
 function isScopeError(err: unknown): boolean {
@@ -429,6 +477,7 @@ export class BridgeEngine {
   private readonly store: BridgeStore
   private readonly getSettings: () => BridgeSettings
   private readonly hasAppSecret: () => boolean
+  private readonly getAppSecret: () => string | null | undefined
   private readonly getTransport: () => LarkTransport | null
   private readonly getDispatcher: () => BotDispatcher
   private readonly getConnectionSnapshot: () => ConnectionSnapshot
@@ -487,6 +536,7 @@ export class BridgeEngine {
     this.store = options.store
     this.getSettings = options.getSettings
     this.hasAppSecret = options.hasAppSecret
+    this.getAppSecret = options.getAppSecret ?? (() => undefined)
     this.getTransport = options.getTransport
     this.getDispatcher = options.getDispatcher
     this.getConnectionSnapshot = options.getConnectionSnapshot
@@ -2223,37 +2273,32 @@ export class BridgeEngine {
 
   /**
    * `lark_bridge_send_image`: uploads a local image (`POST /open-apis/im/v1/images`) and posts it as
-   * a new message to the conversation of `conversation_key`, resolved, authorized and routed exactly
-   * like `lark_bridge_notify` (Owner DM, allowlisted group, strictly inside a bound thread, private
-   * reply handles to the paired Owner's DM). The conversation is authorized before the file is
-   * touched, and the file passes every local check before anything is uploaded. Errors are redacted
-   * and logs carry neither the path nor chat ids.
+   * a new message to the conversation of `conversation_key`, resolved, authorized and routed like
+   * `lark_bridge_notify` (Owner DM, allowlisted group, strictly inside a thread, private reply
+   * handles to the paired Owner's DM). The conversation is authorized before the file is touched,
+   * the file passes every local check before anything is uploaded, and right before every send call
+   * (first try and fallbacks) the conversation is authorized again against the current settings,
+   * pairing and transport, so nothing changed during the upload can still receive the image. The
+   * whole call fits in `SEND_IMAGE_BUDGET_MS`; `signal` (the caller's HTTP request) cancels it, and a
+   * cancelled call never starts a send. A thread conversation never falls back to the main chat, and
+   * a group reply falls back to a new chat message only after a definite Feishu rejection.
+   * Results, logs and panel history are redacted; logs carry neither the path nor chat ids.
    */
-  async handleBotSendImage(input: { conversationKey: string; imagePath: string; caption?: string }): Promise<CallbackOutcome> {
+  async handleBotSendImage(input: {
+    conversationKey: string
+    imagePath: string
+    caption?: string
+    signal?: AbortSignal
+  }): Promise<CallbackOutcome> {
     await this.store.load()
-    const target = this.resolveSendTarget(input.conversationKey)
-    if (!target) {
-      return {
-        ok: false,
-        code: 'not_found',
-        message:
-          'Unknown conversation_key: no Feishu conversation is bound to it. Use the conversation_key from a Feishu webhook payload.'
-      }
-    }
-    const refusal = this.writeTargetRefusal(target)
-    if (refusal) return refusal
-    const transport = this.getTransport()
-    if (!transport) {
-      return {
-        ok: false,
-        code: 'unavailable',
-        message: 'Feishu transport is not connected; reconnect the Lark Bot bridge in Orca and retry.'
-      }
-    }
-    if (!transport.uploadImage || !transport.sendMessage || !transport.replyMessage) {
-      return { ok: false, code: 'unavailable', message: 'This Feishu connection cannot send images.' }
-    }
+    const gate = this.imageSendGate(input.conversationKey)
+    if ('outcome' in gate) return gate.outcome
+    const { target, transport } = gate
+    const captionIssue = captionPayloadRefusal(input.caption)
+    if (captionIssue) return { ok: false, code: 'invalid_params', message: captionIssue }
 
+    const timeout = AbortSignal.timeout(SEND_IMAGE_BUDGET_MS)
+    const budget = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout
     const read = await readLocalImage(input.imagePath)
     if (!read.ok) {
       this.log(`send_image refused before upload (${read.code})`)
@@ -2261,27 +2306,65 @@ export class BridgeEngine {
     }
     const image = read.image
     const pushId = `nimg_${randomUUID()}`
-    const promptText = `[图片] ${image.fileName}${input.caption ? `\n${input.caption}` : ''}`
+    const secrets = this.secretsToRedact()
+    const promptText = redactSecrets(`[图片] ${image.fileName}${input.caption ? `\n${input.caption}` : ''}`, secrets)
+
+    // Before the upload and before every send call: still allowed, same place, same transport, in time.
+    const recheck = (): void => {
+      if (budget.aborted) {
+        throw new SendRefusedError({
+          ok: false,
+          code: 'delivery_failed',
+          message: 'The call was cancelled or ran out of time before the image was sent; nothing was posted.',
+          notify_id: pushId
+        })
+      }
+      const now = this.imageSendGate(input.conversationKey)
+      if ('outcome' in now) throw new SendRefusedError(now.outcome)
+      if (now.transport !== transport) {
+        throw new SendRefusedError({
+          ok: false,
+          code: 'unavailable',
+          message: 'The Feishu connection changed while the image was uploading; nothing was posted. Retry.'
+        })
+      }
+      if (!sameDestination(now.target, target)) {
+        throw new SendRefusedError({
+          ok: false,
+          code: 'forbidden',
+          message: 'This conversation_key now points to a different Feishu conversation; nothing was posted.'
+        })
+      }
+    }
 
     let imageKey: string | undefined
     let reply: LarkReplyResult | undefined
     let errorMessage: string | undefined
     let message: string | undefined
     try {
-      imageKey = (await transport.uploadImage({ bytes: image.bytes, fileName: image.uploadName, mimeType: image.mime })).imageKey
+      recheck()
+      // uploadImage / sendMessage / replyMessage were checked by the gate.
+      imageKey = (await transport.uploadImage!({ bytes: image.bytes, fileName: image.uploadName, mimeType: image.mime }, budget)).imageKey
     } catch (err) {
-      errorMessage = redactSecrets(errText(err))
+      if (err instanceof SendRefusedError) return this.refusedImageSend(pushId, err)
+      errorMessage = redactSecrets(errText(err), secrets)
       message = isScopeError(err)
         ? `Feishu refused the image upload; the app needs the im:resource:upload (or im:resource) scope: ${errorMessage}`
         : `Feishu rejected the image upload: ${errorMessage}`
     }
     if (imageKey) {
       const { msgType, content } = imageMessageContent(imageKey, input.caption)
+      const sender = guardedSender(rawSender(transport, msgType, content, budget)!, recheck)
       try {
-        // rawSender is defined: sendMessage / replyMessage were checked above.
-        reply = await this.postToResolvedTargetWith(rawSender(transport, msgType, content)!, target, pushId)
+        // Right after the upload (so a refusal keeps its own code), then again before every call.
+        recheck()
+        reply = await this.postToResolvedTargetWith(sender, target, pushId, {
+          strictThreadKeys: true,
+          fallbackOn: isDefiniteFeishuRejection
+        })
       } catch (err) {
-        errorMessage = redactSecrets(errText(err))
+        if (err instanceof SendRefusedError) return this.refusedImageSend(pushId, err)
+        errorMessage = redactSecrets(errText(err), secrets)
         message = `Feishu rejected the image message: ${errorMessage}`
       }
     }
@@ -2305,6 +2388,49 @@ export class BridgeEngine {
       width: image.width,
       height: image.height
     }
+  }
+
+  /** Conversation resolved and allowed right now, on a connected transport that can send images. */
+  private imageSendGate(conversationKey: string): { target: SendTarget; transport: LarkTransport } | { outcome: CallbackOutcome } {
+    const target = this.resolveSendTarget(conversationKey)
+    if (!target) {
+      return {
+        outcome: {
+          ok: false,
+          code: 'not_found',
+          message:
+            'Unknown conversation_key: no Feishu conversation is bound to it. Use the conversation_key from a Feishu webhook payload.'
+        }
+      }
+    }
+    const refusal = this.writeTargetRefusal(target)
+    if (refusal) return { outcome: refusal }
+    const transport = this.getTransport()
+    if (!transport) {
+      return {
+        outcome: {
+          ok: false,
+          code: 'unavailable',
+          message: 'Feishu transport is not connected; reconnect the Lark Bot bridge in Orca and retry.'
+        }
+      }
+    }
+    if (!transport.uploadImage || !transport.sendMessage || !transport.replyMessage) {
+      return { outcome: { ok: false, code: 'unavailable', message: 'This Feishu connection cannot send images.' } }
+    }
+    return { target, transport }
+  }
+
+  /** A send that may no longer happen (policy changed, cancelled, out of time): nothing was posted. */
+  private refusedImageSend(pushId: string, err: SendRefusedError): CallbackOutcome {
+    this.log(`send_image ${pushId} stopped before sending (${err.outcome.code ?? 'refused'})`)
+    return err.outcome
+  }
+
+  /** Exact secrets to scrub from texts that leave the engine (logs, results, panel history). */
+  private secretsToRedact(): string[] {
+    const secret = this.getAppSecret()
+    return secret ? [secret] : []
   }
 
   private proactiveWhere(target: SendTarget): string {
@@ -2411,8 +2537,25 @@ export class BridgeEngine {
     }
   }
 
-  /** DM: plain message; bound thread: strictly inside it; other group conversations: under the last message. */
-  private newMessageTarget(target: SendTarget): NewMessageTarget {
+  /**
+   * DM: plain message; bound thread: strictly inside it; other group conversations: under the last
+   * message. `strictThreadKeys`: a group conversation whose key is a thread (`thread:<id>`, e.g. a
+   * topic a person opened) is strict too, anchored on its last message, never the main chat.
+   */
+  private newMessageTarget(target: SendTarget, options: { strictThreadKeys?: boolean } = {}): NewMessageTarget {
+    if (
+      options.strictThreadKeys &&
+      !target.thread &&
+      target.binding.chatType === 'group' &&
+      target.binding.threadOrRootId.startsWith('thread:')
+    ) {
+      return {
+        chatId: target.binding.chatId,
+        anchorMessageId: target.binding.lastMessageId || undefined,
+        replyInThread: true,
+        strictThread: true
+      }
+    }
     if (target.thread) {
       return {
         chatId: target.thread.chatId,
@@ -2441,12 +2584,13 @@ export class BridgeEngine {
   private postToResolvedTargetWith(
     sender: OutboundSender,
     target: SendTarget,
-    uuid: string
+    uuid: string,
+    options: { strictThreadKeys?: boolean; fallbackOn?: (err: unknown) => boolean } = {}
   ): Promise<LarkReplyResult & { chatId?: string }> {
     if (target.replyHandle) {
       return this.sendOwnerDmWith(sender, this.handleOwnerDm(target.replyHandle), uuid)
     }
-    return this.postNewMessageWith(sender, this.newMessageTarget(target), uuid)
+    return this.postNewMessageWith(sender, this.newMessageTarget(target, options), uuid, options)
   }
 
   /**
@@ -3342,9 +3486,16 @@ export class BridgeEngine {
     return this.postNewMessageWith(cardSender(transport, card), target, uuid)
   }
 
-  private async postNewMessageWith(sender: OutboundSender, target: NewMessageTarget, uuid: string): Promise<LarkReplyResult> {
-    if (target.anchorMessageId && target.strictThread) {
-      // A bound thread: posting anywhere else (quoted reply, main chat) would leak into the group.
+  /** `fallbackOn`: whether a failed anchor reply may become a new chat message (default: always). */
+  private async postNewMessageWith(
+    sender: OutboundSender,
+    target: NewMessageTarget,
+    uuid: string,
+    options: { fallbackOn?: (err: unknown) => boolean } = {}
+  ): Promise<LarkReplyResult> {
+    if (target.strictThread) {
+      // A thread: posting anywhere else (quoted reply, main chat) would leak into the group.
+      if (!target.anchorMessageId) throw new Error('The thread has no message to reply to; nothing was posted to the main group chat.')
       return sender.reply({
         messageId: target.anchorMessageId,
         replyInThread: true,
@@ -3360,7 +3511,9 @@ export class BridgeEngine {
           uuid: uuid.slice(0, 50)
         })
       } catch (err) {
-        this.log(`reply for ${uuid} failed, sending as a new chat message instead: ${redactSecrets(errText(err))}`)
+        // An ambiguous failure (timeout, 5xx) may already have posted the reply: no second message.
+        if (options.fallbackOn && !options.fallbackOn(err)) throw err
+        this.log(`reply for ${uuid} failed, sending as a new chat message instead: ${redactSecrets(errText(err), this.secretsToRedact())}`)
       }
     }
     const sent = await sender.send({
@@ -3636,7 +3789,8 @@ export class BridgeEngine {
         const sent = await sender.send({ target: { receiveIdType: 'chat_id', receiveId: chatId }, uuid })
         return { ...sent, chatId, repliedInThread: false }
       } catch (err) {
-        this.log(`owner DM send via chat_id failed, retrying via open_id: ${redactSecrets(errText(err))}`)
+        if (err instanceof SendRefusedError) throw err
+        this.log(`owner DM send via chat_id failed, retrying via open_id: ${redactSecrets(errText(err), this.secretsToRedact())}`)
       }
     }
     // Same uuid on purpose: Feishu sends at most one message per uuid, so a chat_id attempt that

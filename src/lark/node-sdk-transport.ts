@@ -25,7 +25,7 @@ import type {
   LarkTransport,
   LarkTransportStatus
 } from './types'
-import { BOT_INFO_TIMEOUT_MS, FEISHU_HTTP_TIMEOUT_MS, fallbackReplyUuid } from './types'
+import { BOT_INFO_TIMEOUT_MS, FEISHU_HTTP_TIMEOUT_MS, fallbackReplyUuid, isDefiniteFeishuRejection } from './types'
 
 interface SdkResponse<T> {
   code?: number
@@ -374,6 +374,9 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     replyInThread: boolean
     uuid?: string
     strictThread?: boolean
+    /** Whether a failed thread reply may be retried as a quoted reply (default: always). */
+    fallbackOn?: (err: unknown) => boolean
+    signal?: AbortSignal
   }): Promise<LarkReplyResult> {
     const attempt = async (inThread: boolean, uuid?: string): Promise<LarkReplyResult> => {
       const res = await this.call<{ message_id?: string; thread_id?: string }>('im.message.reply', {
@@ -384,7 +387,8 @@ export class FeishuNodeSdkTransport implements LarkTransport {
           content: params.content,
           reply_in_thread: inThread,
           ...(uuid ? { uuid } : {})
-        }
+        },
+        ...(params.signal ? { signal: params.signal } : {})
       })
       const data = res.data ?? {}
       if (!data.message_id) throw new Error('Feishu node-sdk im.message.reply returned no message_id')
@@ -399,7 +403,8 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     if (params.strictThread) return attempt(true, params.uuid)
     try {
       return await attempt(true, params.uuid)
-    } catch {
+    } catch (err) {
+      if (params.fallbackOn && !params.fallbackOn(err)) throw err
       return attempt(false, fallbackReplyUuid(params.uuid))
     }
   }
@@ -533,24 +538,30 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     return this.createMessage(params.target, 'interactive', JSON.stringify(params.card), params.uuid)
   }
 
-  async sendMessage(params: {
-    target: LarkReceiveTarget
-    msgType: LarkRawMessageType
-    content: string
-    uuid?: string
-  }): Promise<{ messageId: string }> {
-    return this.createMessage(params.target, params.msgType, params.content, params.uuid)
+  async sendMessage(
+    params: {
+      target: LarkReceiveTarget
+      msgType: LarkRawMessageType
+      content: string
+      uuid?: string
+    },
+    signal?: AbortSignal
+  ): Promise<{ messageId: string }> {
+    return this.createMessage(params.target, params.msgType, params.content, params.uuid, signal)
   }
 
-  async replyMessage(params: {
-    messageId: string
-    msgType: LarkRawMessageType
-    content: string
-    replyInThread: boolean
-    uuid?: string
-    strictThread?: boolean
-  }): Promise<LarkReplyResult> {
-    return this.sendReply(params)
+  async replyMessage(
+    params: {
+      messageId: string
+      msgType: LarkRawMessageType
+      content: string
+      replyInThread: boolean
+      uuid?: string
+      strictThread?: boolean
+    },
+    signal?: AbortSignal
+  ): Promise<LarkReplyResult> {
+    return this.sendReply({ ...params, fallbackOn: isDefiniteFeishuRejection, signal })
   }
 
   /**
@@ -569,7 +580,8 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     target: LarkReceiveTarget,
     msgType: 'interactive' | LarkRawMessageType,
     content: string,
-    uuid: string | undefined
+    uuid: string | undefined,
+    signal?: AbortSignal
   ): Promise<{ messageId: string }> {
     const res = await this.call<{ message_id?: string }>('im.message.create', {
       method: 'POST',
@@ -580,7 +592,8 @@ export class FeishuNodeSdkTransport implements LarkTransport {
         msg_type: msgType,
         content,
         ...(uuid ? { uuid } : {})
-      }
+      },
+      ...(signal ? { signal } : {})
     })
     const messageId = res.data?.message_id
     if (!messageId) throw new Error('Feishu node-sdk im.message.create returned no message_id')

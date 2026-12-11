@@ -14,12 +14,13 @@ import { encodePng } from './lark/image-fit'
 import { FeishuDirectTransport } from './lark/feishu-transport'
 import { FeishuNodeSdkTransport } from './lark/node-sdk-transport'
 import type { LarkIncomingMessage } from './lark/types'
+import { redactSecrets } from './lark/redact'
 import { MockLarkTransport } from './mock-transport'
 import {
+  captionPayloadRefusal,
   imageMessageContent,
   LOCAL_IMAGE_MAX_BYTES,
   readLocalImage,
-  redactSecrets,
   sensitivePathReason,
   sniffImageStrict
 } from './send-image'
@@ -252,7 +253,7 @@ test('send_image file checks: protected locations are refused on the raw and the
   // Raw path: refused before the filesystem is touched (the file does not even exist).
   await expectRefused('/etc/screenshot.png', 'forbidden', /protected location \(\/etc\)/)
   await expectRefused('~/.ssh/qr.png', 'forbidden', /protected location \(\.ssh\)/)
-  await expectRefused('/tmp/../etc/x.png', 'forbidden', /protected location/)
+  await expectRefused('/tmp/../etc/x.png', 'invalid_params', /must not contain "\.\." segments/)
 
   await withTempDir(async (dir) => {
     // Real files inside protected folders, and links from an innocent folder into them.
@@ -712,7 +713,8 @@ test('callback route and MCP: lark_bridge_send_image validates input, lists its 
     onGetImage: ok,
     onGetImages: ok,
     onReadFile: ok,
-    async onSendImage(input) {
+    async onSendImage({ signal, ...input }) {
+      assert.ok(signal instanceof AbortSignal && !signal.aborted, 'the handler gets the live request signal')
       seen.push(input)
       return { ok: true, delivery: 'new_message', message_id: 'om_img' }
     }
@@ -808,5 +810,304 @@ test('callback route and MCP: lark_bridge_send_image validates input, lists its 
   } finally {
     await server.stop()
     await rm(dir, { recursive: true, force: true })
+  }
+})
+
+// ---------------------------------------------------------------------------------------------
+// Review follow-ups: re-check before send, redaction, strict human threads, tiny WebP, token retry,
+// budget / caller abort, no duplicate on ambiguous errors, `..` paths, caption payload size.
+
+/** A real lossless 1x1 transparent WebP (28 bytes; libwebp `dwebp` / `webpinfo` decode it). */
+const VP8L_1X1 = new Uint8Array([
+  0x52, 0x49, 0x46, 0x46, 0x14, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c,
+  0x08, 0x00, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00, 0x10, 0x88, 0x88, 0x08
+])
+
+test('send_image file checks: a 28-byte lossless (VP8L) WebP passes; `..` segments are refused before normalisation', async () => {
+  await withTempDir(async (dir) => {
+    assert.equal(VP8L_1X1.length, 28)
+    const tiny = await readLocalImage(await put(dir, 'tiny.webp', VP8L_1X1))
+    assert.ok(tiny.ok, tiny.ok ? '' : tiny.message)
+    if (tiny.ok) {
+      assert.equal(tiny.image.mime, 'image/webp')
+      assert.equal(tiny.image.width, 1)
+      assert.equal(tiny.image.height, 1)
+    }
+    await expectRefused(await put(dir, 'cut-lossless.webp', VP8L_1X1.subarray(0, 24)), 'invalid_params', /WebP header is corrupted or truncated/)
+
+    // `<symlinked dir>/..` means the link target's parent to the OS but `shots/` lexically: refused.
+    await put(dir, 'real.png', pngBytes())
+    await put(dir, 'elsewhere/deep/x.png', pngBytes())
+    await mkdir(join(dir, 'shots'))
+    await symlink(join(dir, 'elsewhere/deep'), join(dir, 'shots/link'))
+    for (const raw of [`${dir}/shots/link/../real.png`, `${dir}/shots/../real.png`, '~/../x.png', `${dir}\\..\\real.png`]) {
+      await expectRefused(raw, 'invalid_params', /must not contain "\.\." segments/)
+    }
+    // Names that merely contain dots are fine.
+    assert.ok((await readLocalImage(await put(dir, '..shot..png', pngBytes()))).ok)
+  })
+})
+
+test('send_image caption: the encoded post must fit one Feishu message; an oversized one is refused before upload', async () => {
+  assert.equal(captionPayloadRefusal(undefined), undefined)
+  assert.equal(captionPayloadRefusal('   '), undefined)
+  assert.equal(captionPayloadRefusal('回'.repeat(4000)), undefined, '4000 CJK characters fit')
+  const manyLines = `${'a\n'.repeat(1999)}a`
+  assert.match(captionPayloadRefusal(manyLines) ?? '', /too large for one Feishu message \(\d+ KB encoded, at most 24 KB\)/)
+
+  const { transport, dispatched, engine, dir, shot } = await setup()
+  try {
+    await transport.simulateIncoming(msg({ messageId: 'om_dm', chatId: 'oc_owner_dm', chatType: 'p2p', text: '截图' }))
+    const refused = await engine.handleBotSendImage({ conversationKey: dispatched[0].conversation_key, imagePath: shot, caption: manyLines })
+    assert.equal(refused.code, 'invalid_params')
+    assert.equal(transport.imageUploads.length + transport.rawMessages.length, 0)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('direct transport: a rejected cached tenant token is dropped and the upload retried once with a fresh one', async () => {
+  const calls: Array<{ url: string; auth?: string }> = []
+  const tokens = ['t-firsttenanttoken0123456789', 't-secondtenanttoken012345678']
+  let uploadCode = 0
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input)
+    const auth = (init?.headers as Record<string, string> | undefined)?.Authorization
+    calls.push({ url, auth })
+    if (url.endsWith('/tenant_access_token/internal')) return json({ code: 0, tenant_access_token: tokens.shift(), expire: 7200 })
+    if (auth === 'Bearer t-firsttenanttoken0123456789') return json({ code: 99991663, msg: 'Invalid access token for authorization.' }, 400)
+    if (uploadCode) return json({ code: uploadCode, msg: 'image format invalid' }, 400)
+    return json({ code: 0, data: { image_key: 'img_v3_after_refresh' } })
+  }) as typeof fetch
+  const logs: string[] = []
+  const t = new FeishuDirectTransport({ appId: 'cli_x', appSecret: 'app-secret-value', domain: 'https://open.feishu.test', fetchImpl, log: (m) => logs.push(m) })
+  assert.deepEqual(await t.uploadImage({ bytes: pngBytes(), fileName: 'image.png', mimeType: 'image/png' }), { imageKey: 'img_v3_after_refresh' })
+  assert.deepEqual(calls.map((c) => [c.url.replace('https://open.feishu.test', ''), c.auth ?? null]), [
+    ['/open-apis/auth/v3/tenant_access_token/internal', null],
+    ['/open-apis/im/v1/images', 'Bearer t-firsttenanttoken0123456789'],
+    ['/open-apis/auth/v3/tenant_access_token/internal', null],
+    ['/open-apis/im/v1/images', 'Bearer t-secondtenanttoken012345678']
+  ])
+  assert.equal(logs.join('\n').includes('t-firsttenanttoken'), false)
+  // The refreshed token stays cached; other errors are not retried.
+  uploadCode = 234011
+  await assert.rejects(t.uploadImage({ bytes: pngBytes(), fileName: 'image.png', mimeType: 'image/png' }), /code=234011/)
+  assert.equal(calls.length, 5, 'one upload, no token fetch, no retry')
+})
+
+test('transports: raw replies never fall back after an ambiguous error (no duplicate); a definite rejection does, with a redacted log', async () => {
+  const replies: Array<Record<string, unknown>> = []
+  let replyMode: 'ambiguous-html' | 'network' | 'definite' = 'ambiguous-html'
+  const appSecret = 'app-secret-value-0123456789'
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input)
+    if (url.endsWith('/tenant_access_token/internal')) return json({ code: 0, tenant_access_token: FAKE_TOKEN, expire: 7200 })
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+    replies.push(body)
+    if (body.reply_in_thread === false) return json({ code: 0, data: { message_id: 'om_quoted' } })
+    if (replyMode === 'network') throw new TypeError('fetch failed')
+    if (replyMode === 'ambiguous-html') return new Response('<html>502 Bad Gateway</html>', { status: 502 })
+    return json({ code: 230071, msg: `thread not allowed; Authorization: Bearer ${FAKE_TOKEN} secret ${appSecret}` }, 400)
+  }) as typeof fetch
+  const logs: string[] = []
+  const t = new FeishuDirectTransport({ appId: 'cli_x', appSecret, domain: 'https://open.feishu.test', fetchImpl, log: (m) => logs.push(m) })
+  const params = { messageId: 'om_a', msgType: 'image' as const, content: '{"image_key":"k"}', replyInThread: true, uuid: 'u1' }
+
+  for (const mode of ['ambiguous-html', 'network'] as const) {
+    replyMode = mode
+    replies.length = 0
+    await assert.rejects(t.replyMessage(params))
+    assert.equal(replies.length, 1, `${mode}: exactly one reply attempt`)
+  }
+  replyMode = 'definite'
+  replies.length = 0
+  assert.equal((await t.replyMessage(params)).messageId, 'om_quoted')
+  assert.deepEqual(replies.map((r) => [r.reply_in_thread, r.uuid]), [[true, 'u1'], [false, 'u1-fb']])
+  const warning = logs.find((l) => l.includes('falling back to quoted reply'))
+  assert.ok(warning, 'the recovered error is logged')
+  assert.equal(warning.includes(FAKE_TOKEN), false, 'token redacted')
+  assert.equal(warning.includes(appSecret), false, 'App Secret redacted')
+  // Cards keep their existing fallback on any error.
+  replyMode = 'network'
+  replies.length = 0
+  assert.equal((await t.replyCard({ messageId: 'om_a', card: {}, replyInThread: true, uuid: 'c1' })).messageId, 'om_quoted')
+  assert.equal(replies.length, 2)
+
+  // node-sdk: same rule (Axios-style definite rejection falls back; a timeout does not).
+  const sdkCalls: Array<Record<string, unknown> | undefined> = []
+  let sdkFailure: unknown = new Error('timeout of 10000ms exceeded')
+  class Client {
+    request = async (req: { data?: Record<string, unknown> }) => {
+      sdkCalls.push(req.data)
+      if (req.data?.reply_in_thread === true) throw sdkFailure
+      return { code: 0, data: { message_id: 'om_sdk_quoted' } }
+    }
+  }
+  const sdk = new FeishuNodeSdkTransport({ Client } as unknown as ConstructorParameters<typeof FeishuNodeSdkTransport>[0], {
+    appId: 'cli_x',
+    appSecret: 's',
+    domain: 'https://open.feishu.test'
+  })
+  await assert.rejects(sdk.replyMessage(params), /timeout/)
+  assert.equal(sdkCalls.length, 1)
+  sdkFailure = Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: { code: 230071 } } })
+  assert.equal((await sdk.replyMessage(params)).messageId, 'om_sdk_quoted')
+  assert.equal(sdkCalls.length, 3)
+})
+
+test('send_image re-checks the conversation after the upload: de-listing, owner-dm and revocation mid-upload stop the send', async () => {
+  const { worker, transport, dispatched, engine, dir, shot } = await setup({ groupReplyMode: 'in-place' })
+  try {
+    await transport.simulateIncoming(msg({ messageId: 'om_group', text: '@_user_1 /Rotta 出图', mentions: BOT_MENTION }))
+    const groupKey = dispatched[0].conversation_key
+
+    transport.onUploadImage = async () => {
+      await worker.request('bridge.updateSettings', { allowedChatIds: '' })
+    }
+    const delisted = await engine.handleBotSendImage({ conversationKey: groupKey, imagePath: shot })
+    assert.equal(delisted.code, 'forbidden')
+    assert.match(delisted.message ?? '', /no longer in the allowedChatIds allowlist/)
+    assert.equal(transport.imageUploads.length, 1, 'the upload happened')
+    assert.equal(transport.rawMessages.length, 0, 'but nothing was sent')
+
+    await worker.request('bridge.updateSettings', { allowedChatIds: 'oc_grp' })
+    transport.onUploadImage = async () => {
+      await worker.request('bridge.updateSettings', { groupReplyMode: 'owner-dm' })
+    }
+    const privacy = await engine.handleBotSendImage({ conversationKey: groupKey, imagePath: shot })
+    assert.equal(privacy.code, 'forbidden')
+    assert.match(privacy.message ?? '', /groupReplyMode is currently owner-dm/)
+    assert.equal(transport.rawMessages.length, 0)
+
+    // Private handle: the Owner revoked while uploading.
+    transport.onUploadImage = undefined
+    await transport.simulateIncoming(msg({ messageId: 'om_private', text: '@_user_1 /Rotta 私发', mentions: BOT_MENTION }))
+    const handle = dispatched.at(-1)!.conversation_key
+    assert.match(handle, /^priv_/)
+    transport.onUploadImage = async () => {
+      await engine.revokeOwnerPairing()
+    }
+    assert.equal((await engine.handleBotSendImage({ conversationKey: handle, imagePath: shot })).code, 'forbidden')
+    assert.equal(transport.rawMessages.length, 0)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('send_image budget and abort: a cancelled call never uploads or sends late', async () => {
+  const { transport, dispatched, engine, dir, shot } = await setup()
+  try {
+    await transport.simulateIncoming(msg({ messageId: 'om_dm', chatId: 'oc_owner_dm', chatType: 'p2p', text: '截图' }))
+    const key = dispatched[0].conversation_key
+    const before = new AbortController()
+    before.abort()
+    const early = await engine.handleBotSendImage({ conversationKey: key, imagePath: shot, signal: before.signal })
+    assert.equal(early.code, 'delivery_failed')
+    assert.match(early.message ?? '', /cancelled or ran out of time before the image was sent; nothing was posted/)
+    assert.equal(transport.imageUploads.length, 0)
+
+    const during = new AbortController()
+    transport.onUploadImage = () => during.abort()
+    const late = await engine.handleBotSendImage({ conversationKey: key, imagePath: shot, signal: during.signal })
+    assert.equal(late.code, 'delivery_failed')
+    assert.equal(transport.imageUploads.length, 1)
+    assert.equal(transport.rawMessages.length, 0, 'no image after the caller gave up')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('send_image routing: no duplicate on an ambiguous group reply; a person-opened thread stays strictly in the thread', async () => {
+  const { transport, dispatched, engine, dir, shot } = await setup({ groupReplyMode: 'in-place' })
+  try {
+    await transport.simulateIncoming(msg({ messageId: 'om_group', text: '@_user_1 /Rotta 出图', mentions: BOT_MENTION }))
+    const groupKey = dispatched[0].conversation_key
+    transport.ambiguousReplyFailForMessageIds.add('om_group')
+    const ambiguous = await engine.handleBotSendImage({ conversationKey: groupKey, imagePath: shot })
+    assert.equal(ambiguous.code, 'delivery_failed')
+    assert.equal(transport.rawMessages.length, 0, 'no second message in the main chat')
+    transport.ambiguousReplyFailForMessageIds.clear()
+
+    // A topic opened by a person (no Bot thread binding): its key is a thread key.
+    await transport.simulateIncoming(
+      msg({ messageId: 'om_in_topic', threadId: 'omt_human', rootId: 'om_topic_root', text: '@_user_1 /Rotta 话题里出图', mentions: BOT_MENTION })
+    )
+    const topicKey = dispatched.at(-1)!.conversation_key
+    const inTopic = await engine.handleBotSendImage({ conversationKey: topicKey, imagePath: shot })
+    assert.equal(inTopic.ok, true, inTopic.message)
+    const posted = transport.rawMessages.at(-1)!
+    assert.equal(posted.targetMessageId, 'om_in_topic')
+    assert.equal(posted.replyInThread, true)
+    assert.equal(posted.strictThread, true)
+
+    // The anchor recalled (definite rejection): fail closed, never the main chat.
+    transport.failReplyForMessageIds.add('om_in_topic')
+    const recalled = await engine.handleBotSendImage({ conversationKey: topicKey, imagePath: shot })
+    assert.equal(recalled.code, 'delivery_failed')
+    assert.equal(transport.rawMessages.at(-1), posted)
+    assert.equal(transport.rawMessages.some((m) => m.target?.receiveId === 'oc_grp'), false)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('send_image panel history is redacted (tokens, App Secret) on a successful send', async () => {
+  const { worker, transport, dispatched, engine, dir } = await setup()
+  try {
+    const shot = await put(dir, 'token=t-filenametoken0123456789.png', pngBytes())
+    await transport.simulateIncoming(msg({ messageId: 'om_dm', chatId: 'oc_owner_dm', chatType: 'p2p', text: '截图' }))
+    const caption = 'deploy log: Bearer t-captiontoken0123456789abc and unit-test-app-secret'
+    const sent = await engine.handleBotSendImage({ conversationKey: dispatched[0].conversation_key, imagePath: shot, caption })
+    assert.equal(sent.ok, true, sent.message)
+    const history = JSON.stringify(await worker.request('bridge.getSnapshot'))
+    for (const secret of ['t-captiontoken0123456789abc', 'unit-test-app-secret', 't-filenametoken0123456789']) {
+      assert.equal(history.includes(secret), false, `${secret} kept out of panel history`)
+    }
+    assert.match(history, /\[图片\]/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('callback route: the handler signal aborts when the HTTP caller disconnects', async () => {
+  let entered!: () => void
+  const enteredP = new Promise<void>((r) => (entered = r))
+  let sawAbort!: (aborted: boolean) => void
+  const sawAbortP = new Promise<boolean>((r) => (sawAbort = r))
+  const ok = async (): Promise<CallbackOutcome> => ({ ok: true })
+  const handlers: CallbackHandlers = {
+    onProgress: ok, onComplete: ok, onFail: ok, onNotify: ok, onOpenThread: ok, onItemCard: ok, onAsk: ok,
+    onChatHistory: ok, onGetImage: ok, onGetImages: ok, onReadFile: ok,
+    async onSendImage({ signal }) {
+      entered()
+      const aborted = await new Promise<boolean>((r) => {
+        const timer = setTimeout(() => r(false), 3000)
+        signal?.addEventListener('abort', () => {
+          clearTimeout(timer)
+          r(true)
+        })
+      })
+      sawAbort(aborted)
+      return { ok: true }
+    }
+  }
+  const server = new LocalCallbackServer({ runtimeFilePath: null, token: 'tok', handlers })
+  const { callbackUrl } = await server.start()
+  try {
+    const client = new AbortController()
+    const pending = fetch(`${callbackUrl}/callback/send-image`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer tok', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ conversation_key: 'conv_a', image_path: '/tmp/a.png' }),
+      signal: client.signal
+    }).catch(() => undefined)
+    await enteredP
+    client.abort()
+    await pending
+    assert.equal(await sawAbortP, true)
+  } finally {
+    await server.stop()
   }
 })

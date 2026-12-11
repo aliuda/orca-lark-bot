@@ -1,7 +1,7 @@
 // `lark_bridge_send_image`: the local-file path policy, a bounded descriptor-based read, the format
-// checks, the Feishu message content and error redaction. The plugin worker can read anything the user
-// can, so every check fails closed and runs before any byte leaves the machine:
-//   - absolute path (or ~/...), no NUL, at most 4096 characters;
+// checks and the Feishu message content. The plugin worker can read anything the user can, so every
+// check fails closed and runs before any byte leaves the machine:
+//   - absolute path (or ~/...), no NUL, no `..` segment, at most 4096 characters;
 //   - extension .png / .jpg / .jpeg / .gif / .webp on the given path AND on its real path;
 //   - protected locations (keys, credentials, VCS internals, system configuration) refused on the
 //     raw path, its lexical normalisation and its realpath;
@@ -24,6 +24,13 @@ import type { LarkRawMessageType } from './lark/types'
 export const LOCAL_IMAGE_MAX_BYTES = 10 * 1024 * 1024
 export const LOCAL_IMAGE_PATH_MAX_CHARS = 4096
 export const IMAGE_CAPTION_MAX_CHARS = 4000
+/**
+ * Largest captioned `post` content, measured JSON-encoded as it sits in the request body. Feishu
+ * caps a rich-text message request at 30 KB; the rest of the body (receive_id, uuid...) is small.
+ */
+export const IMAGE_POST_MAX_BYTES = 24 * 1024
+/** Stand-in image_key for sizing a caption before the upload (real keys are about 40-60 chars). */
+const SIZING_IMAGE_KEY = `img_v3_${'0'.repeat(57)}`
 
 const EXTENSION_MIME: Readonly<Record<string, ImageMime>> = {
   '.png': 'image/png',
@@ -237,6 +244,11 @@ export async function readLocalImage(input: string): Promise<LocalImageResult> {
   if (raw.length > LOCAL_IMAGE_PATH_MAX_CHARS || raw.includes('\0')) {
     return fail('invalid_params', 'image_path is not a valid file path.')
   }
+  // `..` is refused outright: lexical normalisation and the OS disagree on `<symlinked dir>/..`,
+  // so the checked path and the opened file could differ.
+  if (raw.split(/[\\/]+/).includes('..')) {
+    return fail('invalid_params', 'image_path must not contain ".." segments; pass the resolved absolute path.')
+  }
   const expanded = raw === '~' || raw.startsWith('~/') ? `${homedir()}${raw.slice(1)}` : raw
   if (!isAbsolute(expanded)) return fail('invalid_params', 'image_path must be an absolute path (or start with ~/).')
   const lexical = resolve(expanded)
@@ -355,15 +367,13 @@ export function imageMessageContent(imageKey: string, caption?: string): { msgTy
 }
 
 /**
- * Removes credentials from an error text before it is logged or returned to the Bot: bearer
- * headers, `key: value` pairs of secret-looking keys, and Feishu tenant / user tokens (`t-…`, `u-…`).
+ * Why a caption cannot go into one Feishu `post` message (its JSON-encoded size), or undefined.
+ * Checked before the file is read or uploaded.
  */
-export function redactSecrets(text: string): string {
-  return text
-    .replace(/Bearer\s+[^\s"',;]+/gi, 'Bearer [redacted]')
-    .replace(
-      /("?\b(?:app_secret|appsecret|tenant_access_token|app_access_token|user_access_token|access_token|refresh_token|authorization|secret|token)"?\s*[:=]\s*)"?[^\s"',}]+"?/gi,
-      '$1[redacted]'
-    )
-    .replace(/\b[tu]-[A-Za-z0-9_.-]{16,}/g, '[redacted]')
+export function captionPayloadRefusal(caption?: string): string | undefined {
+  const { msgType, content } = imageMessageContent(SIZING_IMAGE_KEY, caption)
+  if (msgType !== 'post') return undefined
+  const bytes = new TextEncoder().encode(JSON.stringify(content)).length
+  if (bytes <= IMAGE_POST_MAX_BYTES) return undefined
+  return `The caption is too large for one Feishu message (${Math.ceil(bytes / 1024)} KB encoded, at most ${IMAGE_POST_MAX_BYTES / 1024} KB); shorten it or send the text with lark_bridge_notify.`
 }

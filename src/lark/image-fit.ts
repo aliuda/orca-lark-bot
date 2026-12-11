@@ -58,13 +58,16 @@ export function readImageSize(bytes: Uint8Array, mime: ImageMime): ImageSize | u
     return { width: bytes[6] | (bytes[7] << 8), height: bytes[8] | (bytes[9] << 8) }
   }
   if (mime === 'image/webp') {
-    if (bytes.length < 30) return undefined
+    if (bytes.length < 16) return undefined
     const kind = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15])
-    if (kind === 'VP8 ') return { width: (bytes[26] | (bytes[27] << 8)) & 0x3fff, height: (bytes[28] | (bytes[29] << 8)) & 0x3fff }
+    // Lossless headers end at byte 25: a tiny VP8L file (a 1x1 is 28 bytes) is shorter than 30.
     if (kind === 'VP8L') {
+      if (bytes.length < 25) return undefined
       const bits = bytes[21] | (bytes[22] << 8) | (bytes[23] << 16) | (bytes[24] << 24)
       return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 }
     }
+    if (bytes.length < 30) return undefined
+    if (kind === 'VP8 ') return { width: (bytes[26] | (bytes[27] << 8)) & 0x3fff, height: (bytes[28] | (bytes[29] << 8)) & 0x3fff }
     if (kind === 'VP8X') {
       return {
         width: 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16)),

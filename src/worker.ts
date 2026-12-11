@@ -247,6 +247,7 @@ export class BridgeWorkerController {
       store: this.store,
       getSettings: () => this.settings,
       hasAppSecret: () => Boolean(this.appSecret && this.appSecret.trim().length > 0),
+      getAppSecret: () => this.appSecret,
       getTransport: () => this.transport,
       getDispatcher: () => this.dispatcher,
       getConnectionSnapshot: () => this.buildConnectionSnapshot(),

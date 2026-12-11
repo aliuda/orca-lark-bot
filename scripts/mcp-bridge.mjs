@@ -250,11 +250,11 @@ const TOOLS = [
         },
         image_path: {
           type: 'string',
-          description: 'Absolute path (or ~/...) of a local .png, .jpg, .jpeg, .gif or .webp file, at most 10 MB.'
+          description: 'Absolute path (or ~/..., no ".." segments) of a local .png, .jpg, .jpeg, .gif or .webp file, at most 10 MB.'
         },
         caption: {
           type: 'string',
-          description: 'Optional plain-text caption (up to 4000 characters), shown above the image in the same message.'
+          description: 'Optional plain-text caption (up to 4000 characters, and the message must fit Feishu\'s size limit), shown above the image in the same message.'
         }
       },
       required: ['conversation_key', 'image_path']

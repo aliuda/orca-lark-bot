@@ -184,10 +184,14 @@ orca automations create \
 
 `lark_bridge_send_image` 说明：
 
-- **先鉴权再读文件**：`conversation_key` 走和 `lark_bridge_notify` 同一套校验（未知 key → `not_found`；群已移出白名单、Owner 换绑、换了飞书应用、`owner-dm` 下写公开群或话题 → `forbidden`），通过之后才碰本地文件。
+- **先鉴权再读文件，发送前再鉴权**：`conversation_key` 走和 `lark_bridge_notify` 同一套校验（未知 key → `not_found`；群已移出白名单、Owner 换绑、换了飞书应用、`owner-dm` 下写公开群或话题 → `forbidden`），通过之后才碰本地文件；上传完成后、每次发送调用（含回退）之前按当前设置、配对和长连接再查一遍，上传期间撤销的会话收不到图片。
+- **不重复、不漏出话题**：话题的 key（包括别人在群里开的话题）只在话题里回复，锚点消息不可用时直接失败，绝不落到群主时间线；群里回复超时或 5xx 这类结果不确定的错误不会再补发一条新消息（只有飞书明确拒绝时才改发到群里）。
+- **限时与取消**：整次调用（读文件、上传最多 30 秒、发送）控制在 45 秒内；调用方断开 HTTP 请求时立即停止，不会晚到补发。上传遇到租户 token 失效会刷新后重试一次。
+- **路径**：必须是绝对路径（或 `~/`），含 `..` 段的路径直接拒绝。
+- **图注**：纯文本，最多 4000 字，且整条 `post` 消息编码后不超过 24 KB（飞书富文本消息上限 30 KB），超出时上传前就返回 `invalid_params`。
 - **只发图片**：扩展名只认 `.png` / `.jpg` / `.jpeg` / `.gif` / `.webp`，文件头（magic bytes）必须是同一种格式且能读出宽高；大小必须 `> 0` 且 `≤ 10 MB`。目录、FIFO、socket、设备文件一律拒绝；符号链接按真实路径（`realpath`）再查一遍扩展名和路径规则；读取用 `O_NOFOLLOW | O_NONBLOCK` 打开后 `fstat` 核对同一个 inode，最多读 `size + 1` 字节，读的过程中文件被替换或改大小直接拒绝。
 - **受保护位置**（原始路径和真实路径都查，大小写不敏感）：`.ssh`、`.aws`、`.gnupg`、`.kube`、`.docker`、`.git`、`.env` / `.env.*`、`.netrc`、`settings.json`、`credentials`、`secrets`、钥匙串（`Keychains`）、`/etc`、`/private/etc`、`/dev` 等，以及本插件的 `~/.orca-lark-bot-bridge`。`/tmp`、`/private/tmp`、`/var/folders`、项目目录、`~/Library/Application Support/orca/...` 下的截图和产物照常可发。
-- **不外泄**：上传时文件名一律为 `image.<扩展名>`，不带本地文件名；错误信息、日志和面板记录都会抹掉 token / Authorization / app secret，日志不含本地路径和 chat_id。
+- **不外泄**：上传时文件名一律为 `image.<扩展名>`，不带本地文件名；错误信息、日志和面板记录（含图注和文件名）都会抹掉 token / Authorization / 已配置的 App Secret，日志不含本地路径和 chat_id。
 - 需要额外开通 **`im:resource:upload`**（或 `im:resource`）权限，缺权限时返回 `delivery_failed` 并提示该权限。
 
 私聊、`owner-dm` 私密回复和明确要公开推送的 `in-place` 群聊都可按下面的方式异步交付。沿用唤醒本轮的 webhook 提供的 `conversation_key`，已有 Bot 提示词和 `pick=` 配置可直接使用。
