@@ -648,6 +648,7 @@ test('callback route validates lark_bridge_get_image; MCP results carry the pict
     onAsk: ok,
     onChatHistory: ok,
     onReadFile: ok,
+    onSendImage: ok,
     async onGetImages(input) {
       seen.push(input)
       return {

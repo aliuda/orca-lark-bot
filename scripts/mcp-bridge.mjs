@@ -236,6 +236,29 @@ const TOOLS = [
       },
       required: ['file']
     }
+  },
+  {
+    name: 'lark_bridge_send_image',
+    description:
+      'Send a local image file (screenshot, chart, rendered artifact) into the Feishu conversation of `conversation_key`, at any time, like lark_bridge_notify: the paired Owner DM, an allowlisted group, or inside a thread for a thread conversation_key. Only .png / .jpg / .jpeg / .gif / .webp files up to 10 MB whose content matches the extension; paths in protected locations (.ssh, .aws, .git, .env, settings.json, /etc, keychains, credential stores) are refused. Without caption it posts one image message; with caption it posts one message with the caption text above the image. Returns { message_id, name, mime_type, bytes, width, height }.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversation_key: {
+          type: 'string',
+          description: 'Opaque conversation_key from an earlier Feishu webhook payload or lark_bridge_open_thread (DM, group, thread or private reply handle).'
+        },
+        image_path: {
+          type: 'string',
+          description: 'Absolute path (or ~/...) of a local .png, .jpg, .jpeg, .gif or .webp file, at most 10 MB.'
+        },
+        caption: {
+          type: 'string',
+          description: 'Optional plain-text caption (up to 4000 characters), shown above the image in the same message.'
+        }
+      },
+      required: ['conversation_key', 'image_path']
+    }
   }
 ]
 
@@ -250,7 +273,8 @@ const ROUTE_BY_TOOL = {
   lark_bridge_chat_history: '/callback/chat-history',
   lark_bridge_get_image: '/callback/get-image',
   lark_bridge_get_images: '/callback/get-images',
-  lark_bridge_read_file: '/callback/read-file'
+  lark_bridge_read_file: '/callback/read-file',
+  lark_bridge_send_image: '/callback/send-image'
 }
 
 /**

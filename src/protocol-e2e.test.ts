@@ -116,6 +116,9 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
       async onReadFile() {
         return { ok: true }
       },
+      async onSendImage() {
+        return { ok: true }
+      },
       async onGetImage() {
         return { ok: true }
       },
@@ -239,7 +242,8 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
         'lark_bridge_chat_history',
         'lark_bridge_get_images',
         'lark_bridge_get_image',
-        'lark_bridge_read_file'
+        'lark_bridge_read_file',
+        'lark_bridge_send_image'
       ]
     )
     const notifyResult = responses.find((r) => r.id === 5)?.result as {
@@ -397,6 +401,9 @@ test('LocalCallbackServer owner-checked stop preserves newer instance runtime.js
       async onReadFile() {
         return { ok: true }
       },
+      async onSendImage() {
+        return { ok: true }
+      },
       async onGetImage() {
         return { ok: true }
       },
@@ -436,6 +443,9 @@ test('LocalCallbackServer owner-checked stop preserves newer instance runtime.js
         return { ok: true }
       },
       async onReadFile() {
+        return { ok: true }
+      },
+      async onSendImage() {
         return { ok: true }
       },
       async onGetImage() {

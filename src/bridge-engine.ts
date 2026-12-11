@@ -64,9 +64,12 @@ import type {
   LarkHistoryContainer,
   LarkIncomingMessage,
   LarkMessageItem,
+  LarkRawMessageType,
+  LarkReceiveTarget,
   LarkReplyResult,
   LarkTransport
 } from './lark/types'
+import { imageMessageContent, readLocalImage, redactSecrets } from './send-image'
 import {
   botTagColor,
   findBotRouteByName,
@@ -337,6 +340,39 @@ interface NewMessageTarget {
   replyInThread: boolean
   /** Bound thread: must land in the thread; never falls back to a quoted reply or the main chat. */
   strictThread?: boolean
+}
+
+/**
+ * One fresh outbound message (an interactive card, or a raw image / post message) as the two Feishu
+ * calls the routing helpers choose between: a reply to an anchor message, or a new chat message.
+ * Keeps DM / group / thread / Owner-DM routing in one place whatever the message type.
+ */
+interface OutboundSender {
+  reply(params: { messageId: string; replyInThread: boolean; strictThread?: boolean; uuid?: string }): Promise<LarkReplyResult>
+  send(params: { target: LarkReceiveTarget; uuid?: string }): Promise<{ messageId: string }>
+}
+
+function cardSender(transport: LarkTransport, card: Record<string, unknown>): OutboundSender {
+  return {
+    reply: (params) => transport.replyCard({ ...params, card }),
+    send: (params) => transport.sendCard({ ...params, card })
+  }
+}
+
+/** Undefined when the transport cannot send non-card messages. */
+function rawSender(transport: LarkTransport, msgType: LarkRawMessageType, content: string): OutboundSender | undefined {
+  const { replyMessage, sendMessage } = transport
+  if (!replyMessage || !sendMessage) return undefined
+  return {
+    reply: (params) => replyMessage.call(transport, { ...params, msgType, content }),
+    send: (params) => sendMessage.call(transport, { ...params, msgType, content })
+  }
+}
+
+/** Feishu's "app lacks the API scope" codes (or an error that names a scope). */
+function isScopeError(err: unknown): boolean {
+  const code = (err as { feishuCode?: unknown } | null)?.feishuCode
+  return code === 99991672 || code === 99991679 || /\bscopes?\b/i.test(errText(err))
 }
 
 /** The source conversation and, when private, its independent reply address. */
@@ -2169,9 +2205,129 @@ export class BridgeEngine {
       errorMessage = errText(err)
     }
 
+    await this.recordProactivePush({ label: 'notify', id: notifyId, target, promptText: input.text, reply, errorMessage })
+
+    const where = this.proactiveWhere(target)
+    if (errorMessage) {
+      this.log(`notify ${notifyId} from ${binding.targetBot} to ${where} failed: ${errorMessage}`)
+      return {
+        ok: false,
+        code: 'delivery_failed',
+        message: `Feishu rejected the message: ${errorMessage}`,
+        notify_id: notifyId
+      }
+    }
+    this.log(`notify ${notifyId} from ${binding.targetBot} delivered to ${where}`)
+    return { ok: true, delivery: 'new_message', notify_id: notifyId }
+  }
+
+  /**
+   * `lark_bridge_send_image`: uploads a local image (`POST /open-apis/im/v1/images`) and posts it as
+   * a new message to the conversation of `conversation_key`, resolved, authorized and routed exactly
+   * like `lark_bridge_notify` (Owner DM, allowlisted group, strictly inside a bound thread, private
+   * reply handles to the paired Owner's DM). The conversation is authorized before the file is
+   * touched, and the file passes every local check before anything is uploaded. Errors are redacted
+   * and logs carry neither the path nor chat ids.
+   */
+  async handleBotSendImage(input: { conversationKey: string; imagePath: string; caption?: string }): Promise<CallbackOutcome> {
+    await this.store.load()
+    const target = this.resolveSendTarget(input.conversationKey)
+    if (!target) {
+      return {
+        ok: false,
+        code: 'not_found',
+        message:
+          'Unknown conversation_key: no Feishu conversation is bound to it. Use the conversation_key from a Feishu webhook payload.'
+      }
+    }
+    const refusal = this.writeTargetRefusal(target)
+    if (refusal) return refusal
+    const transport = this.getTransport()
+    if (!transport) {
+      return {
+        ok: false,
+        code: 'unavailable',
+        message: 'Feishu transport is not connected; reconnect the Lark Bot bridge in Orca and retry.'
+      }
+    }
+    if (!transport.uploadImage || !transport.sendMessage || !transport.replyMessage) {
+      return { ok: false, code: 'unavailable', message: 'This Feishu connection cannot send images.' }
+    }
+
+    const read = await readLocalImage(input.imagePath)
+    if (!read.ok) {
+      this.log(`send_image refused before upload (${read.code})`)
+      return { ok: false, code: read.code, message: read.message }
+    }
+    const image = read.image
+    const pushId = `nimg_${randomUUID()}`
+    const promptText = `[图片] ${image.fileName}${input.caption ? `\n${input.caption}` : ''}`
+
+    let imageKey: string | undefined
+    let reply: LarkReplyResult | undefined
+    let errorMessage: string | undefined
+    let message: string | undefined
+    try {
+      imageKey = (await transport.uploadImage({ bytes: image.bytes, fileName: image.uploadName, mimeType: image.mime })).imageKey
+    } catch (err) {
+      errorMessage = redactSecrets(errText(err))
+      message = isScopeError(err)
+        ? `Feishu refused the image upload; the app needs the im:resource:upload (or im:resource) scope: ${errorMessage}`
+        : `Feishu rejected the image upload: ${errorMessage}`
+    }
+    if (imageKey) {
+      const { msgType, content } = imageMessageContent(imageKey, input.caption)
+      try {
+        // rawSender is defined: sendMessage / replyMessage were checked above.
+        reply = await this.postToResolvedTargetWith(rawSender(transport, msgType, content)!, target, pushId)
+      } catch (err) {
+        errorMessage = redactSecrets(errText(err))
+        message = `Feishu rejected the image message: ${errorMessage}`
+      }
+    }
+
+    await this.recordProactivePush({ label: 'send_image', id: pushId, target, promptText, reply, errorMessage })
+
+    const where = this.proactiveWhere(target)
+    if (errorMessage || !reply) {
+      this.log(`send_image ${pushId} from ${target.binding.targetBot} to ${where} failed: ${errorMessage}`)
+      return { ok: false, code: 'delivery_failed', message: message ?? 'Feishu rejected the image.', notify_id: pushId }
+    }
+    this.log(`send_image ${pushId} from ${target.binding.targetBot} delivered to ${where}`)
+    return {
+      ok: true,
+      delivery: 'new_message',
+      notify_id: pushId,
+      message_id: reply.messageId,
+      name: image.fileName,
+      mime_type: image.mime,
+      bytes: image.bytes.length,
+      width: image.width,
+      height: image.height
+    }
+  }
+
+  private proactiveWhere(target: SendTarget): string {
+    return target.replyHandle || target.binding.chatType === 'p2p' ? 'Owner DM' : 'allowlisted group'
+  }
+
+  /**
+   * Request-flow record (kind `notify`, shown in the panel) and conversation recency for one proactive
+   * push (`lark_bridge_notify` / `lark_bridge_send_image`), delivered or not. Never throws.
+   */
+  private async recordProactivePush(input: {
+    label: string
+    id: string
+    target: SendTarget
+    promptText: string
+    reply?: LarkReplyResult
+    errorMessage?: string
+  }): Promise<void> {
+    const { label, id, target, reply, errorMessage } = input
+    const binding = target.binding
     const at = this.now()
     await this.store.saveRequest({
-      requestId: notifyId,
+      requestId: id,
       kind: 'notify',
       messageId: binding.lastMessageId,
       chatId: binding.chatId,
@@ -2181,7 +2337,7 @@ export class BridgeEngine {
       senderName: binding.targetBot,
       ownerDm: target.replyHandle && this.handleOwnerDm(target.replyHandle),
       rawText: '',
-      promptText: input.text,
+      promptText: input.promptText,
       targetBot: binding.targetBot,
       status: 'posted',
       outcome: errorMessage ? 'failed' : 'completed',
@@ -2195,7 +2351,7 @@ export class BridgeEngine {
       postedAt: at,
       deadlineAt: at
     }).catch(() => {
-      this.log(`notify ${notifyId} history write failed`)
+      this.log(`${label} ${id} history write failed`)
     })
     if (!errorMessage) {
       // Keep actively-notified conversations from aging out of the binding LRU.
@@ -2203,28 +2359,15 @@ export class BridgeEngine {
         ? this.store.touchReplyHandle(binding.conversationKey, at)
         : this.store.touchBinding(binding.conversationKey, at)
       await touch.catch(() => {
-        this.log(`notify ${notifyId} binding recency write failed`)
+        this.log(`${label} ${id} binding recency write failed`)
       })
       if (target.thread) {
         await this.store
           .updateThread(target.thread.conversationKey, (t) => ({ ...t, updatedAt: Math.max(t.updatedAt, at) }))
-          .catch(() => this.log(`notify ${notifyId} thread recency write failed`))
+          .catch(() => this.log(`${label} ${id} thread recency write failed`))
       }
     }
     this.emitSnapshot()
-
-    const where = target.replyHandle || binding.chatType === 'p2p' ? 'Owner DM' : 'allowlisted group'
-    if (errorMessage) {
-      this.log(`notify ${notifyId} from ${binding.targetBot} to ${where} failed: ${errorMessage}`)
-      return {
-        ok: false,
-        code: 'delivery_failed',
-        message: `Feishu rejected the message: ${errorMessage}`,
-        notify_id: notifyId
-      }
-    }
-    this.log(`notify ${notifyId} from ${binding.targetBot} delivered to ${where}`)
-    return { ok: true, delivery: 'new_message', notify_id: notifyId }
   }
 
   /**
@@ -2292,10 +2435,18 @@ export class BridgeEngine {
     card: Record<string, unknown>,
     uuid: string
   ): Promise<LarkReplyResult & { chatId?: string }> {
+    return this.postToResolvedTargetWith(cardSender(transport, card), target, uuid)
+  }
+
+  private postToResolvedTargetWith(
+    sender: OutboundSender,
+    target: SendTarget,
+    uuid: string
+  ): Promise<LarkReplyResult & { chatId?: string }> {
     if (target.replyHandle) {
-      return this.sendOwnerDmCard(transport, this.handleOwnerDm(target.replyHandle), card, uuid)
+      return this.sendOwnerDmWith(sender, this.handleOwnerDm(target.replyHandle), uuid)
     }
-    return this.postNewMessage(transport, this.newMessageTarget(target), card, uuid)
+    return this.postNewMessageWith(sender, this.newMessageTarget(target), uuid)
   }
 
   /**
@@ -3182,17 +3333,20 @@ export class BridgeEngine {
    * there is one, otherwise a plain chat message. Falls back to a plain chat message if the anchor can
    * no longer be replied to (for example it was recalled).
    */
-  private async postNewMessage(
+  private postNewMessage(
     transport: LarkTransport,
     target: NewMessageTarget,
     card: Record<string, unknown>,
     uuid: string
   ): Promise<LarkReplyResult> {
+    return this.postNewMessageWith(cardSender(transport, card), target, uuid)
+  }
+
+  private async postNewMessageWith(sender: OutboundSender, target: NewMessageTarget, uuid: string): Promise<LarkReplyResult> {
     if (target.anchorMessageId && target.strictThread) {
       // A bound thread: posting anywhere else (quoted reply, main chat) would leak into the group.
-      return transport.replyCard({
+      return sender.reply({
         messageId: target.anchorMessageId,
-        card,
         replyInThread: true,
         strictThread: true,
         uuid: uuid.slice(0, 50)
@@ -3200,19 +3354,17 @@ export class BridgeEngine {
     }
     if (target.anchorMessageId) {
       try {
-        return await transport.replyCard({
+        return await sender.reply({
           messageId: target.anchorMessageId,
-          card,
           replyInThread: target.replyInThread,
           uuid: uuid.slice(0, 50)
         })
       } catch (err) {
-        this.log(`reply for ${uuid} failed, sending as a new chat message instead: ${errText(err)}`)
+        this.log(`reply for ${uuid} failed, sending as a new chat message instead: ${redactSecrets(errText(err))}`)
       }
     }
-    const sent = await transport.sendCard({
+    const sent = await sender.send({
       target: { receiveIdType: 'chat_id', receiveId: target.chatId },
-      card,
       uuid: `${uuid}-msg`.slice(0, 50)
     })
     return { messageId: sent.messageId, repliedInThread: false }
@@ -3459,10 +3611,18 @@ export class BridgeEngine {
    * Sends a card to the Owner's private chat: `chat_id` (ownerDmChatId) first, then `open_id`
    * (ownerOpenId) when the DM chat id is missing (older owner state) or rejected.
    */
-  private async sendOwnerDmCard(
+  private sendOwnerDmCard(
     transport: LarkTransport,
     ownerDm: NonNullable<BridgeRequestRecord['ownerDm']>,
     card: Record<string, unknown>,
+    uuid: string
+  ): Promise<LarkReplyResult & { chatId?: string }> {
+    return this.sendOwnerDmWith(cardSender(transport, card), ownerDm, uuid)
+  }
+
+  private async sendOwnerDmWith(
+    sender: OutboundSender,
+    ownerDm: NonNullable<BridgeRequestRecord['ownerDm']>,
     uuid: string
   ): Promise<LarkReplyResult & { chatId?: string }> {
     const assertPairing = () => {
@@ -3473,16 +3633,16 @@ export class BridgeEngine {
     const chatId = ownerDm.pairingRevision ? this.store.getOwnerState().ownerDmChatId : ownerDm.chatId
     if (chatId) {
       try {
-        const sent = await transport.sendCard({ target: { receiveIdType: 'chat_id', receiveId: chatId }, card, uuid })
+        const sent = await sender.send({ target: { receiveIdType: 'chat_id', receiveId: chatId }, uuid })
         return { ...sent, chatId, repliedInThread: false }
       } catch (err) {
-        this.log(`owner DM send via chat_id failed, retrying via open_id: ${errText(err)}`)
+        this.log(`owner DM send via chat_id failed, retrying via open_id: ${redactSecrets(errText(err))}`)
       }
     }
     // Same uuid on purpose: Feishu sends at most one message per uuid, so a chat_id attempt that
     // timed out client-side but was delivered can never produce a duplicate DM card.
     assertPairing()
-    const sent = await transport.sendCard({ target: { receiveIdType: 'open_id', receiveId: ownerDm.openId }, card, uuid })
+    const sent = await sender.send({ target: { receiveIdType: 'open_id', receiveId: ownerDm.openId }, uuid })
     return { ...sent, repliedInThread: false }
   }
 

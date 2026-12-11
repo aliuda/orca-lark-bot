@@ -73,7 +73,7 @@ declare module 'node:fs/promises' {
   export function mkdir(path: string, options?: { recursive?: boolean; mode?: number }): Promise<string | undefined>
   export function writeFile(
     path: string,
-    data: string,
+    data: string | Uint8Array,
     options?: { encoding?: 'utf8'; mode?: number }
   ): Promise<void>
   export function chmod(path: string, mode: number): Promise<void>
@@ -85,8 +85,12 @@ declare module 'node:fs/promises' {
     writeFile(data: string, options?: { encoding?: 'utf8' }): Promise<void>
     sync(): Promise<void>
     close(): Promise<void>
+    /** fstat of the open descriptor (not of whatever the path points at now). */
+    stat(): Promise<Stats>
+    read(buffer: Uint8Array, offset: number, length: number, position: number | null): Promise<{ bytesRead: number }>
   }
-  export function open(path: string, flags: 'wx' | 'r', mode?: number): Promise<FileHandle>
+  /** `flags`: a string mode, or a bitmask of `node:fs` `constants.O_*`. */
+  export function open(path: string, flags: 'wx' | 'r' | number, mode?: number): Promise<FileHandle>
   export function readdir(path: string): Promise<string[]>
   export interface Stats {
     mtimeMs: number
@@ -109,6 +113,12 @@ declare module 'node:fs/promises' {
 
 declare module 'node:fs' {
   export function renameSync(oldPath: string, newPath: string): void
+  /** `O_NOFOLLOW` / `O_NONBLOCK` are undefined on Windows. */
+  export const constants: {
+    readonly O_RDONLY: number
+    readonly O_NOFOLLOW?: number
+    readonly O_NONBLOCK?: number
+  }
 }
 
 declare module 'node:zlib' {
@@ -132,6 +142,8 @@ declare module 'node:path' {
   export function basename(p: string): string
   export function join(...paths: string[]): string
   export function resolve(...paths: string[]): string
+  export function isAbsolute(p: string): boolean
+  export function extname(p: string): string
 }
 
 declare module 'node:child_process' {

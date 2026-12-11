@@ -251,4 +251,32 @@ export interface LarkTransport {
     card: Record<string, unknown>
     uuid?: string
   }): Promise<{ messageId: string }>
+  /**
+   * `POST /open-apis/im/v1/images` (multipart, `image_type=message`): uploads an image for sending
+   * and returns its `image_key`. Needs `im:resource:upload` or `im:resource`; Feishu caps the file
+   * at 10 MB. Throws on API errors (with `feishuCode`); never includes the token in the error.
+   */
+  uploadImage?(
+    params: { bytes: Uint8Array; fileName: string; mimeType: string },
+    signal?: AbortSignal
+  ): Promise<{ imageKey: string }>
+  /** `sendCard` for a non-card message (`content` is the JSON string Feishu expects for `msgType`). */
+  sendMessage?(params: {
+    target: LarkReceiveTarget
+    msgType: LarkRawMessageType
+    content: string
+    uuid?: string
+  }): Promise<{ messageId: string }>
+  /** `replyCard` for a non-card message, with the same thread / strict-thread semantics. */
+  replyMessage?(params: {
+    messageId: string
+    msgType: LarkRawMessageType
+    content: string
+    replyInThread: boolean
+    uuid?: string
+    strictThread?: boolean
+  }): Promise<LarkReplyResult>
 }
+
+/** Non-card message types the bridge sends through `sendMessage` / `replyMessage`. */
+export type LarkRawMessageType = 'image' | 'post'

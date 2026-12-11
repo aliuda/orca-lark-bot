@@ -668,7 +668,8 @@ export class BridgeWorkerController {
       onChatHistory: (input) => this.engine.handleBotChatHistory(input),
       onGetImage: (input) => this.engine.handleBotGetImage(input),
       onGetImages: (input) => this.engine.handleBotGetImages(input),
-      onReadFile: (input) => this.engine.handleBotReadFile(input)
+      onReadFile: (input) => this.engine.handleBotReadFile(input),
+      onSendImage: (input) => this.engine.handleBotSendImage(input)
     }
     const server = new LocalCallbackServer({
       port: this.settings.callbackPort,

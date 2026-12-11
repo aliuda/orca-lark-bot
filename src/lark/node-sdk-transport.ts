@@ -18,6 +18,7 @@ import type {
   LarkMessagePage,
   LarkMessageHandler,
   LarkMessageItem,
+  LarkRawMessageType,
   LarkReceiveTarget,
   LarkReplyResult,
   LarkStatusHandler,
@@ -368,7 +369,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
 
   private async sendReply(params: {
     messageId: string
-    msgType: 'interactive' | 'text'
+    msgType: 'interactive' | 'text' | LarkRawMessageType
     content: string
     replyInThread: boolean
     uuid?: string
@@ -529,15 +530,56 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     card: Record<string, unknown>
     uuid?: string
   }): Promise<{ messageId: string }> {
+    return this.createMessage(params.target, 'interactive', JSON.stringify(params.card), params.uuid)
+  }
+
+  async sendMessage(params: {
+    target: LarkReceiveTarget
+    msgType: LarkRawMessageType
+    content: string
+    uuid?: string
+  }): Promise<{ messageId: string }> {
+    return this.createMessage(params.target, params.msgType, params.content, params.uuid)
+  }
+
+  async replyMessage(params: {
+    messageId: string
+    msgType: LarkRawMessageType
+    content: string
+    replyInThread: boolean
+    uuid?: string
+    strictThread?: boolean
+  }): Promise<LarkReplyResult> {
+    return this.sendReply(params)
+  }
+
+  /**
+   * Same multipart request as the direct transport (tenant token + `fetch`): the SDK's typed upload
+   * helper wants a stream, and the bytes are already read and checked in memory.
+   */
+  async uploadImage(
+    params: { bytes: Uint8Array; fileName: string; mimeType: string },
+    signal?: AbortSignal
+  ): Promise<{ imageKey: string }> {
+    this.rest ??= new FeishuDirectTransport(this.restOptions)
+    return this.rest.uploadImage(params, signal)
+  }
+
+  private async createMessage(
+    target: LarkReceiveTarget,
+    msgType: 'interactive' | LarkRawMessageType,
+    content: string,
+    uuid: string | undefined
+  ): Promise<{ messageId: string }> {
     const res = await this.call<{ message_id?: string }>('im.message.create', {
       method: 'POST',
       url: '/open-apis/im/v1/messages',
-      params: { receive_id_type: params.target.receiveIdType },
+      params: { receive_id_type: target.receiveIdType },
       data: {
-        receive_id: params.target.receiveId,
-        msg_type: 'interactive',
-        content: JSON.stringify(params.card),
-        ...(params.uuid ? { uuid: params.uuid } : {})
+        receive_id: target.receiveId,
+        msg_type: msgType,
+        content,
+        ...(uuid ? { uuid } : {})
       }
     })
     const messageId = res.data?.message_id

@@ -27,6 +27,7 @@ import type {
   LarkMessageHandler,
   LarkMessageItem,
   LarkMessagePage,
+  LarkRawMessageType,
   LarkReceiveTarget,
   LarkReplyResult,
   LarkStatusHandler,
@@ -34,6 +35,9 @@ import type {
   LarkTransportStatus
 } from './types'
 import { BOT_INFO_TIMEOUT_MS, FEISHU_HTTP_TIMEOUT_MS, fallbackReplyUuid } from './types'
+
+/** Budget for one image upload (token + up to 10 MB body + response). */
+export const IMAGE_UPLOAD_TIMEOUT_MS = 60_000
 
 /** Combines the caller's cancellation with a per-request deadline so no Feishu call can hang. */
 function withDeadline(signal: AbortSignal | undefined, ms = FEISHU_HTTP_TIMEOUT_MS): AbortSignal {
@@ -613,7 +617,7 @@ export class FeishuDirectTransport implements LarkTransport {
 
   private async sendReplyInternal(params: {
     messageId: string
-    msgType: 'interactive' | 'text'
+    msgType: 'interactive' | 'text' | LarkRawMessageType
     content: string
     replyInThread: boolean
     uuid?: string
@@ -805,17 +809,88 @@ export class FeishuDirectTransport implements LarkTransport {
     card: Record<string, unknown>
     uuid?: string
   }): Promise<{ messageId: string }> {
+    return this.createMessage(params.target, 'interactive', JSON.stringify(params.card), params.uuid)
+  }
+
+  async sendMessage(params: {
+    target: LarkReceiveTarget
+    msgType: LarkRawMessageType
+    content: string
+    uuid?: string
+  }): Promise<{ messageId: string }> {
+    return this.createMessage(params.target, params.msgType, params.content, params.uuid)
+  }
+
+  async replyMessage(params: {
+    messageId: string
+    msgType: LarkRawMessageType
+    content: string
+    replyInThread: boolean
+    uuid?: string
+    strictThread?: boolean
+  }): Promise<LarkReplyResult> {
+    return this.sendReplyInternal(params)
+  }
+
+  private async createMessage(
+    target: LarkReceiveTarget,
+    msgType: 'interactive' | LarkRawMessageType,
+    content: string,
+    uuid: string | undefined
+  ): Promise<{ messageId: string }> {
     const data = await this.apiRequest<{ message_id?: string }>(
       'POST',
-      `/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(params.target.receiveIdType)}`,
+      `/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(target.receiveIdType)}`,
       {
-        receive_id: params.target.receiveId,
-        msg_type: 'interactive',
-        content: JSON.stringify(params.card),
-        ...(params.uuid ? { uuid: params.uuid } : {})
+        receive_id: target.receiveId,
+        msg_type: msgType,
+        content,
+        ...(uuid ? { uuid } : {})
       }
     )
     if (!data.message_id) throw new Error('Feishu message create returned no message_id')
     return { messageId: data.message_id }
+  }
+
+  /**
+   * `POST /open-apis/im/v1/images` as `multipart/form-data` (`image_type=message` + `image`), on the
+   * same cached tenant token as every other call. fetch sets the multipart boundary itself.
+   */
+  async uploadImage(
+    params: { bytes: Uint8Array; fileName: string; mimeType: string },
+    signal?: AbortSignal
+  ): Promise<{ imageKey: string }> {
+    const path = '/open-apis/im/v1/images'
+    const deadline = withDeadline(signal, IMAGE_UPLOAD_TIMEOUT_MS)
+    deadline.throwIfAborted()
+    const token = await this.getTenantAccessToken(deadline)
+    deadline.throwIfAborted()
+    const form = new FormData()
+    form.append('image_type', 'message')
+    form.append('image', new Blob([new Uint8Array(params.bytes)], { type: params.mimeType }), params.fileName)
+    const res = await this.fetchImpl(`${this.domain}${path}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: form,
+      signal: deadline
+    })
+    let body: { code?: unknown; msg?: unknown; data?: { image_key?: unknown } } = {}
+    try {
+      body = (await res.json()) as typeof body
+    } catch {
+      // Not JSON: reported by HTTP status below.
+    }
+    const code = typeof body.code === 'number' ? body.code : undefined
+    const imageKey = typeof body.data?.image_key === 'string' ? body.data.image_key : ''
+    if (!res.ok || code !== 0 || !imageKey) {
+      const err = new Error(
+        `Feishu API POST ${path} failed (HTTP ${res.status}, code=${code}): ${
+          typeof body.msg === 'string' && body.msg ? body.msg : code === 0 ? 'no image_key returned' : 'unknown'
+        }`
+      ) as Error & { feishuCode?: number }
+      err.feishuCode = code
+      throw err
+    }
+    return { imageKey }
   }
 }

@@ -512,7 +512,8 @@ test('the callback route validates lark_bridge_chat_history input and lists the 
     },
     onGetImage: ok,
     onGetImages: ok,
-    onReadFile: ok
+    onReadFile: ok,
+    onSendImage: ok
   }
   const server = new LocalCallbackServer({ runtimeFilePath: null, token: 'tok', handlers })
   const { callbackUrl } = await server.start()

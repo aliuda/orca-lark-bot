@@ -3,6 +3,7 @@ import { chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promi
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { IMAGE_CAPTION_MAX_CHARS, LOCAL_IMAGE_PATH_MAX_CHARS } from '../send-image'
 import { isReplyMode, type ReplyMode } from '../types'
 
 export interface CallbackOutcome {
@@ -17,7 +18,10 @@ export interface CallbackOutcome {
     | 'delivery_failed'
     /** `lark_bridge_chat_history` / `lark_bridge_get_image`: Feishu refused or failed the read. */
     | 'lookup_failed'
-    /** `lark_bridge_get_image(s)` / `lark_bridge_read_file`: too big to return (nothing attached). */
+    /**
+     * `lark_bridge_get_image(s)` / `lark_bridge_read_file`: too big to return (nothing attached).
+     * `lark_bridge_send_image`: the local image is over Feishu's 10 MB upload limit (nothing sent).
+     */
     | 'too_large'
     /** `lark_bridge_get_images`: fetched, but over one answer's picture budget: ask again with the handle. */
     | 'not_attached'
@@ -124,6 +128,7 @@ export interface CallbackHandlers {
   onGetImage(input: { requestId?: string; conversationKey?: string; image: string }): Promise<CallbackOutcome>
   onGetImages(input: { requestId?: string; conversationKey?: string; images?: string[]; limit?: number }): Promise<CallbackOutcome>
   onReadFile(input: { requestId?: string; conversationKey?: string; file: string }): Promise<CallbackOutcome>
+  onSendImage(input: { conversationKey: string; imagePath: string; caption?: string }): Promise<CallbackOutcome>
 }
 
 export interface CallbackServerOptions {
@@ -157,6 +162,7 @@ type CallbackKind =
   | 'get-image'
   | 'get-images'
   | 'read-file'
+  | 'send-image'
 
 /** MCP tool name -> callback kind (also the `/callback/<kind>` HTTP route). */
 const TOOL_KINDS: Record<string, CallbackKind> = {
@@ -170,7 +176,8 @@ const TOOL_KINDS: Record<string, CallbackKind> = {
   lark_bridge_chat_history: 'chat-history',
   lark_bridge_get_image: 'get-image',
   lark_bridge_get_images: 'get-images',
-  lark_bridge_read_file: 'read-file'
+  lark_bridge_read_file: 'read-file',
+  lark_bridge_send_image: 'send-image'
 }
 const CALLBACK_ROUTES = new Set<string>(Object.values(TOOL_KINDS).map((kind) => `/callback/${kind}`))
 
@@ -252,6 +259,10 @@ const ITEM_CARD_SCHEMA = {
   },
   required: ['title', 'status']
 }
+
+/** Shared with `scripts/mcp-bridge.mjs` (kept identical; a test compares them). */
+const SEND_IMAGE_DESCRIPTION =
+  'Send a local image file (screenshot, chart, rendered artifact) into the Feishu conversation of `conversation_key`, at any time, like lark_bridge_notify: the paired Owner DM, an allowlisted group, or inside a thread for a thread conversation_key. Only .png / .jpg / .jpeg / .gif / .webp files up to 10 MB whose content matches the extension; paths in protected locations (.ssh, .aws, .git, .env, settings.json, /etc, keychains, credential stores) are refused. Without caption it posts one image message; with caption it posts one message with the caption text above the image. Returns { message_id, name, mime_type, bytes, width, height }.'
 
 export const MCP_TOOLS = [
   {
@@ -443,6 +454,28 @@ export const MCP_TOOLS = [
       },
       required: ['file']
     }
+  },
+  {
+    name: 'lark_bridge_send_image',
+    description: SEND_IMAGE_DESCRIPTION,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversation_key: {
+          type: 'string',
+          description: 'Opaque conversation_key from an earlier Feishu webhook payload or lark_bridge_open_thread (DM, group, thread or private reply handle).'
+        },
+        image_path: {
+          type: 'string',
+          description: 'Absolute path (or ~/...) of a local .png, .jpg, .jpeg, .gif or .webp file, at most 10 MB.'
+        },
+        caption: {
+          type: 'string',
+          description: 'Optional plain-text caption (up to 4000 characters), shown above the image in the same message.'
+        }
+      },
+      required: ['conversation_key', 'image_path']
+    }
   }
 ]
 
@@ -599,6 +632,7 @@ export class LocalCallbackServer {
     if (kind === 'get-image') return this.dispatchGetImage(body)
     if (kind === 'get-images') return this.dispatchGetImages(body)
     if (kind === 'read-file') return this.dispatchReadFile(body)
+    if (kind === 'send-image') return this.dispatchSendImage(body)
     if (kind === 'notify' || kind === 'item-card' || kind === 'ask') {
       const conversationKey = typeof body.conversation_key === 'string' ? body.conversation_key.trim() : ''
       if (!conversationKey) {
@@ -735,6 +769,26 @@ export class LocalCallbackServer {
     const file = typeof body.file === 'string' ? body.file.trim() : ''
     if (!file || file.length > 64) return invalid('Missing required string field: file (a handle like file_ab12)')
     return this.handlers.onReadFile({ ...conversation, file })
+  }
+
+  /**
+   * `lark_bridge_send_image`: conversation_key, image_path and an optional caption (shape checks
+   * only; the engine authorizes the conversation before the file is touched).
+   */
+  private dispatchSendImage(body: Record<string, unknown>): Promise<CallbackOutcome> {
+    const invalid = (message: string) => Promise.resolve<CallbackOutcome>({ ok: false, code: 'invalid_params', message })
+    const conversationKey = typeof body.conversation_key === 'string' ? body.conversation_key.trim() : ''
+    if (!conversationKey) return invalid('Missing required string field: conversation_key')
+    const imagePath = typeof body.image_path === 'string' ? body.image_path.trim() : ''
+    if (!imagePath) return invalid('Missing required string field: image_path')
+    if (imagePath.length > LOCAL_IMAGE_PATH_MAX_CHARS) return invalid('image_path is too long')
+    const rawCaption = body.caption
+    if (rawCaption !== undefined && rawCaption !== null && typeof rawCaption !== 'string') {
+      return invalid('caption must be a string')
+    }
+    const caption = typeof rawCaption === 'string' ? rawCaption.trim() : ''
+    if (caption.length > IMAGE_CAPTION_MAX_CHARS) return invalid(`caption must be at most ${IMAGE_CAPTION_MAX_CHARS} characters`)
+    return this.handlers.onSendImage({ conversationKey, imagePath, ...(caption ? { caption } : {}) })
   }
 
   private mapOutcomeStatus(outcome: CallbackOutcome): number {
