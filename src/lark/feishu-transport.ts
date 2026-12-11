@@ -34,7 +34,7 @@ import type {
   LarkTransport,
   LarkTransportStatus
 } from './types'
-import { BOT_INFO_TIMEOUT_MS, FEISHU_HTTP_TIMEOUT_MS, fallbackReplyUuid, isDefiniteFeishuRejection } from './types'
+import { BOT_INFO_TIMEOUT_MS, FEISHU_HTTP_TIMEOUT_MS, fallbackReplyUuid } from './types'
 import { redactSecrets } from './redact'
 
 /**
@@ -630,8 +630,8 @@ export class FeishuDirectTransport implements LarkTransport {
     replyInThread: boolean
     uuid?: string
     strictThread?: boolean
-    /** Whether a failed thread reply may be retried as a quoted reply (default: always). */
-    fallbackOn?: (err: unknown) => boolean
+    /** One reply call, never the quoted-reply fallback: the caller decides (and re-checks) any retry. */
+    singleAttempt?: boolean
     signal?: AbortSignal
   }): Promise<LarkReplyResult> {
     const endpoint = `/open-apis/im/v1/messages/${encodeURIComponent(params.messageId)}/reply`
@@ -654,11 +654,10 @@ export class FeishuDirectTransport implements LarkTransport {
       return attempt(false, params.uuid)
     }
 
-    if (params.strictThread) return attempt(true, params.uuid)
+    if (params.strictThread || params.singleAttempt) return attempt(true, params.uuid)
     try {
       return await attempt(true, params.uuid)
     } catch (err) {
-      if (params.fallbackOn && !params.fallbackOn(err)) throw err
       // Fallback to quoted reply on original message if Feishu rejects thread creation.
       this.log(
         `feishu reply_in_thread rejected, falling back to quoted reply: ${redactSecrets(
@@ -850,7 +849,7 @@ export class FeishuDirectTransport implements LarkTransport {
     },
     signal?: AbortSignal
   ): Promise<LarkReplyResult> {
-    return this.sendReplyInternal({ ...params, fallbackOn: isDefiniteFeishuRejection, signal })
+    return this.sendReplyInternal({ ...params, singleAttempt: true, signal })
   }
 
   private async createMessage(

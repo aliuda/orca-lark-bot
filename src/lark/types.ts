@@ -271,9 +271,8 @@ export interface LarkTransport {
     signal?: AbortSignal
   ): Promise<{ messageId: string }>
   /**
-   * `replyCard` for a non-card message, with the same thread / strict-thread semantics, except
-   * that a non-strict thread reply falls back to a quoted reply (new uuid) only after a definite
-   * Feishu rejection (`isDefiniteFeishuRejection`), never after an ambiguous error.
+   * `replyCard` for a non-card message, but always exactly one reply call: no hidden quoted-reply
+   * fallback, so the caller decides (and re-authorizes) any retry.
    */
   replyMessage?(
     params: {
@@ -292,12 +291,18 @@ export interface LarkTransport {
 export type LarkRawMessageType = 'image' | 'post'
 
 /**
- * True only when Feishu answered with a business error (non-zero `code`, not a 5xx): the message
- * was definitely not created, so retrying elsewhere cannot duplicate it. Timeouts, aborts, network
- * errors, non-JSON bodies and 5xx are ambiguous (Feishu may have committed the message). Reads the
- * direct transport's `feishuCode` / `httpStatus` and the SDK's Axios `response`.
+ * Feishu reply rejections meaning the anchor message itself is gone, so the reply was certainly not
+ * created and never will be: 230011 (message recalled) and 230110 (message deleted).
  */
-export function isDefiniteFeishuRejection(err: unknown): boolean {
+const REPLY_TARGET_GONE_CODES: ReadonlySet<number> = new Set([230011, 230110])
+
+/**
+ * Whether a failed reply may be re-sent elsewhere (a new chat message, new uuid) without risking a
+ * duplicate: only when Feishu said the anchor is gone. Everything else fails closed, including
+ * 230049 (message still being sent), rate limits, timeouts, network errors, non-JSON bodies and
+ * 5xx. Reads the direct transport's `feishuCode` / `httpStatus` and the SDK's Axios `response`.
+ */
+export function isReplyTargetGone(err: unknown): boolean {
   const e = err as {
     feishuCode?: unknown
     httpStatus?: unknown
@@ -305,5 +310,5 @@ export function isDefiniteFeishuRejection(err: unknown): boolean {
   } | null
   const code = typeof e?.feishuCode === 'number' ? e.feishuCode : e?.response?.data?.code
   const status = typeof e?.httpStatus === 'number' ? e.httpStatus : e?.response?.status
-  return typeof code === 'number' && code !== 0 && !(typeof status === 'number' && status >= 500)
+  return typeof code === 'number' && REPLY_TARGET_GONE_CODES.has(code) && !(typeof status === 'number' && status >= 500)
 }

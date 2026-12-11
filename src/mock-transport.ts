@@ -137,6 +137,10 @@ export class MockLarkTransport implements LarkTransport {
   readonly rawMessages: RecordedRawMessage[] = []
   /** Message ids whose raw `replyMessage` fails ambiguously (timeout, no Feishu code). */
   readonly ambiguousReplyFailForMessageIds = new Set<string>()
+  /** Scripted errors for raw `replyMessage`, by anchor message id (e.g. a Feishu 230049). */
+  readonly replyMessageErrors = new Map<string, Error>()
+  /** Runs inside raw `replyMessage` before it answers (simulates changes while the reply is in flight). */
+  onReplyMessage: (() => void | Promise<void>) | undefined
 
   private onMessage?: LarkMessageHandler
   private onStatus?: LarkStatusHandler
@@ -421,8 +425,9 @@ export class MockLarkTransport implements LarkTransport {
   }
 
   /**
-   * Same failure / thread-fallback switches as `replyCard`; a recalled anchor is a definite Feishu
-   * rejection (230011), `ambiguousReplyFailForMessageIds` a timeout without a Feishu answer.
+   * Like the real transports: exactly one reply call, no internal quoted-reply fallback. A recalled
+   * anchor is Feishu's 230011, a refused thread reply a Feishu rejection (230071), and
+   * `ambiguousReplyFailForMessageIds` a timeout without a Feishu answer.
    */
   async replyMessage(
     params: {
@@ -436,6 +441,9 @@ export class MockLarkTransport implements LarkTransport {
     signal?: AbortSignal
   ): Promise<LarkReplyResult> {
     signal?.throwIfAborted()
+    await this.onReplyMessage?.()
+    const scripted = this.replyMessageErrors.get(params.messageId)
+    if (scripted) throw scripted
     if (this.ambiguousReplyFailForMessageIds.has(params.messageId)) {
       throw new Error(`Simulated replyMessage timeout for ${params.messageId}`)
     }
@@ -445,12 +453,14 @@ export class MockLarkTransport implements LarkTransport {
         httpStatus: 400
       })
     }
-    const shouldFallback = params.replyInThread && this.failThreadReplyForMessageIds.has(params.messageId)
-    if (shouldFallback && params.strictThread) {
-      throw new Error(`Simulated reply_in_thread rejection for ${params.messageId}`)
+    if (params.replyInThread && this.failThreadReplyForMessageIds.has(params.messageId)) {
+      throw Object.assign(new Error(`Simulated reply_in_thread rejection for ${params.messageId}`), {
+        feishuCode: 230071,
+        httpStatus: 400
+      })
     }
     const replyMessageId = `om_raw_${++this.seq}`
-    const repliedInThread = params.replyInThread && !shouldFallback
+    const repliedInThread = params.replyInThread
     this.rawMessages.push({
       messageId: replyMessageId,
       msgType: params.msgType,

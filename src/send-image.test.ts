@@ -15,6 +15,7 @@ import { FeishuDirectTransport } from './lark/feishu-transport'
 import { FeishuNodeSdkTransport } from './lark/node-sdk-transport'
 import type { LarkIncomingMessage } from './lark/types'
 import { redactSecrets } from './lark/redact'
+import { isReplyTargetGone } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
 import {
   captionPayloadRefusal,
@@ -297,6 +298,11 @@ test('send_image helpers: strict magic bytes, image / post content, secret redac
     assert.equal(clean.includes(secret), false, `${secret} redacted in ${clean}`)
   }
   assert.match(clean, /HTTP 400/)
+  assert.equal(redactSecrets('shot_t-g1044abcdefghijklmnop.png'), 'shot_[redacted]')
+  assert.equal(redactSecrets('a_u-abcdefghijklmnopqrst b'), 'a_[redacted] b')
+  assert.equal(redactSecrets('app cli_a1b2c3d4e5f6a7b8'), 'app [redacted]')
+  assert.equal(redactSecrets('my_token=abc123'), 'my_token=[redacted]')
+  assert.equal(redactSecrets('shirt-abcdefghijklmnopqrst outlet-abcdefghijklmnop'), 'shirt-abcdefghijklmnopqrst outlet-abcdefghijklmnop')
   assert.equal(redactSecrets('Feishu API failed (HTTP 400, code=234011): image format invalid'), 'Feishu API failed (HTTP 400, code=234011): image format invalid')
 })
 
@@ -896,9 +902,9 @@ test('direct transport: a rejected cached tenant token is dropped and the upload
   assert.equal(calls.length, 5, 'one upload, no token fetch, no retry')
 })
 
-test('transports: raw replies never fall back after an ambiguous error (no duplicate); a definite rejection does, with a redacted log', async () => {
+test('transports: raw image replies are exactly one call (no hidden fallback, incl. 230049); card fallback is unchanged and its log redacted', async () => {
   const replies: Array<Record<string, unknown>> = []
-  let replyMode: 'ambiguous-html' | 'network' | 'definite' = 'ambiguous-html'
+  let replyMode: 'ambiguous-html' | 'network' | 'thread-refused' | 'still-sending' = 'ambiguous-html'
   const appSecret = 'app-secret-value-0123456789'
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -909,35 +915,36 @@ test('transports: raw replies never fall back after an ambiguous error (no dupli
     if (body.reply_in_thread === false) return json({ code: 0, data: { message_id: 'om_quoted' } })
     if (replyMode === 'network') throw new TypeError('fetch failed')
     if (replyMode === 'ambiguous-html') return new Response('<html>502 Bad Gateway</html>', { status: 502 })
+    if (replyMode === 'still-sending') return json({ code: 230049, msg: 'The message is being sent, please try again later.' }, 400)
     return json({ code: 230071, msg: `thread not allowed; Authorization: Bearer ${FAKE_TOKEN} secret ${appSecret}` }, 400)
   }) as typeof fetch
   const logs: string[] = []
   const t = new FeishuDirectTransport({ appId: 'cli_x', appSecret, domain: 'https://open.feishu.test', fetchImpl, log: (m) => logs.push(m) })
   const params = { messageId: 'om_a', msgType: 'image' as const, content: '{"image_key":"k"}', replyInThread: true, uuid: 'u1' }
 
-  for (const mode of ['ambiguous-html', 'network'] as const) {
+  for (const mode of ['ambiguous-html', 'network', 'thread-refused', 'still-sending'] as const) {
     replyMode = mode
     replies.length = 0
     await assert.rejects(t.replyMessage(params))
-    assert.equal(replies.length, 1, `${mode}: exactly one reply attempt`)
+    assert.deepEqual(replies.map((r) => [r.reply_in_thread, r.uuid]), [[true, 'u1']], `${mode}: exactly one reply call`)
   }
-  replyMode = 'definite'
+  // Cards keep their existing quoted-reply fallback (on any error); the recovered error is logged redacted.
+  replyMode = 'thread-refused'
   replies.length = 0
-  assert.equal((await t.replyMessage(params)).messageId, 'om_quoted')
-  assert.deepEqual(replies.map((r) => [r.reply_in_thread, r.uuid]), [[true, 'u1'], [false, 'u1-fb']])
+  assert.equal((await t.replyCard({ messageId: 'om_a', card: {}, replyInThread: true, uuid: 'c1' })).messageId, 'om_quoted')
+  assert.deepEqual(replies.map((r) => [r.reply_in_thread, r.uuid]), [[true, 'c1'], [false, 'c1-fb']])
   const warning = logs.find((l) => l.includes('falling back to quoted reply'))
   assert.ok(warning, 'the recovered error is logged')
   assert.equal(warning.includes(FAKE_TOKEN), false, 'token redacted')
   assert.equal(warning.includes(appSecret), false, 'App Secret redacted')
-  // Cards keep their existing fallback on any error.
   replyMode = 'network'
   replies.length = 0
-  assert.equal((await t.replyCard({ messageId: 'om_a', card: {}, replyInThread: true, uuid: 'c1' })).messageId, 'om_quoted')
+  assert.equal((await t.replyCard({ messageId: 'om_a', card: {}, replyInThread: true, uuid: 'c2' })).messageId, 'om_quoted')
   assert.equal(replies.length, 2)
 
-  // node-sdk: same rule (Axios-style definite rejection falls back; a timeout does not).
+  // node-sdk: the same single raw reply call for every error, the card fallback unchanged.
   const sdkCalls: Array<Record<string, unknown> | undefined> = []
-  let sdkFailure: unknown = new Error('timeout of 10000ms exceeded')
+  let sdkFailure: unknown
   class Client {
     request = async (req: { data?: Record<string, unknown> }) => {
       sdkCalls.push(req.data)
@@ -950,11 +957,38 @@ test('transports: raw replies never fall back after an ambiguous error (no dupli
     appSecret: 's',
     domain: 'https://open.feishu.test'
   })
-  await assert.rejects(sdk.replyMessage(params), /timeout/)
-  assert.equal(sdkCalls.length, 1)
-  sdkFailure = Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: { code: 230071 } } })
-  assert.equal((await sdk.replyMessage(params)).messageId, 'om_sdk_quoted')
-  assert.equal(sdkCalls.length, 3)
+  for (const failure of [
+    new Error('timeout of 10000ms exceeded'),
+    Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: { code: 230049 } } }),
+    Object.assign(new Error('Request failed with status code 400'), { response: { status: 400, data: { code: 230071 } } })
+  ]) {
+    sdkFailure = failure
+    sdkCalls.length = 0
+    await assert.rejects(sdk.replyMessage(params))
+    assert.equal(sdkCalls.length, 1, `${failure.message}: exactly one reply call`)
+  }
+  sdkCalls.length = 0
+  assert.equal((await sdk.replyCard({ messageId: 'om_a', card: {}, replyInThread: true })).messageId, 'om_sdk_quoted')
+  assert.equal(sdkCalls.length, 2)
+})
+
+test('reroute predicate: only an anchor that is gone (recalled / deleted) may become a new message', () => {
+  const rejected = (code: number, status = 400) => Object.assign(new Error('x'), { feishuCode: code, httpStatus: status })
+  assert.equal(isReplyTargetGone(rejected(230011)), true, 'recalled')
+  assert.equal(isReplyTargetGone(rejected(230110)), true, 'deleted')
+  assert.equal(isReplyTargetGone({ response: { status: 400, data: { code: 230011 } } }), true, 'SDK / Axios shape')
+  for (const err of [
+    rejected(230049),
+    rejected(99991400),
+    rejected(230071),
+    rejected(230011, 502),
+    new Error('timeout'),
+    new TypeError('fetch failed'),
+    { response: { status: 400, data: { code: 230049 } } },
+    null
+  ]) {
+    assert.equal(isReplyTargetGone(err), false, JSON.stringify(err))
+  }
 })
 
 test('send_image re-checks the conversation after the upload: de-listing, owner-dm and revocation mid-upload stop the send', async () => {
@@ -1056,7 +1090,7 @@ test('send_image routing: no duplicate on an ambiguous group reply; a person-ope
 test('send_image panel history is redacted (tokens, App Secret) on a successful send', async () => {
   const { worker, transport, dispatched, engine, dir } = await setup()
   try {
-    const shot = await put(dir, 'token=t-filenametoken0123456789.png', pngBytes())
+    const shot = await put(dir, 'shot_t-filenametoken0123456789.png', pngBytes())
     await transport.simulateIncoming(msg({ messageId: 'om_dm', chatId: 'oc_owner_dm', chatType: 'p2p', text: '截图' }))
     const caption = 'deploy log: Bearer t-captiontoken0123456789abc and unit-test-app-secret'
     const sent = await engine.handleBotSendImage({ conversationKey: dispatched[0].conversation_key, imagePath: shot, caption })
@@ -1065,7 +1099,9 @@ test('send_image panel history is redacted (tokens, App Secret) on a successful 
     for (const secret of ['t-captiontoken0123456789abc', 'unit-test-app-secret', 't-filenametoken0123456789']) {
       assert.equal(history.includes(secret), false, `${secret} kept out of panel history`)
     }
-    assert.match(history, /\[图片\]/)
+    assert.match(history, /\[图片\] shot_\[redacted\]/)
+    // What the Bot asked to post is posted as is (only local records are scrubbed).
+    assert.match(transport.rawMessages.at(-1)!.content, /t-captiontoken0123456789abc/)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -1109,5 +1145,140 @@ test('callback route: the handler signal aborts when the HTTP caller disconnects
     assert.equal(await sawAbortP, true)
   } finally {
     await server.stop()
+  }
+})
+
+test('send_image: a policy change while the first reply is in flight stops the fallback; 230049 and refused threads fail closed', async () => {
+  const { worker, transport, dispatched, engine, dir, shot } = await setup({ groupReplyMode: 'in-place' })
+  try {
+    await transport.simulateIncoming(msg({ messageId: 'om_group', text: '@_user_1 /Rotta 出图', mentions: BOT_MENTION }))
+    const groupKey = dispatched[0].conversation_key
+
+    // The anchor is recalled (a reroutable answer), but the group is de-listed while that reply runs.
+    transport.failReplyForMessageIds.add('om_group')
+    transport.onReplyMessage = async () => {
+      await worker.request('bridge.updateSettings', { allowedChatIds: '' })
+    }
+    const delisted = await engine.handleBotSendImage({ conversationKey: groupKey, imagePath: shot })
+    assert.equal(delisted.code, 'forbidden')
+    assert.equal(transport.rawMessages.length, 0, 'no fallback send after the policy changed')
+
+    await worker.request('bridge.updateSettings', { allowedChatIds: 'oc_grp' })
+    transport.onReplyMessage = async () => {
+      await worker.request('bridge.updateSettings', { groupReplyMode: 'owner-dm' })
+    }
+    const privacy = await engine.handleBotSendImage({ conversationKey: groupKey, imagePath: shot })
+    assert.equal(privacy.code, 'forbidden')
+    assert.equal(transport.rawMessages.length, 0)
+    transport.onReplyMessage = undefined
+    await worker.request('bridge.updateSettings', { groupReplyMode: 'in-place' })
+
+    // Unchanged policy: the recalled anchor still reroutes to the group chat (once).
+    assert.equal((await engine.handleBotSendImage({ conversationKey: groupKey, imagePath: shot })).ok, true)
+    assert.equal(transport.rawMessages.length, 1)
+    assert.deepEqual(transport.rawMessages[0].target, { receiveIdType: 'chat_id', receiveId: 'oc_grp' })
+    transport.failReplyForMessageIds.clear()
+
+    // 230049 (still being sent) and a refused thread reply: one attempt, no second message.
+    transport.replyMessageErrors.set(
+      'om_group',
+      Object.assign(new Error('The message is being sent, please try again later.'), { feishuCode: 230049, httpStatus: 400 })
+    )
+    assert.equal((await engine.handleBotSendImage({ conversationKey: groupKey, imagePath: shot })).code, 'delivery_failed')
+    transport.replyMessageErrors.clear()
+    transport.failThreadReplyForMessageIds.add('om_group')
+    assert.equal((await engine.handleBotSendImage({ conversationKey: groupKey, imagePath: shot })).code, 'delivery_failed')
+    assert.equal(transport.rawMessages.length, 1, 'nothing re-sent')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('send_image: history bookkeeping failures never turn a delivered image into a tool failure', async () => {
+  const { worker, transport, dispatched, engine, dir, shot } = await setup()
+  try {
+    await transport.simulateIncoming(msg({ messageId: 'om_dm', chatId: 'oc_owner_dm', chatType: 'p2p', text: '截图' }))
+    const controller = getActiveBridgeController()!
+    const store = controller.store as unknown as Record<string, unknown>
+    store.saveRequest = async () => {
+      throw new Error('disk full')
+    }
+    store.touchBinding = () => {
+      throw new Error('disk still full')
+    }
+    const sent = await engine.handleBotSendImage({ conversationKey: dispatched[0].conversation_key, imagePath: shot })
+    assert.equal(sent.ok, true, sent.message)
+    assert.equal(transport.rawMessages.length, 1)
+    assert.match(worker.logs.join('\n'), /history bookkeeping failed: disk still full/)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('stdio bridge: notifications/cancelled aborts the in-flight tool call and sends no response for it', async () => {
+  let entered!: () => void
+  const enteredP = new Promise<void>((r) => (entered = r))
+  let sawAbort!: (aborted: boolean) => void
+  const sawAbortP = new Promise<boolean>((r) => (sawAbort = r))
+  const ok = async (): Promise<CallbackOutcome> => ({ ok: true })
+  const handlers: CallbackHandlers = {
+    onProgress: ok, onComplete: ok, onFail: ok, onNotify: ok, onOpenThread: ok, onItemCard: ok, onAsk: ok,
+    onChatHistory: ok, onGetImage: ok, onGetImages: ok, onReadFile: ok,
+    async onSendImage({ signal }) {
+      entered()
+      const aborted = await new Promise<boolean>((r) => {
+        const timer = setTimeout(() => r(false), 3000)
+        signal?.addEventListener('abort', () => {
+          clearTimeout(timer)
+          r(true)
+        })
+      })
+      sawAbort(aborted)
+      return { ok: true, message_id: 'om_too_late' }
+    }
+  }
+  const dir = await tempDir()
+  const runtimeFilePath = join(dir, 'runtime.json')
+  const server = new LocalCallbackServer({ runtimeFilePath, token: 'tok', handlers })
+  await server.start()
+  const child = spawn('node', [resolve('scripts/mcp-bridge.mjs')], {
+    env: { ...process.env, ORCA_LARK_BRIDGE_RUNTIME: runtimeFilePath },
+    stdio: ['pipe', 'pipe', 'pipe']
+  })
+  try {
+    child.stdout.setEncoding('utf8')
+    const replies = new Map<number, Record<string, unknown>>()
+    let buffer = ''
+    child.stdout.on('data', (chunk: string) => {
+      buffer += chunk
+      for (const line of buffer.split('\n').slice(0, -1)) {
+        const parsed = JSON.parse(line) as Record<string, unknown>
+        replies.set(parsed.id as number, parsed)
+      }
+      buffer = buffer.slice(buffer.lastIndexOf('\n') + 1)
+    })
+    const write = (message: unknown) => child.stdin.write(`${JSON.stringify(message)}\n`)
+    write({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'lark_bridge_send_image', arguments: { conversation_key: 'c', image_path: '/tmp/a.png' } } })
+    await enteredP
+    write({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 9, reason: 'timeout' } })
+    assert.equal(await sawAbortP, true, 'the plugin side saw the caller go away')
+    // The bridge keeps serving and never answers the cancelled id.
+    write({ jsonrpc: '2.0', id: 10, method: 'tools/list' })
+    await new Promise<void>((resolveWait, rejectWait) => {
+      const timer = setTimeout(() => rejectWait(new Error('no tools/list answer')), 5000)
+      const poll = setInterval(() => {
+        if (replies.has(10)) {
+          clearInterval(poll)
+          clearTimeout(timer)
+          resolveWait()
+        }
+      }, 10)
+    })
+    await new Promise((r) => setTimeout(r, 100))
+    assert.equal(replies.has(9), false, 'no response for the cancelled request')
+  } finally {
+    child.kill()
+    await server.stop()
+    await rm(dir, { recursive: true, force: true })
   }
 })

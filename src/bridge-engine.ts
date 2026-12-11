@@ -69,7 +69,7 @@ import type {
   LarkReplyResult,
   LarkTransport
 } from './lark/types'
-import { isDefiniteFeishuRejection } from './lark/types'
+import { isReplyTargetGone } from './lark/types'
 import { redactSecrets } from './lark/redact'
 import { captionPayloadRefusal, imageMessageContent, readLocalImage } from './send-image'
 import {
@@ -2281,7 +2281,8 @@ export class BridgeEngine {
    * pairing and transport, so nothing changed during the upload can still receive the image. The
    * whole call fits in `SEND_IMAGE_BUDGET_MS`; `signal` (the caller's HTTP request) cancels it, and a
    * cancelled call never starts a send. A thread conversation never falls back to the main chat, and
-   * a group reply falls back to a new chat message only after a definite Feishu rejection.
+   * a group reply becomes a new chat message only when Feishu says the anchor is gone (recalled /
+   * deleted); transports make exactly one reply call, so every fallback passes the re-check.
    * Results, logs and panel history are redacted; logs carry neither the path nor chat ids.
    */
   async handleBotSendImage(input: {
@@ -2290,6 +2291,9 @@ export class BridgeEngine {
     caption?: string
     signal?: AbortSignal
   }): Promise<CallbackOutcome> {
+    // The budget starts at entry, so storage and file work count against it too.
+    const timeout = AbortSignal.timeout(SEND_IMAGE_BUDGET_MS)
+    const budget = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout
     await this.store.load()
     const gate = this.imageSendGate(input.conversationKey)
     if ('outcome' in gate) return gate.outcome
@@ -2297,8 +2301,6 @@ export class BridgeEngine {
     const captionIssue = captionPayloadRefusal(input.caption)
     if (captionIssue) return { ok: false, code: 'invalid_params', message: captionIssue }
 
-    const timeout = AbortSignal.timeout(SEND_IMAGE_BUDGET_MS)
-    const budget = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout
     const read = await readLocalImage(input.imagePath)
     if (!read.ok) {
       this.log(`send_image refused before upload (${read.code})`)
@@ -2360,7 +2362,7 @@ export class BridgeEngine {
         recheck()
         reply = await this.postToResolvedTargetWith(sender, target, pushId, {
           strictThreadKeys: true,
-          fallbackOn: isDefiniteFeishuRejection
+          fallbackOn: isReplyTargetGone
         })
       } catch (err) {
         if (err instanceof SendRefusedError) return this.refusedImageSend(pushId, err)
@@ -2369,7 +2371,11 @@ export class BridgeEngine {
       }
     }
 
-    await this.recordProactivePush({ label: 'send_image', id: pushId, target, promptText, reply, errorMessage })
+    // Bookkeeping only: a history or recency write that fails must not turn a delivered image into
+    // a tool failure (the Bot would send it again).
+    await this.recordProactivePush({ label: 'send_image', id: pushId, target, promptText, reply, errorMessage }).catch((err) => {
+      this.log(`send_image ${pushId} history bookkeeping failed: ${redactSecrets(errText(err), secrets)}`)
+    })
 
     const where = this.proactiveWhere(target)
     if (errorMessage || !reply) {
