@@ -247,6 +247,7 @@ export class BridgeWorkerController {
       store: this.store,
       getSettings: () => this.settings,
       hasAppSecret: () => Boolean(this.appSecret && this.appSecret.trim().length > 0),
+      getAppSecret: () => this.appSecret,
       getTransport: () => this.transport,
       getDispatcher: () => this.dispatcher,
       getConnectionSnapshot: () => this.buildConnectionSnapshot(),
@@ -668,7 +669,8 @@ export class BridgeWorkerController {
       onChatHistory: (input) => this.engine.handleBotChatHistory(input),
       onGetImage: (input) => this.engine.handleBotGetImage(input),
       onGetImages: (input) => this.engine.handleBotGetImages(input),
-      onReadFile: (input) => this.engine.handleBotReadFile(input)
+      onReadFile: (input) => this.engine.handleBotReadFile(input),
+      onSendImage: (input) => this.engine.handleBotSendImage(input)
     }
     const server = new LocalCallbackServer({
       port: this.settings.callbackPort,

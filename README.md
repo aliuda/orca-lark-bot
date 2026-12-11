@@ -52,6 +52,7 @@
    - `im:message.p2p_msg:readonly` — 接收用户发给机器人的私聊消息
    - `im:message.group_at_msg:readonly` — *(可选)* 仅当开启白名单群 `@机器人 /<BotName>` 时需要（无需敏感的全群消息读取权限）
    - `im:message.group_msg` — *(可选，敏感)* 以下场景需要：① 开启 `allowGroupPrefixWithoutMention`（Owner 免 @ 触发）；② 在群里**引用消息**触发时读取被引用内容（飞书要求机器人身份 `GET` 群消息必须具备该权限）；③ **最近群聊上下文**和 `lark_bridge_chat_history`（「获取会话历史消息」`GET /open-apis/im/v1/messages` 读群聊时，除 `im:message` 外必须有该权限）。开通后机器人会收到所在群的全部消息，插件对白名单外群聊与非 Owner 未 @ 的消息一律静默丢弃（不回复、不写存储；唯一例外是白名单外的群里有人 @机器人 时，把群名和 chat_id 记入面板「发现的群」，见第 4.6 节）。仅开通 @ 消息权限时，群内引用上下文和最近群聊各降级为一行提示；私聊的引用与合并转发不需要它
+   - `im:resource:upload`（或 `im:resource`）— *(可选)* 仅 Bot 调用 `lark_bridge_send_image` 发本地图片时需要（「上传图片」接口）；一键创建应用默认不申请，用到时在开发者后台补开
    - `im:message.reactions:write_only` — *(可选)* `OnIt` → `DONE` 表情反馈（缺失时自动降级，不影响主流程）
    - `im:chat:readonly` — *(可选，群聊事项)* 读取群名：webhook 负载的 `chat_name`、面板白名单/发现列表里的群名（「获取群信息」接受 `im:chat:readonly`、`im:chat:read`、`im:chat` 任一）；以及读取群成员名字（「获取群成员列表」`GET /open-apis/im/v1/chats/:chat_id/members`，接受 `im:chat.members:read`、`im:chat:readonly`、`im:chat.group_info:readonly`、`im:chat` 任一，最窄的是 `im:chat.members:read`），让聊天记录里的发言人显示飞书名字。一个 `im:chat:readonly` 两样都覆盖。缺失时 `chat_name` 为空字符串、发言人显示为 `User N`，其余不受影响
    - `im:message.group_msg` 同时也是**话题粘性**所需的权限（见第 4 节）
@@ -152,6 +153,7 @@ orca automations create \
 | `lark_bridge_complete` | `request_id`, `answer`, `reply_mode?: "inline" \| "thread"` | 回传最终 Markdown 答复。群聊：`inline`（默认）回复原消息、留在群里不开话题；`thread` 在原消息下的话题里回答（没有话题就开一个并绑定，结果带 `conversation_key` / `thread_link`）。已在话题里的消息、已开过话题的请求，答复都回到话题。私聊忽略 `reply_mode`。若请求已超时，则以**新消息**发到原会话（结果中 `delivery: "new_message"`），仅送达一次 |
 | `lark_bridge_fail` | `request_id`, `error` | 标记失败并展示错误；超时后调用同样以新消息送达 |
 | `lark_bridge_notify` | `conversation_key`, `text` | **主动推送**：凭 `conversation_key` 发一条新的 Markdown 卡片消息。私密回复句柄发到已配对 Owner 的私聊 |
+| `lark_bridge_send_image` | `conversation_key`, `image_path`, `caption?` | **发本地图片**（截图、图表、渲染产物）：去向、鉴权与 `lark_bridge_notify` 完全一致（已配对 Owner 私聊、白名单群、话题 key 严格发进话题、私密回复句柄发到 Owner 私聊）。先 `POST /open-apis/im/v1/images`（`image_type=message`）上传拿 `image_key`，再发 `msg_type: "image"`；带 `caption` 时发**一条** `post` 消息（纯文本图注在上、图片在下）。返回 `{ notify_id, message_id, name, mime_type, bytes, width, height }`。安全限制见下方说明 |
 | `lark_bridge_open_thread` | `request_id`, `intro_markdown`, `item_card?` | 仅群聊：在原消息下开话题（`reply_in_thread`，不退化成群内引用回复），先发事项卡（给了 `item_card` 时，保证它是话题首条），再发开场白，并绑定话题。返回 `{ conversation_key, thread_link, thread_id, message_id, item_card_message_id? }`；同一请求再次调用返回同一话题（`already_open: true`） |
 | `lark_bridge_item_card` | `conversation_key`, `card` | 话题的事项卡：首次调用发到话题里，之后原地更新同一条消息（消息被撤回时重发）。`card` 见下表 |
 | `lark_bridge_chat_history` | `request_id` 或 `conversation_key`（二选一）, `limit?`（1–100，默认 40）, `before_message_id?` | 仅群聊：读这个群更早的消息作参考。`request_id` 读这条请求的触发消息之前的消息（请求来自话题时只读这个话题）；`conversation_key` 读到现在为止的消息（话题的 `conversation_key` 只读这个话题）。返回 `{ conversation: "group" \| "thread", text, count, has_more, next_before_message_id?, note }`，`text` 是按时间排列的 `[MM-DD HH:mm] 名字: 内容`（`Owner` 是主人，`Bot` 是机器人自己，其他人是飞书名字，读不到为 `User N`）；把 `next_before_message_id`（或 `[Recent group chat]` 区块末尾给出的 `before_message_id`）传回来继续往前翻，`before_message_id` 必须是同一个群 / 话题里的消息。只读当前仍在白名单内、已认主 Owner 的群；结果和日志不含 chat_id / open_id。内容来自他人，只作参考 |
@@ -171,7 +173,7 @@ orca automations create \
 | `links` | 否 | `[{ label, url }]`，最多 10 个；http(s) 链接可点击（Orca 事项、worker、PR、文件…） |
 | `question` | 否 | 正在等主人回答的问题 |
 
-失败时结果为 `{ ok: false, code, message }`，`code` 取 `not_found`（未知 `request_id` / `conversation_key`）、`invalid_params`、`forbidden`（群已移出白名单、Owner 已换绑、换了飞书应用，或 `owner-dm` 模式下尝试向群聊或话题主动发消息或更新事项卡）、`unavailable`（长连接未连接）、`delivery_failed`（飞书拒绝，例如开不了话题）、`lookup_failed`（`lark_bridge_chat_history` 读不到群消息，例如缺 `im:message.group_msg`；看图 / 读文件时飞书拒绝、超时、不是图片或是二进制文件）、`too_large`（图片超出模型能接收的大小又缩不下，或文件超过下载上限）、`not_attached`（`lark_bridge_get_images` 一次放不下，再调一次）。错误信息不回显 `chat_id`，每种失败都是一行说明。
+失败时结果为 `{ ok: false, code, message }`，`code` 取 `not_found`（未知 `request_id` / `conversation_key`）、`invalid_params`、`forbidden`（群已移出白名单、Owner 已换绑、换了飞书应用，或 `owner-dm` 模式下尝试向群聊或话题主动发消息或更新事项卡）、`unavailable`（长连接未连接）、`delivery_failed`（飞书拒绝，例如开不了话题）、`lookup_failed`（`lark_bridge_chat_history` 读不到群消息，例如缺 `im:message.group_msg`；看图 / 读文件时飞书拒绝、超时、不是图片或是二进制文件）、`too_large`（图片超出模型能接收的大小又缩不下，或文件超过下载上限；`lark_bridge_send_image` 的本地图片超过 10 MB）、`not_attached`（`lark_bridge_get_images` 一次放不下，再调一次）。错误信息不回显 `chat_id`，每种失败都是一行说明。
 
 `lark_bridge_notify` 说明：
 
@@ -179,6 +181,18 @@ orca automations create \
 - 私密句柄用于 `notify` 和 `ask` 时发到 Owner 私聊，即使后来切换到 `in-place`。用它调用 `lark_bridge_chat_history` 时，仍读取白名单内的来源群或话题。公开 key 在 `in-place` 下可向白名单群或话题发消息，在 `owner-dm` 下写入返回 `forbidden`。私密请求和句柄也禁用 `open_thread` 与 `item_card`。
 - 每次使用句柄时，插件校验 Owner 配对和飞书应用。撤销或重新配对后旧句柄失效。来源群被移出白名单后，历史读取会被拒绝，私密推送和决策卡仍可发给当前配对的 Owner 私聊。
 - 每次推送都会记入右侧面板「请求」页，带 `Notify` 标记；超时后迟到送达的结果带 `Late` 标记。
+
+`lark_bridge_send_image` 说明：
+
+- **先鉴权再读文件，发送前再鉴权**：`conversation_key` 走和 `lark_bridge_notify` 同一套校验（未知 key → `not_found`；群已移出白名单、Owner 换绑、换了飞书应用、`owner-dm` 下写公开群或话题 → `forbidden`），通过之后才碰本地文件；上传完成后、每次发送调用（含回退）之前按当前设置、配对和长连接再查一遍，上传期间撤销的会话收不到图片。
+- **不重复、不漏出话题**：话题的 key（包括别人在群里开的话题）只在话题里回复，锚点消息不可用时直接失败，绝不落到群主时间线；回复只调用一次（传输层不做隐藏回退）；只有飞书明确说锚点消息已撤回或删除时，才在重新鉴权后改发一条群消息，超时、5xx、`230049`（消息仍在发送中）、限流等一律不补发。
+- **限时与取消**：整次调用（读文件、上传最多 30 秒、发送）控制在 45 秒内；调用方断开 HTTP 请求（或 MCP 客户端发 `notifications/cancelled`）时立即停止，不会晚到补发。上传遇到租户 token 失效会刷新后重试一次。
+- **路径**：必须是绝对路径（或 `~/`），含 `..` 段的路径直接拒绝。
+- **图注**：纯文本，最多 4000 字，且整条 `post` 消息编码后不超过 24 KB（飞书富文本消息上限 30 KB），超出时上传前就返回 `invalid_params`。
+- **只发图片**：扩展名只认 `.png` / `.jpg` / `.jpeg` / `.gif` / `.webp`，文件头（magic bytes）必须是同一种格式且能读出宽高；大小必须 `> 0` 且 `≤ 10 MB`。目录、FIFO、socket、设备文件一律拒绝；符号链接按真实路径（`realpath`）再查一遍扩展名和路径规则；读取用 `O_NOFOLLOW | O_NONBLOCK` 打开后 `fstat` 核对同一个 inode，最多读 `size + 1` 字节，读的过程中文件被替换或改大小直接拒绝。
+- **受保护位置**（原始路径和真实路径都查，大小写不敏感）：`.ssh`、`.aws`、`.gnupg`、`.kube`、`.docker`、`.git`、`.env` / `.env.*`、`.netrc`、`settings.json`、`credentials`、`secrets`、钥匙串（`Keychains`）、`/etc`、`/private/etc`、`/dev` 等，以及本插件的 `~/.orca-lark-bot-bridge`。`/tmp`、`/private/tmp`、`/var/folders`、项目目录、`~/Library/Application Support/orca/...` 下的截图和产物照常可发。
+- **不外泄**：上传时文件名一律为 `image.<扩展名>`，不带本地文件名；错误信息、日志和面板记录（含图注和文件名）都会抹掉 token / Authorization / 已配置的 App Secret，日志不含本地路径和 chat_id。
+- 需要额外开通 **`im:resource:upload`**（或 `im:resource`）权限，缺权限时返回 `delivery_failed` 并提示该权限。
 
 私聊、`owner-dm` 私密回复和明确要公开推送的 `in-place` 群聊都可按下面的方式异步交付。沿用唤醒本轮的 webhook 提供的 `conversation_key`，已有 Bot 提示词和 `pick=` 配置可直接使用。
 

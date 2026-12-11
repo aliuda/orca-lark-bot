@@ -11,6 +11,7 @@ import type {
   LarkMessageHandler,
   LarkMessageItem,
   LarkMessagePage,
+  LarkRawMessageType,
   LarkReceiveTarget,
   LarkReplyResult,
   LarkStatusHandler,
@@ -51,6 +52,25 @@ export interface RecordedSentCard {
   messageId: string
   target: LarkReceiveTarget
   card: Record<string, unknown>
+  uuid?: string
+}
+
+export interface RecordedImageUpload {
+  imageKey: string
+  bytes: Uint8Array
+  fileName: string
+  mimeType: string
+}
+
+/** A non-card message, sent (`targetMessageId` unset) or replied (`target` unset). */
+export interface RecordedRawMessage {
+  messageId: string
+  msgType: LarkRawMessageType
+  content: string
+  target?: LarkReceiveTarget
+  targetMessageId?: string
+  replyInThread?: boolean
+  strictThread?: boolean
   uuid?: string
 }
 
@@ -109,6 +129,18 @@ export class MockLarkTransport implements LarkTransport {
   /** `probeMessageFileSize` answers (a missing key: the size of a scripted resource, else undefined). */
   readonly fileSizes = new Map<string, number | Error>()
   readonly probeCalls: string[] = []
+  readonly imageUploads: RecordedImageUpload[] = []
+  /** When set, `uploadImage` throws it (simulated Feishu API error). */
+  uploadImageError: Error | undefined
+  /** Runs inside `uploadImage` before it answers (simulates changes while an upload is in flight). */
+  onUploadImage: (() => void | Promise<void>) | undefined
+  readonly rawMessages: RecordedRawMessage[] = []
+  /** Message ids whose raw `replyMessage` fails ambiguously (timeout, no Feishu code). */
+  readonly ambiguousReplyFailForMessageIds = new Set<string>()
+  /** Scripted errors for raw `replyMessage`, by anchor message id (e.g. a Feishu 230049). */
+  readonly replyMessageErrors = new Map<string, Error>()
+  /** Runs inside raw `replyMessage` before it answers (simulates changes while the reply is in flight). */
+  onReplyMessage: (() => void | Promise<void>) | undefined
 
   private onMessage?: LarkMessageHandler
   private onStatus?: LarkStatusHandler
@@ -362,5 +394,82 @@ export class MockLarkTransport implements LarkTransport {
       })
     }
     return { messageId }
+  }
+
+  async uploadImage(params: { bytes: Uint8Array; fileName: string; mimeType: string }, signal?: AbortSignal): Promise<{ imageKey: string }> {
+    signal?.throwIfAborted()
+    await this.onUploadImage?.()
+    if (this.uploadImageError) throw this.uploadImageError
+    const imageKey = `img_v3_mock_${++this.seq}`
+    this.imageUploads.push({ imageKey, bytes: new Uint8Array(params.bytes), fileName: params.fileName, mimeType: params.mimeType })
+    return { imageKey }
+  }
+
+  /** Same failure switches as `sendCard`. */
+  async sendMessage(
+    params: {
+      target: LarkReceiveTarget
+      msgType: LarkRawMessageType
+      content: string
+      uuid?: string
+    },
+    signal?: AbortSignal
+  ): Promise<{ messageId: string }> {
+    signal?.throwIfAborted()
+    if (this.failSendCardForReceiveIds.has(params.target.receiveId)) {
+      throw new Error(`Simulated sendMessage failure for ${params.target.receiveIdType}`)
+    }
+    const messageId = `om_raw_${++this.seq}`
+    this.rawMessages.push({ messageId, msgType: params.msgType, content: params.content, target: { ...params.target }, uuid: params.uuid })
+    return { messageId }
+  }
+
+  /**
+   * Like the real transports: exactly one reply call, no internal quoted-reply fallback. A recalled
+   * anchor is Feishu's 230011, a refused thread reply a Feishu rejection (230071), and
+   * `ambiguousReplyFailForMessageIds` a timeout without a Feishu answer.
+   */
+  async replyMessage(
+    params: {
+      messageId: string
+      msgType: LarkRawMessageType
+      content: string
+      replyInThread: boolean
+      uuid?: string
+      strictThread?: boolean
+    },
+    signal?: AbortSignal
+  ): Promise<LarkReplyResult> {
+    signal?.throwIfAborted()
+    await this.onReplyMessage?.()
+    const scripted = this.replyMessageErrors.get(params.messageId)
+    if (scripted) throw scripted
+    if (this.ambiguousReplyFailForMessageIds.has(params.messageId)) {
+      throw new Error(`Simulated replyMessage timeout for ${params.messageId}`)
+    }
+    if (this.failReplyForMessageIds.has(params.messageId)) {
+      throw Object.assign(new Error(`Simulated replyMessage failure (message recalled) for ${params.messageId}`), {
+        feishuCode: 230011,
+        httpStatus: 400
+      })
+    }
+    if (params.replyInThread && this.failThreadReplyForMessageIds.has(params.messageId)) {
+      throw Object.assign(new Error(`Simulated reply_in_thread rejection for ${params.messageId}`), {
+        feishuCode: 230071,
+        httpStatus: 400
+      })
+    }
+    const replyMessageId = `om_raw_${++this.seq}`
+    const repliedInThread = params.replyInThread
+    this.rawMessages.push({
+      messageId: replyMessageId,
+      msgType: params.msgType,
+      content: params.content,
+      targetMessageId: params.messageId,
+      replyInThread: repliedInThread,
+      strictThread: params.strictThread,
+      uuid: params.uuid
+    })
+    return { messageId: replyMessageId, repliedInThread }
   }
 }

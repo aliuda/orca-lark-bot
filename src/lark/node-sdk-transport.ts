@@ -18,6 +18,7 @@ import type {
   LarkMessagePage,
   LarkMessageHandler,
   LarkMessageItem,
+  LarkRawMessageType,
   LarkReceiveTarget,
   LarkReplyResult,
   LarkStatusHandler,
@@ -368,11 +369,14 @@ export class FeishuNodeSdkTransport implements LarkTransport {
 
   private async sendReply(params: {
     messageId: string
-    msgType: 'interactive' | 'text'
+    msgType: 'interactive' | 'text' | LarkRawMessageType
     content: string
     replyInThread: boolean
     uuid?: string
     strictThread?: boolean
+    /** One reply call, never the quoted-reply fallback: the caller decides (and re-checks) any retry. */
+    singleAttempt?: boolean
+    signal?: AbortSignal
   }): Promise<LarkReplyResult> {
     const attempt = async (inThread: boolean, uuid?: string): Promise<LarkReplyResult> => {
       const res = await this.call<{ message_id?: string; thread_id?: string }>('im.message.reply', {
@@ -383,7 +387,8 @@ export class FeishuNodeSdkTransport implements LarkTransport {
           content: params.content,
           reply_in_thread: inThread,
           ...(uuid ? { uuid } : {})
-        }
+        },
+        ...(params.signal ? { signal: params.signal } : {})
       })
       const data = res.data ?? {}
       if (!data.message_id) throw new Error('Feishu node-sdk im.message.reply returned no message_id')
@@ -395,7 +400,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     }
 
     if (!params.replyInThread) return attempt(false, params.uuid)
-    if (params.strictThread) return attempt(true, params.uuid)
+    if (params.strictThread || params.singleAttempt) return attempt(true, params.uuid)
     try {
       return await attempt(true, params.uuid)
     } catch {
@@ -529,16 +534,65 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     card: Record<string, unknown>
     uuid?: string
   }): Promise<{ messageId: string }> {
+    return this.createMessage(params.target, 'interactive', JSON.stringify(params.card), params.uuid)
+  }
+
+  async sendMessage(
+    params: {
+      target: LarkReceiveTarget
+      msgType: LarkRawMessageType
+      content: string
+      uuid?: string
+    },
+    signal?: AbortSignal
+  ): Promise<{ messageId: string }> {
+    return this.createMessage(params.target, params.msgType, params.content, params.uuid, signal)
+  }
+
+  async replyMessage(
+    params: {
+      messageId: string
+      msgType: LarkRawMessageType
+      content: string
+      replyInThread: boolean
+      uuid?: string
+      strictThread?: boolean
+    },
+    signal?: AbortSignal
+  ): Promise<LarkReplyResult> {
+    return this.sendReply({ ...params, singleAttempt: true, signal })
+  }
+
+  /**
+   * Same multipart request as the direct transport (tenant token + `fetch`): the SDK's typed upload
+   * helper wants a stream, and the bytes are already read and checked in memory.
+   */
+  async uploadImage(
+    params: { bytes: Uint8Array; fileName: string; mimeType: string },
+    signal?: AbortSignal
+  ): Promise<{ imageKey: string }> {
+    this.rest ??= new FeishuDirectTransport(this.restOptions)
+    return this.rest.uploadImage(params, signal)
+  }
+
+  private async createMessage(
+    target: LarkReceiveTarget,
+    msgType: 'interactive' | LarkRawMessageType,
+    content: string,
+    uuid: string | undefined,
+    signal?: AbortSignal
+  ): Promise<{ messageId: string }> {
     const res = await this.call<{ message_id?: string }>('im.message.create', {
       method: 'POST',
       url: '/open-apis/im/v1/messages',
-      params: { receive_id_type: params.target.receiveIdType },
+      params: { receive_id_type: target.receiveIdType },
       data: {
-        receive_id: params.target.receiveId,
-        msg_type: 'interactive',
-        content: JSON.stringify(params.card),
-        ...(params.uuid ? { uuid: params.uuid } : {})
-      }
+        receive_id: target.receiveId,
+        msg_type: msgType,
+        content,
+        ...(uuid ? { uuid } : {})
+      },
+      ...(signal ? { signal } : {})
     })
     const messageId = res.data?.message_id
     if (!messageId) throw new Error('Feishu node-sdk im.message.create returned no message_id')

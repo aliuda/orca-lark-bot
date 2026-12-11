@@ -251,4 +251,64 @@ export interface LarkTransport {
     card: Record<string, unknown>
     uuid?: string
   }): Promise<{ messageId: string }>
+  /**
+   * `POST /open-apis/im/v1/images` (multipart, `image_type=message`): uploads an image for sending
+   * and returns its `image_key`. Needs `im:resource:upload` or `im:resource`; Feishu caps the file
+   * at 10 MB. Throws on API errors (with `feishuCode`); never includes the token in the error.
+   */
+  uploadImage?(
+    params: { bytes: Uint8Array; fileName: string; mimeType: string },
+    signal?: AbortSignal
+  ): Promise<{ imageKey: string }>
+  /** `sendCard` for a non-card message (`content` is the JSON string Feishu expects for `msgType`). */
+  sendMessage?(
+    params: {
+      target: LarkReceiveTarget
+      msgType: LarkRawMessageType
+      content: string
+      uuid?: string
+    },
+    signal?: AbortSignal
+  ): Promise<{ messageId: string }>
+  /**
+   * `replyCard` for a non-card message, but always exactly one reply call: no hidden quoted-reply
+   * fallback, so the caller decides (and re-authorizes) any retry.
+   */
+  replyMessage?(
+    params: {
+      messageId: string
+      msgType: LarkRawMessageType
+      content: string
+      replyInThread: boolean
+      uuid?: string
+      strictThread?: boolean
+    },
+    signal?: AbortSignal
+  ): Promise<LarkReplyResult>
+}
+
+/** Non-card message types the bridge sends through `sendMessage` / `replyMessage`. */
+export type LarkRawMessageType = 'image' | 'post'
+
+/**
+ * Feishu reply rejections meaning the anchor message itself is gone, so the reply was certainly not
+ * created and never will be: 230011 (message recalled) and 230110 (message deleted).
+ */
+const REPLY_TARGET_GONE_CODES: ReadonlySet<number> = new Set([230011, 230110])
+
+/**
+ * Whether a failed reply may be re-sent elsewhere (a new chat message, new uuid) without risking a
+ * duplicate: only when Feishu said the anchor is gone. Everything else fails closed, including
+ * 230049 (message still being sent), rate limits, timeouts, network errors, non-JSON bodies and
+ * 5xx. Reads the direct transport's `feishuCode` / `httpStatus` and the SDK's Axios `response`.
+ */
+export function isReplyTargetGone(err: unknown): boolean {
+  const e = err as {
+    feishuCode?: unknown
+    httpStatus?: unknown
+    response?: { status?: unknown; data?: { code?: unknown } }
+  } | null
+  const code = typeof e?.feishuCode === 'number' ? e.feishuCode : e?.response?.data?.code
+  const status = typeof e?.httpStatus === 'number' ? e.httpStatus : e?.response?.status
+  return typeof code === 'number' && REPLY_TARGET_GONE_CODES.has(code) && !(typeof status === 'number' && status >= 500)
 }

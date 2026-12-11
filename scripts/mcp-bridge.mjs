@@ -236,6 +236,29 @@ const TOOLS = [
       },
       required: ['file']
     }
+  },
+  {
+    name: 'lark_bridge_send_image',
+    description:
+      'Send a local image file (screenshot, chart, rendered artifact) into the Feishu conversation of `conversation_key`, at any time, like lark_bridge_notify: the paired Owner DM, an allowlisted group, or inside a thread for a thread conversation_key. Only .png / .jpg / .jpeg / .gif / .webp files up to 10 MB whose content matches the extension; paths in protected locations (.ssh, .aws, .git, .env, settings.json, /etc, keychains, credential stores) are refused. Without caption it posts one image message; with caption it posts one message with the caption text above the image. Returns { message_id, name, mime_type, bytes, width, height }.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversation_key: {
+          type: 'string',
+          description: 'Opaque conversation_key from an earlier Feishu webhook payload or lark_bridge_open_thread (DM, group, thread or private reply handle).'
+        },
+        image_path: {
+          type: 'string',
+          description: 'Absolute path (or ~/..., no ".." segments) of a local .png, .jpg, .jpeg, .gif or .webp file, at most 10 MB.'
+        },
+        caption: {
+          type: 'string',
+          description: 'Optional plain-text caption (up to 4000 characters, and the message must fit Feishu\'s size limit), shown above the image in the same message.'
+        }
+      },
+      required: ['conversation_key', 'image_path']
+    }
   }
 ]
 
@@ -250,7 +273,8 @@ const ROUTE_BY_TOOL = {
   lark_bridge_chat_history: '/callback/chat-history',
   lark_bridge_get_image: '/callback/get-image',
   lark_bridge_get_images: '/callback/get-images',
-  lark_bridge_read_file: '/callback/read-file'
+  lark_bridge_read_file: '/callback/read-file',
+  lark_bridge_send_image: '/callback/send-image'
 }
 
 /**
@@ -326,7 +350,10 @@ async function announceToWorker() {
   }
 }
 
-async function handleToolCall(toolName, args) {
+/** In-flight `tools/call` HTTP requests by JSON-RPC id, aborted by `notifications/cancelled`. */
+const inFlight = new Map()
+
+async function handleToolCall(toolName, args, signal) {
   const route = ROUTE_BY_TOOL[toolName]
   if (!route) {
     return {
@@ -343,7 +370,8 @@ async function handleToolCall(toolName, args) {
         Authorization: `Bearer ${runtime.token}`,
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify(args ?? {})
+      body: JSON.stringify(args ?? {}),
+      signal
     })
     const text = await res.text()
     return {
@@ -370,8 +398,14 @@ async function handleMessage(msg) {
   if (!msg || typeof msg !== 'object') return
   const { id, method, params } = msg
 
-  // Notifications have no id and expect no response.
-  if (id === undefined) return
+  // Notifications have no id and expect no response. A cancelled call drops its HTTP request, so
+  // the plugin stops it (lark_bridge_send_image never sends after the caller gave up).
+  if (id === undefined) {
+    if (method === 'notifications/cancelled' && params && params.requestId !== undefined) {
+      inFlight.get(params.requestId)?.abort()
+    }
+    return
+  }
 
   if (method === 'initialize') {
     writeResponse({
@@ -400,8 +434,15 @@ async function handleMessage(msg) {
   if (method === 'tools/call') {
     const toolName = params && typeof params.name === 'string' ? params.name : ''
     const toolArgs = params && typeof params.arguments === 'object' ? params.arguments : {}
-    const result = await handleToolCall(toolName, toolArgs)
-    writeResponse({ jsonrpc: '2.0', id, result })
+    const controller = new AbortController()
+    inFlight.set(id, controller)
+    try {
+      const result = await handleToolCall(toolName, toolArgs, controller.signal)
+      // MCP: no response for a request the client cancelled.
+      if (!controller.signal.aborted) writeResponse({ jsonrpc: '2.0', id, result })
+    } finally {
+      if (inFlight.get(id) === controller) inFlight.delete(id)
+    }
     return
   }
 

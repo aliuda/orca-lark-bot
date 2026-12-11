@@ -27,6 +27,7 @@ import type {
   LarkMessageHandler,
   LarkMessageItem,
   LarkMessagePage,
+  LarkRawMessageType,
   LarkReceiveTarget,
   LarkReplyResult,
   LarkStatusHandler,
@@ -34,6 +35,16 @@ import type {
   LarkTransportStatus
 } from './types'
 import { BOT_INFO_TIMEOUT_MS, FEISHU_HTTP_TIMEOUT_MS, fallbackReplyUuid } from './types'
+import { redactSecrets } from './redact'
+
+/**
+ * Cap for one image upload (token + up to 10 MB body + response), including its one retry after a
+ * rejected tenant token. Kept well inside an MCP caller's 60 s budget, leaving room for the send.
+ */
+export const IMAGE_UPLOAD_TIMEOUT_MS = 30_000
+
+/** Feishu codes for an invalid / expired tenant access token (the cached token is dropped). */
+const TENANT_TOKEN_REJECTED_CODES: ReadonlySet<number> = new Set([99991661, 99991663, 99991664])
 
 /** Combines the caller's cancellation with a per-request deadline so no Feishu call can hang. */
 function withDeadline(signal: AbortSignal | undefined, ms = FEISHU_HTTP_TIMEOUT_MS): AbortSignal {
@@ -565,8 +576,9 @@ export class FeishuDirectTransport implements LarkTransport {
     if (!res.ok || typeof body?.code !== 'number' || body.code !== 0) {
       const err = new Error(
         `Feishu API ${method} ${path} failed (HTTP ${res.status}, code=${body?.code}): ${body?.msg ?? 'unknown'}`
-      ) as Error & { feishuCode?: number }
+      ) as Error & { feishuCode?: number; httpStatus?: number }
       err.feishuCode = body?.code
+      err.httpStatus = res.status
       throw err
     }
     return (body.data ?? body) as T
@@ -613,11 +625,14 @@ export class FeishuDirectTransport implements LarkTransport {
 
   private async sendReplyInternal(params: {
     messageId: string
-    msgType: 'interactive' | 'text'
+    msgType: 'interactive' | 'text' | LarkRawMessageType
     content: string
     replyInThread: boolean
     uuid?: string
     strictThread?: boolean
+    /** One reply call, never the quoted-reply fallback: the caller decides (and re-checks) any retry. */
+    singleAttempt?: boolean
+    signal?: AbortSignal
   }): Promise<LarkReplyResult> {
     const endpoint = `/open-apis/im/v1/messages/${encodeURIComponent(params.messageId)}/reply`
     const attempt = async (inThread: boolean, uuid?: string): Promise<LarkReplyResult> => {
@@ -626,7 +641,7 @@ export class FeishuDirectTransport implements LarkTransport {
         content: params.content,
         reply_in_thread: inThread,
         ...(uuid ? { uuid } : {})
-      })
+      }, params.signal)
       if (!data.message_id) throw new Error('Feishu reply returned no message_id')
       return {
         messageId: data.message_id,
@@ -639,13 +654,16 @@ export class FeishuDirectTransport implements LarkTransport {
       return attempt(false, params.uuid)
     }
 
-    if (params.strictThread) return attempt(true, params.uuid)
+    if (params.strictThread || params.singleAttempt) return attempt(true, params.uuid)
     try {
       return await attempt(true, params.uuid)
     } catch (err) {
       // Fallback to quoted reply on original message if Feishu rejects thread creation.
       this.log(
-        `feishu reply_in_thread rejected, falling back to quoted reply: ${err instanceof Error ? err.message : String(err)}`
+        `feishu reply_in_thread rejected, falling back to quoted reply: ${redactSecrets(
+          err instanceof Error ? err.message : String(err),
+          [this.appSecret]
+        )}`
       )
       return attempt(false, fallbackReplyUuid(params.uuid))
     }
@@ -805,17 +823,116 @@ export class FeishuDirectTransport implements LarkTransport {
     card: Record<string, unknown>
     uuid?: string
   }): Promise<{ messageId: string }> {
+    return this.createMessage(params.target, 'interactive', JSON.stringify(params.card), params.uuid)
+  }
+
+  async sendMessage(
+    params: {
+      target: LarkReceiveTarget
+      msgType: LarkRawMessageType
+      content: string
+      uuid?: string
+    },
+    signal?: AbortSignal
+  ): Promise<{ messageId: string }> {
+    return this.createMessage(params.target, params.msgType, params.content, params.uuid, signal)
+  }
+
+  async replyMessage(
+    params: {
+      messageId: string
+      msgType: LarkRawMessageType
+      content: string
+      replyInThread: boolean
+      uuid?: string
+      strictThread?: boolean
+    },
+    signal?: AbortSignal
+  ): Promise<LarkReplyResult> {
+    return this.sendReplyInternal({ ...params, singleAttempt: true, signal })
+  }
+
+  private async createMessage(
+    target: LarkReceiveTarget,
+    msgType: 'interactive' | LarkRawMessageType,
+    content: string,
+    uuid: string | undefined,
+    signal?: AbortSignal
+  ): Promise<{ messageId: string }> {
     const data = await this.apiRequest<{ message_id?: string }>(
       'POST',
-      `/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(params.target.receiveIdType)}`,
+      `/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(target.receiveIdType)}`,
       {
-        receive_id: params.target.receiveId,
-        msg_type: 'interactive',
-        content: JSON.stringify(params.card),
-        ...(params.uuid ? { uuid: params.uuid } : {})
-      }
+        receive_id: target.receiveId,
+        msg_type: msgType,
+        content,
+        ...(uuid ? { uuid } : {})
+      },
+      signal
     )
     if (!data.message_id) throw new Error('Feishu message create returned no message_id')
     return { messageId: data.message_id }
+  }
+
+  /**
+   * `POST /open-apis/im/v1/images` as `multipart/form-data` (`image_type=message` + `image`), on the
+   * same cached tenant token as every other call. fetch sets the multipart boundary itself. When
+   * Feishu rejects the cached token, it is dropped and the upload retried once in the same deadline.
+   */
+  async uploadImage(
+    params: { bytes: Uint8Array; fileName: string; mimeType: string },
+    signal?: AbortSignal
+  ): Promise<{ imageKey: string }> {
+    const deadline = withDeadline(signal, IMAGE_UPLOAD_TIMEOUT_MS)
+    try {
+      return await this.uploadImageOnce(params, deadline)
+    } catch (err) {
+      const code = (err as { feishuCode?: unknown }).feishuCode
+      if (typeof code !== 'number' || !TENANT_TOKEN_REJECTED_CODES.has(code)) throw err
+      this.log(`feishu image upload: tenant token rejected (code=${code}), refreshing it and retrying once`)
+      return this.uploadImageOnce(params, deadline)
+    }
+  }
+
+  private async uploadImageOnce(
+    params: { bytes: Uint8Array; fileName: string; mimeType: string },
+    deadline: AbortSignal
+  ): Promise<{ imageKey: string }> {
+    const path = '/open-apis/im/v1/images'
+    deadline.throwIfAborted()
+    const token = await this.getTenantAccessToken(deadline)
+    deadline.throwIfAborted()
+    const form = new FormData()
+    form.append('image_type', 'message')
+    form.append('image', new Blob([new Uint8Array(params.bytes)], { type: params.mimeType }), params.fileName)
+    const res = await this.fetchImpl(`${this.domain}${path}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+      body: form,
+      signal: deadline
+    })
+    let body: { code?: unknown; msg?: unknown; data?: { image_key?: unknown } } = {}
+    try {
+      body = (await res.json()) as typeof body
+    } catch {
+      // Not JSON: reported by HTTP status below.
+    }
+    const code = typeof body.code === 'number' ? body.code : undefined
+    const imageKey = typeof body.data?.image_key === 'string' ? body.data.image_key : ''
+    if (!res.ok || code !== 0 || !imageKey) {
+      // Only the token this request used: a concurrent refresh may already have replaced it.
+      if (code !== undefined && TENANT_TOKEN_REJECTED_CODES.has(code) && this.tokenCache?.token === token) {
+        this.tokenCache = null
+      }
+      const err = new Error(
+        `Feishu API POST ${path} failed (HTTP ${res.status}, code=${code}): ${
+          typeof body.msg === 'string' && body.msg ? body.msg : code === 0 ? 'no image_key returned' : 'unknown'
+        }`
+      ) as Error & { feishuCode?: number; httpStatus?: number }
+      err.feishuCode = code
+      err.httpStatus = res.status
+      throw err
+    }
+    return { imageKey }
   }
 }
