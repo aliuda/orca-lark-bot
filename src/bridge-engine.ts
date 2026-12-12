@@ -16,6 +16,7 @@ import {
   buildNoticeCard,
   buildNotifyCard,
   buildStageCard,
+  READING_POLICIES,
   type BuildProgressCardParams,
   type PrivateGroupSource
 } from './lark/cards'
@@ -81,8 +82,7 @@ import {
   resolveBotRoutes,
   routesForChat,
   summarizeBotRoutes,
-  type AllowedGroupEntry,
-  type BotTagColor
+  type AllowedGroupEntry
 } from './routes'
 import { buildSelfCheckCard, SELF_CHECK_KIND } from './lark/self-check-card'
 import type { BridgeStore } from './store'
@@ -849,6 +849,7 @@ export class BridgeEngine {
       requestTimeoutSec: settings.requestTimeoutSec,
       allowGroupPrefixWithoutMention: settings.allowGroupPrefixWithoutMention,
       groupReplyMode: settings.groupReplyMode,
+      cardReadingMode: settings.cardReadingMode,
       groupRecentContextMessages: settings.groupRecentContextMessages,
       contextImages: settings.contextImages,
       groupRecentContextOverrides: settings.groupRecentContextOverrides,
@@ -1329,11 +1330,7 @@ export class BridgeEngine {
     groupChatId: string | undefined,
     groups: AllowedGroupEntry[] = parseAllowedGroups(settings.allowedChatIds)
   ): { defaultRoute: BotRouteEntry; routes: BotRouteEntry[] } {
-    const base = resolveBotRoutes({
-      targetBot: settings.targetBot,
-      webhookUrl: settings.webhookUrl,
-      botRoutes: settings.botRoutes
-    })
+    const base = resolveBotRoutes(settings)
     const groupWebhook = groupChatId ? groups.find((g) => g.chatId === groupChatId)?.webhookUrl : undefined
     return routesForChat(base, groupWebhook)
   }
@@ -2241,8 +2238,7 @@ export class BridgeEngine {
 
     const notifyId = `ntf_${randomUUID()}`
     const card = buildNotifyCard({
-      botName: binding.targetBot,
-      botColor: this.botColorFor(binding.targetBot),
+      ...this.cardContextFor(binding.targetBot),
       notifyId,
       text: input.text,
       source: target.replyHandle && this.privateGroupSource(target.replyHandle.sourceChatId, target.replyHandle.sourceChatName)
@@ -2661,7 +2657,7 @@ export class BridgeEngine {
         if (spec) {
           const reply = await transport.replyCard({
             messageId: rec.messageId,
-            card: buildItemCard({ spec, botName: rec.targetBot, botColor: this.botColorFor(rec.targetBot) }),
+            card: buildItemCard({ spec, ...this.cardContextFor(rec.targetBot) }),
             replyInThread: true,
             strictThread: true,
             uuid: `${rec.requestId}-item`.slice(0, 50)
@@ -2673,8 +2669,7 @@ export class BridgeEngine {
         const intro = await transport.replyCard({
           messageId: rec.messageId,
           card: buildNotifyCard({
-            botName: rec.targetBot,
-            botColor: this.botColorFor(rec.targetBot),
+            ...this.cardContextFor(rec.targetBot),
             notifyId: rec.requestId,
             text: input.introMarkdown,
             compact: true
@@ -2755,7 +2750,7 @@ export class BridgeEngine {
           message: 'Feishu transport is not connected; reconnect the Lark Bot bridge in Orca and retry.'
         }
       }
-      const card = buildItemCard({ spec, botName: thread.targetBot, botColor: this.botColorFor(thread.targetBot) })
+      const card = buildItemCard({ spec, ...this.cardContextFor(thread.targetBot) })
       let messageId = thread.itemCard?.messageId
       let created = false
       if (messageId) {
@@ -3004,8 +2999,7 @@ export class BridgeEngine {
       const currentCard = () =>
         buildItemCard({
           spec: itemCard.spec,
-          botName,
-          botColor: this.botColorFor(botName),
+          ...this.cardContextFor(botName),
           pendingAction: itemCard.pendingAction,
           actionIssue: itemCard.actionIssue
         })
@@ -3085,7 +3079,7 @@ export class BridgeEngine {
       }).finally(() => this.receiptsInFlight.delete(requestId))
       return {
         response: cardResponse(
-          buildItemCard({ spec: itemCard.spec, botName, botColor: this.botColorFor(botName), pendingAction }),
+          buildItemCard({ spec: itemCard.spec, ...this.cardContextFor(botName), pendingAction }),
           { type: 'info', content: `收到，正在交给 ${botName}：${ITEM_ACTION_LABELS[itemAction]}` }
         ),
         completion
@@ -3212,8 +3206,7 @@ export class BridgeEngine {
       card.messageId,
       buildItemCard({
         spec: card.spec,
-        botName: thread.targetBot,
-        botColor: this.botColorFor(thread.targetBot),
+        ...this.cardContextFor(thread.targetBot),
         pendingAction: card.pendingAction,
         actionIssue: card.actionIssue
       })
@@ -3643,8 +3636,7 @@ export class BridgeEngine {
       if (timeoutCardId && timeoutCardId !== reply.messageId) {
         const settledCard = buildLateSettledCard({
           outcome,
-          botName: existing.targetBot,
-          botColor: this.botColorFor(existing.targetBot),
+          ...this.cardContextFor(existing.targetBot),
           requestId,
           promptPreview: existing.promptText,
           lateByMs: existing.completedAt !== undefined ? at - existing.completedAt : undefined,
@@ -3730,21 +3722,16 @@ export class BridgeEngine {
     const handle = this.store.getReplyHandle(record.conversationKey)
     return buildQuestionCard({
       record,
-      botName: record.targetBot,
-      botColor: this.botColorFor(record.targetBot),
+      ...this.cardContextFor(record.targetBot),
       source: handle && this.privateGroupSource(handle.sourceChatId, handle.sourceChatName)
     })
   }
 
-  /** Bot `text_tag` color: default Bot `indigo`, `botRoutes` entries by configured order. */
-  private botColorFor(botName: string): BotTagColor {
+  /** Resolve both the route color and the global policy afresh for each render, including receipts. */
+  private cardContextFor(botName: string) {
     const settings = this.getSettings()
-    const { routes } = resolveBotRoutes({
-      targetBot: settings.targetBot,
-      webhookUrl: settings.webhookUrl,
-      botRoutes: settings.botRoutes
-    })
-    return botTagColor(routes, botName)
+    const { routes } = resolveBotRoutes(settings)
+    return { botName, botColor: botTagColor(routes, botName), reading: READING_POLICIES[settings.cardReadingMode] }
   }
 
   /** Builds a stage card for `record`, adding the source jump-back block for owner-DM replies. */
@@ -3755,8 +3742,7 @@ export class BridgeEngine {
     const startedAt = record.dispatchedAt ?? record.createdAt
     return buildStageCard({
       ...params,
-      botName: record.targetBot,
-      botColor: this.botColorFor(record.targetBot),
+      ...this.cardContextFor(record.targetBot),
       elapsedMs: Math.max(0, (record.completedAt ?? this.now()) - startedAt),
       requestId: record.requestId,
       promptPreview: record.promptText,

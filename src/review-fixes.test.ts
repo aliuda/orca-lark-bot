@@ -44,6 +44,7 @@ function settings(overrides: Partial<BridgeSettings> = {}): BridgeSettings {
     requestTimeoutSec: 60,
     autoConnect: true,
     allowGroupPrefixWithoutMention: true,
+    cardReadingMode: 'smart',
     groupReplyMode: 'owner-dm',
     groupRecentContextMessages: 40,
     groupRecentContextOverrides: '',

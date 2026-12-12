@@ -20,13 +20,13 @@ import {
   fitCardTexts,
   headline,
   jsonByteLength,
-  markdownLead,
   MAX_CARD_BYTES,
   plainInline,
   privateGroupSourceElements,
   type PrivateGroupSource,
   SUMMARY_MAX_RUNES
 } from './cards'
+import { clipMarkdown, layoutMarkdown, startsBlock, trimBlankLines, type ReadingPolicy } from './card-markdown'
 import { truncateRunes } from './message-content'
 
 /** Marker + version on every callback value this plugin puts on a card. */
@@ -88,6 +88,12 @@ function optText(value: unknown, max: number): string | undefined {
   return clean ? truncateRunes(clean, max) : undefined
 }
 
+function optMarkdown(value: unknown, max: number): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const clean = trimBlankLines(value)
+  return clean ? clipMarkdown(clean, max) : undefined
+}
+
 /** `in progress`, `In-Progress`, `cancelled` ... -> canonical status, or null. */
 export function normalizeItemStatus(raw: unknown): ItemStatus | null {
   if (typeof raw !== 'string') return null
@@ -120,9 +126,9 @@ export function normalizeItemCardSpec(raw: unknown): Result<ItemCardSpec> {
     }
   }
   const spec: ItemCardSpec = { title, status }
-  const doneMeans = optText(raw.done_means ?? raw.doneMeans, ITEM_LIMITS.doneMeans)
-  const description = optText(raw.description, ITEM_LIMITS.description)
-  const question = optText(raw.question, ITEM_LIMITS.question)
+  const doneMeans = optMarkdown(raw.done_means ?? raw.doneMeans, ITEM_LIMITS.doneMeans)
+  const description = optMarkdown(raw.description, ITEM_LIMITS.description)
+  const question = optMarkdown(raw.question, ITEM_LIMITS.question)
   if (doneMeans) spec.doneMeans = doneMeans
   if (description) spec.description = description
   if (links.length > 0) spec.links = links
@@ -139,7 +145,7 @@ export interface AskInput {
 
 /** Validates `lark_bridge_ask` arguments (question, options[{label, detail?}], recommended_index?, multi?). */
 export function normalizeAskInput(raw: Record<string, unknown>): Result<AskInput> {
-  const question = optText(raw.question, ASK_LIMITS.question)
+  const question = optMarkdown(raw.question, ASK_LIMITS.question)
   if (!question) return { ok: false, error: 'Missing required string field: question' }
   if (!Array.isArray(raw.options) || raw.options.length < ASK_LIMITS.minOptions) {
     return { ok: false, error: 'options must be a non-empty array of { label, detail? }' }
@@ -154,7 +160,7 @@ export function normalizeAskInput(raw: Record<string, unknown>): Result<AskInput
     if (!label) return { ok: false, error: 'every option needs a non-empty label' }
     if (seen.has(label)) return { ok: false, error: `duplicate option label: ${label}` }
     seen.add(label)
-    const detail = isRecord(entry) ? optText(entry.detail, ASK_LIMITS.detail) : undefined
+    const detail = isRecord(entry) ? optMarkdown(entry.detail, ASK_LIMITS.detail) : undefined
     options.push(detail ? { label, detail } : { label })
   }
   let recommendedIndex: number | undefined
@@ -251,14 +257,9 @@ function buttonRow(buttons: Record<string, unknown>[]): Record<string, unknown> 
 export const ASK_ROW_MAX_OPTIONS = 3
 /** ...or when any option label is longer than this (runes). */
 export const ASK_ROW_MAX_LABEL_RUNES = 6
-/** Question lines shown on the first screen; the rest of the context is folded. */
-export const ASK_VISIBLE_QUESTION_LINES = 3
-/** First-screen question cap (runes) before the context is folded. */
-export const ASK_VISIBLE_QUESTION_RUNES = 300
-/** Item card: links shown on the first screen; the rest are folded. */
+const ASK_READING = { bodyRunes: 450, bodyLines: 8, leadRunes: 250, leadLines: 4 } as const
+const DESCRIPTION_READING = { bodyRunes: 240, bodyLines: 8, leadRunes: 240, leadLines: 8 } as const
 export const ITEM_VISIBLE_LINKS = 3
-/** Item card: a description longer than this (runes, or more than one line) is folded. */
-export const ITEM_INLINE_DESCRIPTION_RUNES = 60
 /** Item card: done-means fits the header subtitle up to this many runes. */
 const ITEM_SUBTITLE_RUNES = 40
 
@@ -270,6 +271,7 @@ export interface BuildItemCardParams {
   actionIssue?: CardActionIssue
   /** Bot `text_tag` color (`botTagColor` in routes.ts); defaults to `indigo`. */
   botColor?: BotTagColor
+  reading?: ReadingPolicy
 }
 
 /**
@@ -284,33 +286,37 @@ export function buildItemCard(params: BuildItemCardParams): Record<string, unkno
   // callback values are never edited. Only if the links alone still overflow are the folded extra
   // links (beyond the first 3) left out.
   const texts = [spec.description ?? '', spec.question ?? '', spec.doneMeans ?? '']
-  const render = (dropExtraLinks: boolean) => (t: string[]) =>
-    renderItemCard(
-      { ...params, spec: { ...spec, description: t[0] || undefined, question: t[1] || undefined, doneMeans: t[2] || undefined } },
-      dropExtraLinks
-    )
+  const render = (dropExtraLinks: boolean) => (fitted: string[]) => renderItemCard(params, fitted, dropExtraLinks)
   const card = fitCardTexts(texts, render(false))
   return jsonByteLength(card) <= MAX_CARD_BYTES ? card : fitCardTexts(texts, render(true))
 }
 
-function renderItemCard(params: BuildItemCardParams, dropExtraLinks: boolean): Record<string, unknown> {
+function renderItemCard(
+  params: BuildItemCardParams,
+  [description, question, doneMeans]: string[],
+  dropExtraLinks: boolean
+): Record<string, unknown> {
   const { spec } = params
   const botName = truncateRunes(params.botName, 64)
   const meta = ITEM_STATUS_META[spec.status]
   const closed = isClosedStatus(spec.status)
   const elements: Record<string, unknown>[] = []
-  if (spec.question && !closed) elements.push({ tag: 'markdown', content: `**<font color="orange">等你回答</font>**：${spec.question}` })
-  const doneMeansInSubtitle = spec.doneMeans && Array.from(spec.doneMeans).length <= ITEM_SUBTITLE_RUNES && !spec.doneMeans.includes('\n')
-  if (spec.doneMeans && !doneMeansInSubtitle) elements.push({ tag: 'markdown', content: `**完成标准**：${spec.doneMeans}` })
+  if (question && !closed) {
+    elements.push({ tag: 'markdown', content: '**<font color="orange">等你回答</font>**' }, ...layoutMarkdown(question).lead)
+  }
+  const doneMeansInSubtitle = doneMeans && Array.from(doneMeans).length <= ITEM_SUBTITLE_RUNES &&
+    !doneMeans.includes('\n') && !startsBlock(doneMeans)
+  if (doneMeans && !doneMeansInSubtitle) {
+    elements.push({ tag: 'markdown', content: '**完成标准**' }, ...layoutMarkdown(doneMeans).lead)
+  }
   const links = spec.links ?? []
   const topLinks = links.slice(0, ITEM_VISIBLE_LINKS)
   const moreLinks = dropExtraLinks ? [] : links.slice(ITEM_VISIBLE_LINKS)
   if (topLinks.length > 0) {
     elements.push({ tag: 'markdown', content: `**链接**\n${topLinks.map(linkLine).join('\n')}` })
   }
-  const longDescription =
-    spec.description && (Array.from(spec.description).length > ITEM_INLINE_DESCRIPTION_RUNES || spec.description.includes('\n'))
-  if (spec.description && !longDescription) elements.push(grey(spec.description))
+  const { lead, rest } = layoutMarkdown(description, DESCRIPTION_READING, { firstOnly: true })
+  elements.push(...lead)
   if (dropExtraLinks && links.length > ITEM_VISIBLE_LINKS) {
     elements.push(grey(`其余 ${links.length - ITEM_VISIBLE_LINKS} 个链接过长，卡片放不下`))
   }
@@ -327,19 +333,7 @@ function renderItemCard(params: BuildItemCardParams, dropExtraLinks: boolean): R
   } else if (params.actionIssue) {
     elements.push(red(itemIssueLine(params.actionIssue, botName)))
   }
-  const folded: Record<string, unknown>[] = []
-  if (longDescription) folded.push(grey(spec.description!))
-  if (moreLinks.length > 0) folded.push({ tag: 'markdown', content: moreLinks.map(linkLine).join('\n') })
-  if (folded.length > 0) {
-    const title =
-      longDescription && moreLinks.length > 0
-        ? `背景与其余 ${moreLinks.length} 个链接`
-        : longDescription
-          ? '背景'
-          : `其余 ${moreLinks.length} 个链接`
-    elements.push(collapsiblePanel(title, folded))
-  }
-  elements.push({ tag: 'hr' })
+  if (elements.length) elements.push({ tag: 'hr' })
   const value = (action: ItemAction) => ({ kind: 'item', action })
   if (closed) {
     elements.push(buttonRow([callbackButton(ITEM_ACTION_LABELS.reopen, 'default', value('reopen'))]))
@@ -357,6 +351,16 @@ function renderItemCard(params: BuildItemCardParams, dropExtraLinks: boolean): R
       ])
     )
   }
+  if (params.reading === null) elements.push(...rest)
+  const folded = params.reading === null ? [] : rest
+  const hasBackground = folded.length > 0
+  if (moreLinks.length) folded.push({ tag: 'markdown', content: moreLinks.map(linkLine).join('\n') })
+  if (folded.length) {
+    const title = moreLinks.length
+      ? `${hasBackground ? '背景与' : ''}其余 ${moreLinks.length} 个链接`
+      : '背景'
+    elements.push(collapsiblePanel(title, folded))
+  }
   return {
     schema: '2.0',
     config: {
@@ -366,7 +370,7 @@ function renderItemCard(params: BuildItemCardParams, dropExtraLinks: boolean): R
     header: {
       template: meta.template,
       title: { tag: 'plain_text', content: spec.title },
-      ...(doneMeansInSubtitle ? { subtitle: { tag: 'plain_text', content: `完成标准：${spec.doneMeans}` } } : {}),
+      ...(doneMeansInSubtitle ? { subtitle: { tag: 'plain_text', content: `完成标准：${doneMeans}` } } : {}),
       // At most 3 tags (Feishu hides the rest): Bot first, then the item status.
       text_tag_list: [
         botHeaderTag(botName, params.botColor),
@@ -404,6 +408,7 @@ interface BuildQuestionCardParams {
   botName: string
   /** Bot `text_tag` color (`botTagColor` in routes.ts); defaults to `indigo`. */
   botColor?: BotTagColor
+  reading?: ReadingPolicy
   source?: PrivateGroupSource
 }
 
@@ -412,51 +417,23 @@ export function buildQuestionCard(params: BuildQuestionCardParams): Record<strin
   // 28 KB budget: the question text, then option details give way; labels, buttons and callback
   // values are never edited.
   const texts = [record.question, ...record.options.map((opt) => opt.detail ?? '')]
-  return fitCardTexts(texts, ([question, ...details]) =>
-    renderQuestionCard({
-      ...params,
-      record: {
-        ...record,
-        question,
-        options: record.options.map((opt, i) => (details[i] ? { ...opt, detail: details[i] } : { label: opt.label }))
-      }
-    })
-  )
+  return fitCardTexts(texts, (fitted) => renderQuestionCard(params, fitted))
 }
 
-function renderQuestionCard(params: BuildQuestionCardParams): Record<string, unknown> {
+function renderQuestionCard(params: BuildQuestionCardParams, [question, ...details]: string[]): Record<string, unknown> {
   const { record } = params
   const botName = truncateRunes(params.botName, 64)
-  const elements = params.source ? privateGroupSourceElements(params.source) : []
-  const foldQuestion =
-    record.question.split('\n').length > ASK_VISIBLE_QUESTION_LINES ||
-    Array.from(record.question).length > ASK_VISIBLE_QUESTION_RUNES
-  if (foldQuestion) {
-    // Same Markdown-safe preview as long answers: never inside a code block or a link.
-    const { lead, cut } = markdownLead(record.question, {
-      leadRunes: ASK_VISIBLE_QUESTION_RUNES,
-      leadLines: ASK_VISIBLE_QUESTION_LINES
-    })
-    if (lead.trim()) elements.push({ tag: 'markdown', content: cut ? `${lead}…` : lead })
-    elements.push(
-      collapsiblePanel(`完整问题与背景（约 ${Array.from(record.question).length} 字）`, [
-        { tag: 'markdown', content: record.question }
-      ])
-    )
-  } else {
-    elements.push({ tag: 'markdown', content: record.question })
-  }
-  const optionLines = record.options.map((opt, i) => {
-    const mark = i === record.recommendedIndex ? '（推荐）' : ''
-    return `**${i + 1}. ${opt.label}**${mark}${opt.detail ? `：${opt.detail}` : ''}`
-  })
-  if (record.options.some((opt) => opt.detail) || record.recommendedIndex !== undefined) {
-    elements.push({ tag: 'markdown', content: optionLines.join('\n') })
-  }
+  const [source, jump] = params.source ? privateGroupSourceElements(params.source) : []
+  const { lead, rest } = layoutMarkdown(question, ASK_READING)
+  const elements = source ? [source, ...lead] : lead
   // Honest receipts: while the choice is being handed to the Bot the card stays open with its
   // buttons disabled; it reads as answered only once the Bot's webhook accepted it.
   const submitting = record.answered?.stage === 'submitting' ? record.answered : undefined
   const answered = submitting ? undefined : record.answered
+  if (!answered) {
+    const lines = details.flatMap((detail, i) => detail ? [`- **${record.options[i].label}**：${detail}`] : [])
+    if (lines.length) elements.push(...layoutMarkdown(lines.join('\n')).lead)
+  }
   const chosenIndexes = new Set(submitting?.indexes ?? [])
   const disabled = submitting ? { disabled: true, disabled_tips: { tag: 'plain_text', content: '正在提交，请稍候' } } : {}
   if (submitting) {
@@ -519,20 +496,24 @@ function renderQuestionCard(params: BuildQuestionCardParams): Record<string, unk
       elements.push(buttonRow(optionButtons))
     }
   }
-  const questionHeadline = headline(record.question, 24) || '需要你决定'
-  const head = questionCardHead(record, botName, questionHeadline)
+  if (jump) elements.push(jump)
+  if (rest.length) {
+    if (params.reading === null) elements.push(...rest)
+    else elements.push(collapsiblePanel('背景', rest))
+  }
+  const head = questionCardHead(record, botName)
   return {
     schema: '2.0',
     config: {
       update_multi: true,
       summary: {
-        content: cardSummary(`${head.summaryTag} ${truncateRunes(botName, 12)}：`, [record.question], '需要你决定')
+        content: cardSummary(`${head.summaryTag} ${truncateRunes(botName, 12)}：`, [question], '需要你决定')
       }
     },
     header: {
       template: head.template,
       title: { tag: 'plain_text', content: head.title },
-      subtitle: { tag: 'plain_text', content: head.subtitle },
+      ...(head.subtitle ? { subtitle: { tag: 'plain_text', content: head.subtitle } } : {}),
       text_tag_list: [botHeaderTag(botName, params.botColor)]
     },
     body: { elements }
@@ -542,35 +523,31 @@ function renderQuestionCard(params: BuildQuestionCardParams): Record<string, unk
 /** Decision card header per receipt stage (open, submitting, with the Bot, handled, failed, timed out). */
 function questionCardHead(
   record: QuestionRecord,
-  botName: string,
-  questionHeadline: string
-): { template: string; title: string; subtitle: string; summaryTag: string } {
+  botName: string
+): { template: string; title: string; subtitle?: string; summaryTag: string } {
   const answered = record.answered
+  const bot = truncateRunes(botName, 12)
   if (!answered) {
     return {
       template: 'orange',
-      title: `需要你决定：${questionHeadline}`,
-      subtitle: `${record.options.length} 个选项 · ${record.multi ? '可多选，选好后点「提交选择」' : '也可以直接回复文字'}`,
+      title: '需要你决定',
+      subtitle: `${record.options.length} 个选项 · ${record.multi ? '多选，选好后点「提交选择」' : '单选，也可以直接回复文字'}`,
       summaryTag: '[需要你决定]'
     }
   }
-  const choice = truncateRunes(plainInline(answered.labels.join('、')) || '已选择', 20)
-  const clock = formatClock(answered.at)
-  const bot = truncateRunes(botName, 12)
   switch (answered.stage) {
     case 'submitting':
-      return { template: 'orange', title: `需要你决定：${questionHeadline}`, subtitle: `已选择：${choice} · 提交中`, summaryTag: '[提交中]' }
+      return { template: 'orange', title: '需要你决定', subtitle: '提交中', summaryTag: '[提交中]' }
     case 'dispatched':
-      return { template: 'wathet', title: `已交给 ${bot}：${choice}`, subtitle: `${clock} · ${bot} 处理中`, summaryTag: '[已提交]' }
+      return { template: 'wathet', title: `已交给 ${bot}`, summaryTag: '[已提交]' }
     case 'handled':
-      return { template: 'green', title: `已决定：${choice} · ${bot} 已处理`, subtitle: `${clock} 已回答`, summaryTag: '[已回答]' }
+      return { template: 'green', title: `已决定 · ${bot} 已处理`, summaryTag: '[已回答]' }
     case 'failed':
-      return { template: 'red', title: `已选择：${choice} · ${bot} 处理失败`, subtitle: `${clock} 已回答`, summaryTag: '[处理失败]' }
+      return { template: 'red', title: `已选择 · ${bot} 处理失败`, summaryTag: '[处理失败]' }
     case 'timeout':
-      return { template: 'yellow', title: `已交给 ${bot}：${choice}`, subtitle: `${clock} · 还没等到 ${bot} 回复`, summaryTag: '[已提交]' }
+      return { template: 'yellow', title: `已交给 ${bot}`, summaryTag: '[已提交]' }
     default:
-      // Records from older versions: answered without a receipt stage.
-      return { template: 'green', title: `已回答：${questionHeadline}`, subtitle: `${clock} 已回答`, summaryTag: '[已回答]' }
+      return { template: 'green', title: '已回答', summaryTag: '[已回答]' }
   }
 }
 

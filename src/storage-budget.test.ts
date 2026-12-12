@@ -22,6 +22,7 @@ const SETTINGS: BridgeSettings = {
   requestTimeoutSec: 60,
   autoConnect: false,
   allowGroupPrefixWithoutMention: true,
+  cardReadingMode: 'smart',
   groupReplyMode: 'in-place',
   groupRecentContextMessages: 40,
   groupRecentContextOverrides: '',
@@ -120,6 +121,29 @@ function assertBudget(writes: ReturnType<typeof harness>['writes']): void {
 }
 
 const MARKDOWN = '**更新** 🌍 "\\\u0000\n'.repeat(13_000)
+
+test('pending Markdown is clipped before storage at the same safe boundaries as delivery', async () => {
+  const h = harness()
+  const record = await h.store.saveRequest(request('req_markdown', {
+    status: 'completed', outcome: 'completed',
+    finalAnswer: '结论。\n\n| 项目 | 值 |\n| --- | --- |\n' + '| x | 🙂 |\n'.repeat(1500),
+    errorMessage: '~~~~ts\r\n' + 'const x = "错"\r\n'.repeat(200) + '~~~~'
+  }))
+  assert.equal(record.finalAnswer, '结论。\n\n…')
+  assert.ok(Array.from(record.errorMessage!).length <= 2000)
+  assert.match(record.errorMessage!, /^~~~~ts[\s\S]*\n~~~~\n…$/)
+  const lead = '**结论**：my_project 已通过。'
+  await h.store.saveRequest(request('req_inline', {
+    status: 'completed', outcome: 'completed', finalAnswer: lead + '界😀'.repeat(8000)
+  }))
+  const restored = new BridgeStore(h.storage)
+  await restored.load()
+  const inline = restored.getRequest('req_inline')?.finalAnswer
+  assert.ok(inline?.startsWith(lead) && inline.endsWith('…'))
+  assert.equal(restored.getRequest('req_markdown')?.errorMessage, record.errorMessage)
+  assert.equal(restored.getRequest('req_markdown')?.finalAnswer, record.finalAnswer)
+  assertBudget(h.writes)
+})
 
 test('large progress, complete, fail, and notify callbacks stay within the KV budget on every write', async () => {
   const h = harness()

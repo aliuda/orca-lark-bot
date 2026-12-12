@@ -563,6 +563,47 @@ test('steps 3+4: thread binding survives a restart; only the Owner is sticky; no
   assert.equal(restartedSnap.threads?.[0].conversationKey, key)
 })
 
+test('new thread cards, answers and action receipts read the current global policy at render time', async () => {
+  const { transport, engine, worker, dispatched } = await setup({ settings: { cardReadingMode: 'compact' } })
+  const text = '概览。\n\n' + '详情。'.repeat(220)
+  const item = { title: '发布', status: 'planned', description: '整体计划\n\n' + '依据。'.repeat(100) }
+  await transport.simulateIncoming(at('开话题', { messageId: 'om_reading' }))
+  const requestId = dispatched.at(-1)!.payload.request_id
+  const opened = await engine.handleBotOpenThread({ requestId, introMarkdown: text, itemCard: item })
+  assert.ok(opened.ok)
+  const conversationKey = opened.conversation_key!
+  const [root, intro] = transport.cardReplies
+  assert.match(JSON.stringify(root.card), /背景/)
+  assert.match(JSON.stringify(intro.card), /更多细节/)
+  assert.equal(intro.card.header, undefined)
+  await engine.handleBotNotify({ conversationKey, text })
+  assert.match(JSON.stringify(transport.cardReplies.at(-1)?.card), /更多细节/)
+  const asked = await engine.handleBotAsk({ conversationKey, args: { question: text, options: ['发布', '延迟'] } })
+  assert.match(JSON.stringify(transport.cardReplies.at(-1)?.card), /背景/)
+  const before = transport.cardPatches.length
+  await worker.request('bridge.updateSettings', { cardReadingMode: 'expanded' })
+  assert.equal(transport.cardPatches.length, before)
+  const updated = await engine.handleBotItemCard({ conversationKey, card: item })
+  assert.equal(updated.created, false)
+  assert.equal(JSON.stringify(lastPatch(transport, root.replyMessageId)).includes('collapsible_panel'), false)
+  const pressed = await transport.simulateCardAction(action({
+    messageId: asked.message_id, value: { lbb: 1, kind: 'ask', q: asked.question_id, i: 0 }
+  }))
+  assert.ok(pressed.card)
+  assert.equal(JSON.stringify(pressed.card).includes('collapsible_panel'), false)
+  assert.equal(JSON.stringify(lastPatch(transport, asked.message_id!)).includes('collapsible_panel'), false)
+  const itemPress = await transport.simulateCardAction(action({
+    messageId: root.replyMessageId, value: { lbb: 1, kind: 'item', action: 'snooze' }
+  }))
+  assert.ok(itemPress.card)
+  assert.equal(JSON.stringify(itemPress.card).includes('collapsible_panel'), false)
+  assert.equal(JSON.stringify(lastPatch(transport, root.replyMessageId)).includes('collapsible_panel'), false)
+  const result = await engine.handleBotComplete({ requestId, answer: text + text })
+  assert.ok(result.ok)
+  assert.equal(JSON.stringify(transport.cardReplies.at(-1)?.card).includes('更多细节'), false)
+  assert.match(JSON.stringify(transport.cardReplies.at(-1)?.card), /概览。/)
+})
+
 test('step 5: item card is posted once and patched in place; done/canceled keep only 重开; validation', async () => {
   const ctx = await setup()
   const { key } = await openThread(ctx, 'om_root')
@@ -641,10 +682,10 @@ test('step 6: decision card — Owner-only, answered once, dispatched as [按钮
   const chosen = await transport.simulateCardAction(action({ messageId: asked.message_id, value: value(0) }))
   // Beat 1 (ACK): only "submitting"; the webhook accepted it afterwards (Beat 2 PATCH).
   assert.deepEqual(chosen.toast, { type: 'info', content: '收到，正在交给 Rotta' })
-  assert.match(JSON.stringify(chosen.card), /已选择：方案A · 提交中/)
+  assert.match(JSON.stringify(chosen.card), /提交中/)
   const answeredCard = JSON.stringify(transport.cardPatches.filter((p) => p.messageId === asked.message_id).at(-1)?.card)
   assert.match(answeredCard, /Owner 于 .* 选择了：\*\*方案A\*\*/)
-  assert.match(answeredCard, /已交给 Rotta：方案A/)
+  assert.match(answeredCard, /已交给 Rotta/)
   assert.equal(buttons(JSON.parse(answeredCard)).length, 0, 'answered cards have no buttons')
   assert.equal(dispatched.length, 2)
   const press = dispatched[1].payload
@@ -980,6 +1021,21 @@ test('step 9: scope helper builds a launcher link adding group_msg, chat:readonl
   const none = await unconfigured.worker.request('bridge.getScopeHelper')
   assert.equal(none.url, undefined)
   assert.deepEqual(none.scopes, ['im:message.group_msg', 'im:chat:readonly'])
+})
+
+test('item and ask field limits preserve whole blocks before storage', () => {
+  const long = '前言。\n\n| 项目 | 数值 |\n| --- | --- |\n' + '| 😀 | 123 |\n'.repeat(250)
+  const item = normalizeItemCardSpec({
+    title: '测试', status: 'needs_you', done_means: long, description: long, question: long
+  })
+  assert.ok(item.ok)
+  for (const field of [item.value.doneMeans, item.value.description, item.value.question]) {
+    assert.equal(field, '前言。\n\n…')
+  }
+  const ask = normalizeAskInput({ question: long, options: [{ label: '选项', detail: long }] })
+  assert.ok(ask.ok)
+  assert.equal(ask.value.question, '前言。\n\n…')
+  assert.equal(ask.value.options[0].detail, '前言。\n\n…')
 })
 
 test('item card / ask inputs are validated and bounded', () => {
@@ -1438,7 +1494,7 @@ test('T0.2: decision card 3-beat receipt — submitting (disabled) -> handed to 
   assert.deepEqual(accepted.response.toast, { type: 'info', content: '收到，正在交给 Rotta' })
   const ack = accepted.response.card!.data as CardJson
   assert.equal(ack.header?.template, 'orange')
-  assert.equal(ack.header?.subtitle?.content, '已选择：明早 · 提交中')
+  assert.equal(ack.header?.subtitle?.content, '提交中')
   assert.match(JSON.stringify(ack), /⏳ 正在交给 Rotta…/)
   assert.equal(/已提交给|已回答|已交给/.test(JSON.stringify(ack)), false)
   const ackButtons = buttonNodes(ack)
@@ -1461,8 +1517,9 @@ test('T0.2: decision card 3-beat receipt — submitting (disabled) -> handed to 
   assert.equal(dispatched.filter((d) => d.payload.source === 'card_action').length, 1)
   const handedOver = lastPatch(transport, asked.message_id!)
   assert.equal(handedOver.header?.template, 'wathet')
-  assert.equal(handedOver.header?.title.content, '已交给 Rotta：明早')
-  assert.match(handedOver.header!.subtitle!.content, /^\d{2}-\d{2} \d{2}:\d{2} · Rotta 处理中$/)
+  assert.equal(handedOver.header?.title.content, '已交给 Rotta')
+  assert.equal(handedOver.header?.subtitle, undefined)
+  assert.match(JSON.stringify(handedOver), /Owner 于 \d{2}-\d{2} \d{2}:\d{2} 选择了：\*\*明早\*\*/)
   assert.equal(handedOver.header?.text_tag_list[0].color, 'indigo')
   assert.match(handedOver.config.summary.content, /^\[已提交\] Rotta：上线窗口选哪个/)
   assert.equal(buttonNodes(handedOver).length, 0)
@@ -1473,7 +1530,7 @@ test('T0.2: decision card 3-beat receipt — submitting (disabled) -> handed to 
   assert.equal((await engine.handleBotComplete({ requestId, answer: '好，明早 9 点上线' })).ok, true)
   const handled = lastPatch(transport, asked.message_id!)
   assert.equal(handled.header?.template, 'green')
-  assert.equal(handled.header?.title.content, '已决定：明早 · Rotta 已处理')
+  assert.equal(handled.header?.title.content, '已决定 · Rotta 已处理')
   assert.equal(handled.header?.text_tag_list[0].text.content, 'Rotta')
   assert.match(handled.config.summary.content, /^\[已回答\] Rotta：/)
   assert.equal(controller.store.getQuestion(asked.question_id!)?.answered?.stage, 'handled')
@@ -1485,7 +1542,7 @@ test('T0.2: decision card 3-beat receipt — submitting (disabled) -> handed to 
   await engine.handleBotFail({ requestId: dispatched.at(-1)!.payload.request_id, error: '回滚脚本缺少权限' })
   const failed = lastPatch(transport, second.message_id!)
   assert.equal(failed.header?.template, 'red')
-  assert.equal(failed.header?.title.content, '已选择：回滚 · Rotta 处理失败')
+  assert.equal(failed.header?.title.content, '已选择 · Rotta 处理失败')
   assert.match(JSON.stringify(failed), /<font color=\\"red\\">⚠️ Rotta 没能处理完这个选择（回滚脚本缺少权限）/)
 })
 
@@ -1600,6 +1657,7 @@ test('T0.2: a request keeps its own timeout window after the setting changes; a 
   assert.equal(settled.header?.template, 'green')
   assert.equal(settled.header?.title.content, '晚到 4 分钟 · 已完成 · 修复登录页 404')
   assert.equal(settled.header?.subtitle?.content, '结果见下一条 ↓')
+  assert.equal(JSON.stringify(settled).split('见下一条').length, 2)
   assert.equal(settled.header?.text_tag_list[0].text.content, 'Rotta')
   assert.equal(/还没等到回复/.test(JSON.stringify(settled)), false)
 
@@ -1637,7 +1695,7 @@ test('T0.2: a Bot answer during the hand-off never PATCHes ahead of the ACK; the
   await accepted.completion
   const patches = transport.cardPatches.filter((p) => p.messageId === asked.message_id)
   assert.equal(patches.length, 1)
-  assert.equal((patches[0].card as CardJson).header?.title.content, '已决定：发 · Rotta 已处理')
+  assert.equal((patches[0].card as CardJson).header?.title.content, '已决定 · Rotta 已处理')
 })
 
 /** Polls (bounded) until `check` holds. */
@@ -1688,7 +1746,7 @@ test('T0.2 R1: startup recovers presses left submitting by a restart (decision c
   assert.equal(card?.pendingAction, undefined)
   assert.equal(card?.actionIssue?.kind, 'dispatch_failed')
   await until(() => transport.cardPatches.some((p) => p.messageId === asked.message_id), 'decision card PATCHed after the restart')
-  assert.match(JSON.stringify(lastPatch(transport, asked.message_id!)), /已交给 Rotta：发/)
+  assert.match(JSON.stringify(lastPatch(transport, asked.message_id!)), /已交给 Rotta.*选择了：\*\*发\*\*/)
   await until(() => transport.cardPatches.some((p) => p.messageId === itemMessageId), 'item card PATCHed after the restart')
   assert.match(JSON.stringify(lastPatch(transport, itemMessageId)), /没能交给 Rotta/)
 })

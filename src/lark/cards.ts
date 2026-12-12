@@ -1,6 +1,9 @@
 import type { BotTagColor } from '../routes'
 import type { ProgressEntry } from '../types'
+import { clipMarkdown, headlineLines, layoutMarkdown, READING_POLICIES, runeCount, startsBlock, trimBlankLines, type ReadingPolicy } from './card-markdown'
 import { truncateRunes } from './message-content'
+
+export { READING_POLICIES }
 
 /**
  * Upper bound for the whole serialized card (UTF-8 bytes). Feishu rejects card content above
@@ -25,13 +28,7 @@ export const DEFAULT_BOT_COLOR: BotTagColor = 'indigo'
 
 /** One-screen reading thresholds; everything beyond them goes into a collapsed `collapsible_panel`. */
 export const FOLD_LIMITS = {
-  /** Body longer than this (runes) or `bodyLines` shows only its lead paragraph first. */
-  bodyRunes: 600,
-  bodyLines: 12,
-  /** Lead paragraph cap (runes); never cut inside a fenced code block. */
-  leadRunes: 300,
-  /** A fenced code block longer than this never appears on the first screen. */
-  codeBlockLines: 15,
+  ...READING_POLICIES.smart,
   /** Progress steps on the first screen (latest first-screen steps; older ones are folded). */
   visibleSteps: 3,
   /** Per-step cap on the first screen. */
@@ -51,72 +48,46 @@ export function jsonByteLength(value: unknown): number {
   return encoder.encode(JSON.stringify(value)).length
 }
 
-/** Truncates to at most `maxBytes` UTF-8 bytes (including the `…` marker) on code-point boundaries. */
-export function truncateUtf8(text: string, maxBytes: number): string {
-  if (encoder.encode(text).length <= maxBytes) return text
-  const budget = Math.max(0, maxBytes - 3) // `…` is 3 bytes
-  let used = 0
-  let out = ''
-  for (const rune of text) {
-    const size = encoder.encode(rune).length
-    if (used + size > budget) break
-    used += size
-    out += rune
-  }
-  return `${out}…`
+type Card = Record<string, unknown>
+
+/** Count nested components too, including columns, their children and panel chrome. */
+function elementCount(node: unknown): number {
+  if (!node || typeof node !== 'object') return 0
+  return Object.values(node).reduce<number>((n, child) => n + elementCount(child), 'tag' in node ? 1 : 0)
 }
 
-/**
- * Renders a card around one variable-size body text and shrinks only that text until the whole
- * serialized card (header, source block, footer, AppLink included) fits `MAX_CARD_BYTES`.
- */
-function fitCard(text: string, render: (body: string) => Record<string, unknown>): Record<string, unknown> {
-  let body = text
-  let card = render(body)
-  for (let i = 0; i < 4; i++) {
-    const over = jsonByteLength(card) - MAX_CARD_BYTES
-    if (over <= 0) break
-    // Each removed source byte removes at least one serialized byte (JSON never shrinks text).
-    // A cut inside a fenced block is closed again so the folded rest still renders as code.
-    body = closeOpenFence(truncateUtf8(body, Math.max(0, encoder.encode(body).length - over - 16)))
-    card = render(body)
-  }
-  return card
+function fits(card: Card): boolean {
+  return jsonByteLength(card) <= MAX_CARD_BYTES && elementCount(card) <= 200
 }
 
-/**
- * Renders a card from several variable texts and, while it is over `MAX_CARD_BYTES`, shortens them
- * in the given priority order (each by the remaining overflow). Everything else (buttons, links,
- * callback values) is rendered unchanged.
- */
-export function fitCardTexts(texts: readonly string[], render: (texts: string[]) => Record<string, unknown>): Record<string, unknown> {
+function fitCard(text: string, render: (body: string, kpis: boolean) => Card): Card {
+  const card = render(text, true)
+  // Decorative columns must give way before any user content.
+  return fits(card) ? card : fitCardTexts([text], ([body]) => render(body, false))
+}
+
+/** Shrink variable texts in priority order. Never shorten buttons, links or callback values. */
+export function fitCardTexts(texts: readonly string[], render: (texts: string[]) => Card): Card {
   const current = [...texts]
   let card = render(current)
   for (let i = 0; i < current.length; i++) {
-    for (let pass = 0; pass < 4; pass++) {
-      const over = jsonByteLength(card) - MAX_CARD_BYTES
-      if (over <= 0) return card
+    while (true) {
+      if (fits(card)) return card
       const bytes = encoder.encode(current[i]).length
       if (bytes <= 3) break
-      current[i] = closeOpenFence(truncateUtf8(current[i], Math.max(0, bytes - over - 16)))
+      const over = jsonByteLength(card) - MAX_CARD_BYTES
+      // If only the element limit is exceeded, remove enough whole blocks to make progress.
+      const budget = over > 0 ? bytes - over - 16 : Math.floor(bytes * 0.8)
+      current[i] = clipMarkdown(current[i], budget, true)
       card = render(current)
     }
   }
   return card
 }
 
-function runeCount(text: string): number {
-  return Array.from(text).length
-}
-
 /** Code-point safe (never splits a surrogate pair). */
 function truncate(text: string, maxRunes: number): string {
   return truncateRunes(text.trim(), maxRunes)
-}
-
-/** `truncate` for a markdown body: a code block cut open by the limit is closed again. */
-function truncateMarkdown(text: string, maxRunes: number): string {
-  return closeOpenFence(truncate(text, maxRunes))
 }
 
 // ---- Summary / headline helpers --------------------------------------------------------------
@@ -143,12 +114,7 @@ export function plainInline(text: string): string {
  * blocks, markup, URLs and Feishu / request ids removed), at most `maxRunes`.
  */
 export function headline(text: string, maxRunes: number): string {
-  let open: Fence = null
-  for (const rawLine of text.split(/\r?\n/)) {
-    // Code blocks are never a headline.
-    const wasOpen = open
-    open = nextFence(open, rawLine)
-    if (wasOpen || open) continue
+  for (const rawLine of headlineLines(text)) {
     let line = plainInline(rawLine.replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)/, ''))
     const end = line.search(/[。！？!?]|\.(?:\s|$)/)
     if (end > 0) line = line.slice(0, end)
@@ -231,118 +197,10 @@ export function formatDuration(ms: number): string {
   return restMin ? `${hours} 小时 ${restMin} 分` : `${hours} 小时`
 }
 
-type Fence = { char: string; len: number } | null
-
-/**
- * Fence state after `line` (CommonMark-lite): a run of 3+ backticks / tildes opens a block; only
- * the same character, at least as long and without an info string, closes it.
- */
-function nextFence(open: Fence, line: string): Fence {
-  const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line.replace(/\r$/, '')) // CRLF text: `.` never matches `\r`
-  if (!m) return open
-  if (!open) return { char: m[1][0], len: m[1].length }
-  return m[1][0] === open.char && m[1].length >= open.len && !m[2].trim() ? null : open
-}
-
-/** Closes a fenced code block left open at the end of `text` (e.g. after byte truncation). */
-export function closeOpenFence(text: string): string {
-  let open: Fence = null
-  for (const line of text.split('\n')) open = nextFence(open, line)
-  return open ? `${text}\n${open.char.repeat(open.len)}` : text
-}
-
-const LINK_RE = /!?\[[^\]\n]*\]\([^)\n]*\)/g
-
-/** Moves a cut position out of a `[label](url)` link (to the link start) so links never split. */
-function linkSafeCut(text: string, cut: number): number {
-  for (const m of text.matchAll(LINK_RE)) {
-    if (m.index < cut && cut < m.index + m[0].length) return m.index
-  }
-  return cut
-}
-
-/**
- * Prefix of `text` with at most `maxRunes`, preferring a sentence end and never inside a link;
- * `cut` = a mid-sentence cut. An empty lead means no safe break fits (the text folds intact).
- */
-function cutProse(text: string, maxRunes: number): { lead: string; cut: boolean } {
-  const runes = Array.from(text)
-  if (runes.length <= maxRunes) return { lead: text, cut: false }
-  const candidate = runes.slice(0, maxRunes).join('')
-  let best = -1
-  const re = /[。！？!?\n]|\.(?=\s)/g
-  for (let m = re.exec(candidate); m; m = re.exec(candidate)) best = m.index + m[0].length
-  const sentence = best >= Math.floor(candidate.length / 3)
-  const end = linkSafeCut(text, sentence ? best : candidate.length)
-  return { lead: text.slice(0, end), cut: !(sentence && end === best) }
-}
-
-/**
- * First-screen lead of a markdown text: the first paragraph (blank-line separated, at most
- * `leadLines` lines when given, ≤ `leadRunes`). It never ends inside a fenced code block or a link;
- * a code block that is open, longer than `codeBlockLines`, or over the cap keeps only the prose
- * before it. The lead is always a prefix of `text`.
- */
-export function markdownLead(text: string, limits: { leadRunes: number; leadLines?: number }): { lead: string; cut: boolean } {
-  let offset = 0
-  let open: Fence = null
-  let firstFenceAt = -1
-  let fenceLines = 0
-  let longFence = false
-  let end = text.length
-  let count = 0
-  for (const line of text.split('\n')) {
-    const wasOpen = open
-    open = nextFence(open, line)
-    if (!wasOpen && open) {
-      if (firstFenceAt < 0) firstFenceAt = offset
-      fenceLines = 0
-    } else if (wasOpen && open) {
-      if (++fenceLines > FOLD_LIMITS.codeBlockLines) longFence = true
-    } else if (!wasOpen && !line.trim() && text.slice(0, offset).trim()) {
-      end = offset
-      break
-    }
-    offset += line.length + 1
-    if (limits.leadLines && ++count >= limits.leadLines) {
-      end = Math.min(text.length, offset - 1)
-      break
-    }
-  }
-  let lead = text.slice(0, end)
-  if (firstFenceAt >= 0 && firstFenceAt < lead.length && (open || longFence || runeCount(lead) > limits.leadRunes)) {
-    // Keep only the prose before the code block; the block itself is folded whole.
-    lead = text.slice(0, firstFenceAt)
-  }
-  let cut = false
-  if (runeCount(lead) > limits.leadRunes) ({ lead, cut } = cutProse(lead, limits.leadRunes))
-  return { lead: lead.trimEnd(), cut: cut && lead.trim().length > 0 }
-}
-
-/**
- * Splits a long body into a first-screen lead and the folded rest (see `markdownLead`). Returns
- * null when the body fits one screen.
- */
-export function splitLead(
-  text: string,
-  limits: { bodyRunes: number; bodyLines: number; leadRunes: number } = FOLD_LIMITS
-): { lead: string; rest: string; cut: boolean } | null {
-  if (runeCount(text) <= limits.bodyRunes && text.split('\n').length <= limits.bodyLines) return null
-  const { lead, cut } = markdownLead(text, limits)
-  const rest = text.slice(lead.length).trim()
-  if (!rest) return null
-  return { lead, rest, cut }
-}
-
-/** Markdown body with the one-screen fold applied (`展开全文（约 N 字）`). */
-export function foldedMarkdown(text: string, panelTitle?: (totalRunes: number) => string): Record<string, unknown>[] {
-  const split = splitLead(text)
-  if (!split) return [{ tag: 'markdown', content: text }]
-  const title = (panelTitle ?? ((n: number) => `展开全文（约 ${formatCount(n)} 字）`))(runeCount(text))
-  const elements: Record<string, unknown>[] = []
-  if (split.lead.trim()) elements.push({ tag: 'markdown', content: split.cut ? `${split.lead}…` : split.lead })
-  elements.push(collapsiblePanel(title, [{ tag: 'markdown', content: split.rest }]))
-  return elements
+function foldedMarkdown(text: string, kpis: boolean, reading: ReadingPolicy = READING_POLICIES.smart): Card[] {
+  const { lead, rest } = layoutMarkdown(text, reading, { kpis })
+  if (rest.length) lead.push(collapsiblePanel('更多细节', rest))
+  return lead
 }
 
 /** Puts `prefix` on the first line of the first markdown element (own line before block syntax). */
@@ -352,7 +210,7 @@ function prependToFirstMarkdown(elements: Record<string, unknown>[], prefix: str
     return [{ tag: 'markdown', content: prefix }, ...elements]
   }
   const body = first.content
-  const blockStart = /^\s*(?:```|~~~|#{1,6}\s|>|[-*+]\s|\d+[.)]\s|\|)/.test(body)
+  const blockStart = startsBlock(body)
   return [{ ...first, content: `${prefix}${blockStart ? '\n' : ' '}${body}` }, ...elements.slice(1)]
 }
 
@@ -383,7 +241,8 @@ export interface BuildProgressCardParams {
   compact?: boolean
   /** Bot `text_tag` color (`botTagColor` in routes.ts); defaults to `indigo`. */
   botColor?: BotTagColor
-  /** Time since the request started (to now, or to completion): shown in the header subtitle. */
+  reading?: ReadingPolicy
+  /** Time since the request started (to now, or to completion): shown in diagnostics on completion. */
   elapsedMs?: number
 }
 
@@ -441,21 +300,19 @@ function stepLine(entry: ProgressEntry, maxRunes: number): string {
 }
 
 /** Grey run-details lines (request id + progress trace): kept out of the first screen. */
-function runDetailsPanel(lines: string[]): Record<string, unknown> {
-  return collapsiblePanel('运行详情', [{ tag: 'markdown', content: `<font color="grey">${lines.join('\n')}</font>` }])
+function appendDiagnostics(elements: Card[], lines: string[], tail?: Card): void {
+  const details = { tag: 'markdown', content: `<font color="grey">${lines.join('\n')}</font>` }
+  if (tail?.tag === 'collapsible_panel' && Array.isArray(tail.elements)) tail.elements.push(details)
+  else elements.push(collapsiblePanel('运行详情', [details]))
 }
 
-function stageSubtitle(params: BuildProgressCardParams, history: readonly ProgressEntry[]): string {
-  const elapsed = params.elapsedMs !== undefined && Number.isFinite(params.elapsedMs) ? formatDuration(params.elapsedMs) : ''
-  switch (params.stage) {
+function stageSubtitle(stage: CardStage, elapsed: string): string {
+  switch (stage) {
     case 'received':
-      return '已派发，等待开工'
-    case 'processing': {
-      const latest = history.at(-1)?.stage?.trim()
-      return [elapsed && `已用 ${elapsed}`, latest && truncate(latest, 20)].filter(Boolean).join(' · ')
-    }
     case 'completed':
-      return elapsed ? `用时 ${elapsed}` : ''
+      return ''
+    case 'processing':
+      return elapsed ? `已用 ${elapsed}` : ''
     case 'failed':
       return elapsed ? `用时 ${elapsed} · 已停止` : '已停止'
     case 'timeout':
@@ -465,14 +322,15 @@ function stageSubtitle(params: BuildProgressCardParams, history: readonly Progre
 
 /**
  * Builds a Feishu Interactive Card (JSON 2.0) for each stage of the Bot request lifecycle.
- * Full cards: conclusion-first title, meta subtitle, Bot `text_tag`, status color; request id and
- * trace live in a collapsed 运行详情 panel. Compact cards: an inline Bot tag on the first line.
+ * Full cards keep the request subject, status color and Bot tag. Diagnostics share the folded
+ * tail when present. Compact cards use an inline Bot tag and omit diagnostics.
  */
 export function buildStageCard(input: BuildProgressCardParams): Record<string, unknown> {
   // Bound configurable metadata before fitting the body: the bot name repeats in header, summary
   // and run details, and must not be able to exhaust the card byte budget on its own.
   const params = { ...input, botName: truncate(input.botName, MAX_BOT_NAME_RUNES) }
   const meta = STAGE_META[params.stage]
+  const elapsed = params.elapsedMs !== undefined && Number.isFinite(params.elapsedMs) ? formatDuration(params.elapsedMs) : ''
   const history = (params.progressHistory ?? []).slice(-CARD_TEXT_LIMITS.progressEntries)
   const bot = summaryBotName(params.botName)
   const requestHeadline = headline(params.promptPreview, FOLD_LIMITS.titleRunes)
@@ -492,23 +350,22 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
 
   // The one variable-size text that `fitCard` may shrink, plus how to render it.
   let mainText = ''
-  let renderMain: (text: string) => Record<string, unknown>[]
+  let renderMain: (text: string, kpis: boolean) => Card[]
   if (params.stage === 'received') {
     renderMain = () => {
-      const intro = { tag: 'markdown', content: '已接收请求，正在派发处理…' }
-      if (!prompt) return [intro]
-      if (runeCount(prompt) <= FOLD_LIMITS.quoteRunes) return [{ ...intro, content: `${intro.content}\n> ${prompt}` }]
-      return [intro, collapsiblePanel(`原始请求（约 ${formatCount(runeCount(prompt))} 字）`, [{ tag: 'markdown', content: `> ${prompt}` }])]
+      if (!prompt) return [{ tag: 'markdown', content: '正在派发…' }]
+      if (runeCount(prompt) <= FOLD_LIMITS.quoteRunes || params.reading === null) return [{ tag: 'markdown', content: `> ${prompt}` }]
+      return [collapsiblePanel(`原始请求（约 ${formatCount(runeCount(prompt))} 字）`, [{ tag: 'markdown', content: `> ${prompt}` }])]
     }
   } else if (params.stage === 'processing') {
     renderMain = () => {
       if (history.length === 0) {
-        return [{ tag: 'markdown', content: `**当前进展**\n- 已交由 **${params.botName}** 推进中，等待阶段汇报…` }]
+        return [{ tag: 'markdown', content: '等待阶段汇报…' }]
       }
       const visible = history.slice(-FOLD_LIMITS.visibleSteps)
       const older = history.slice(0, history.length - visible.length)
       const elements: Record<string, unknown>[] = [
-        { tag: 'markdown', content: `**当前进展**\n${visible.map((e) => stepLine(e, FOLD_LIMITS.stepRunes)).join('\n')}` }
+        { tag: 'markdown', content: visible.map((e) => stepLine(e, FOLD_LIMITS.stepRunes)).join('\n') }
       ]
       if (older.length > 0) {
         elements.push(
@@ -519,27 +376,26 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
       }
       return elements
     }
-  } else if (params.stage === 'completed') {
-    mainText = truncateMarkdown(params.finalAnswer?.trim() || '（Bot 已完成处理，但未返回正文）', CARD_TEXT_LIMITS.answer)
-    renderMain = (text) => foldedMarkdown(text)
-  } else if (params.stage === 'timeout') {
-    mainText = truncateMarkdown(
-      params.errorMessage?.trim() ||
-        `等待 **${params.botName}** 回传结果超时。可在 Orca 中检查对应自动化运行记录，或重新发送消息重试。`,
-      CARD_TEXT_LIMITS.error
-    )
-    renderMain = (text) => foldedMarkdown(text, (n) => `完整说明（约 ${formatCount(n)} 字）`)
   } else {
-    mainText = `**执行出错**：${truncateMarkdown(params.errorMessage?.trim() || '未知错误', CARD_TEXT_LIMITS.error)}`
-    renderMain = (text) => foldedMarkdown(text, (n) => `完整错误（约 ${formatCount(n)} 字）`)
+    if (params.stage === 'completed') {
+      const answer = trimBlankLines(params.finalAnswer ?? '') || '（Bot 已完成处理，但未返回正文）'
+      mainText = clipMarkdown(answer, CARD_TEXT_LIMITS.answer)
+    } else {
+      const fallback = params.stage === 'timeout'
+        ? `等待 **${params.botName}** 回传结果超时。可在 Orca 中检查对应自动化运行记录，或重新发送消息重试。`
+        : '未知错误'
+      mainText = clipMarkdown(trimBlankLines(params.errorMessage ?? '') || fallback, CARD_TEXT_LIMITS.error)
+    }
+    renderMain = (text, kpis) => foldedMarkdown(text, kpis, params.reading)
   }
 
-  return fitCard(mainText, (text) => {
+  return fitCard(mainText, (text, kpis) => {
     const elements: Record<string, unknown>[] = []
     if (params.note?.trim()) {
       elements.push({ tag: 'markdown', content: `<font color="grey">${truncate(params.note, 300)}</font>` })
     }
-    const main = renderMain(text)
+    const main = renderMain(text, kpis)
+    if (params.stage === 'failed') main.unshift({ tag: 'markdown', content: '**执行出错**' })
     if (params.compact) {
       // Header-less reply: the Bot tag leads the first line; no request id noise.
       const status = params.stage === 'completed' ? '' : ` <font color="grey">${meta.label}</font>`
@@ -555,10 +411,10 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
       return { schema: '2.0', config, body: { elements } }
     }
     const trace = params.stage === 'processing' ? [] : history.map((e) => stepLine(e, FOLD_LIMITS.stepRunes))
-    elements.push(
-      runDetailsPanel([`Bot: ${params.botName} · Request: \`${params.requestId}\` · Status: ${meta.badge}`, ...trace])
-    )
-    const subtitle = stageSubtitle(params, history)
+    const duration = params.stage === 'completed' && elapsed ? ` · 用时 ${elapsed}` : ''
+    const status = `Bot: ${params.botName} · Request: \`${params.requestId}\` · Status: ${meta.badge}${duration}`
+    appendDiagnostics(elements, [status, ...trace], mainText ? main.at(-1) : undefined)
+    const subtitle = stageSubtitle(params.stage, elapsed)
     return {
       schema: '2.0',
       config,
@@ -605,6 +461,9 @@ export function buildLateSettledCard(params: {
     }
   }
   const requestHeadline = headline(params.promptPreview, FOLD_LIMITS.titleRunes)
+  const elements: Card[] = []
+  appendDiagnostics(elements, [`Bot: ${botName} · Request: \`${params.requestId}\` · Status: ${done ? 'DONE' : 'FAILED'} (LATE)`])
+  if (params.source) elements.push(...privateGroupSourceElements(params.source))
   return {
     schema: '2.0',
     config,
@@ -614,13 +473,7 @@ export function buildLateSettledCard(params: {
       subtitle: { tag: 'plain_text', content: pointer },
       text_tag_list: [botHeaderTag(botName, params.botColor)]
     },
-    body: {
-      elements: [
-        { tag: 'markdown', content: `${late} · ${status}，${pointer}` },
-        runDetailsPanel([`Bot: ${botName} · Request: \`${params.requestId}\` · Status: ${done ? 'DONE' : 'FAILED'} (LATE)`]),
-        ...(params.source ? privateGroupSourceElements(params.source) : [])
-      ]
-    }
+    body: { elements }
   }
 }
 
@@ -636,36 +489,32 @@ export function buildNotifyCard(params: {
   compact?: boolean
   /** Bot `text_tag` color (`botTagColor` in routes.ts); defaults to `indigo`. */
   botColor?: BotTagColor
+  reading?: ReadingPolicy
   source?: PrivateGroupSource
 }): Record<string, unknown> {
   const botName = truncate(params.botName, MAX_BOT_NAME_RUNES)
   const summary = cardSummary(`${summaryBotName(botName)}：`, [params.text], '新消息')
   const config = { update_multi: true, summary: { content: summary } }
-  const text = truncateMarkdown(params.text, CARD_TEXT_LIMITS.answer)
-  if (params.compact) {
-    return fitCard(text, (body) => ({
+  const text = clipMarkdown(trimBlankLines(params.text), CARD_TEXT_LIMITS.answer)
+  return fitCard(text, (body, kpis) => {
+    const elements = foldedMarkdown(body, kpis, params.reading)
+    if (params.compact) {
+      return {
+        schema: '2.0', config,
+        body: { elements: prependToFirstMarkdown(elements, botInlineTag(botName, params.botColor)) }
+      }
+    }
+    appendDiagnostics(elements, [`Bot: ${botName} · Notify: \`${params.notifyId}\` · Status: NOTIFY`], elements.at(-1))
+    if (params.source) elements.push(...privateGroupSourceElements(params.source))
+    return {
       schema: '2.0',
       config,
-      body: { elements: prependToFirstMarkdown(foldedMarkdown(body), botInlineTag(botName, params.botColor)) }
-    }))
-  }
-  const title = headline(params.text, FOLD_LIMITS.titleRunes) || `${botName} 的消息`
-  return fitCard(text, (body) => ({
-    schema: '2.0',
-    config,
-    header: {
-      // Notify is not a status: neutral template, the Bot color lives in the tag.
-      template: 'default',
-      title: { tag: 'plain_text', content: title },
-      subtitle: { tag: 'plain_text', content: '主动推送' },
-      text_tag_list: [botHeaderTag(botName, params.botColor)]
-    },
-    body: {
-      elements: [
-        ...foldedMarkdown(body),
-        runDetailsPanel([`Bot: ${botName} · Notify: \`${params.notifyId}\` · Status: NOTIFY`]),
-        ...(params.source ? privateGroupSourceElements(params.source) : [])
-      ]
+      header: {
+        template: 'default',
+        title: { tag: 'plain_text', content: '消息' },
+        text_tag_list: [botHeaderTag(botName, params.botColor)]
+      },
+      body: { elements }
     }
-  }))
+  })
 }

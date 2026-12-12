@@ -115,6 +115,15 @@
         "default": false
       },
       {
+        "key": "cardReadingMode",
+        "title": "卡片阅读",
+        "description": "控制所有 Bot 的正文与背景折叠方式，不影响群聊回复位置。",
+        "type": "string",
+        "default": "smart",
+        "enum": ["smart", "compact", "expanded"],
+        "enumLabels": ["智能", "精简", "正文展开"]
+      },
+      {
         "key": "groupReplyMode",
         "title": "Group Reply Mode",
         "description": "Where group-triggered progress and result cards go: reply in the group (default) or privately to the Owner's DM with a jump-back link to the source group.",

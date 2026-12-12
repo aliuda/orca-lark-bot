@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { LocalCallbackServer } from './bot/callback-server'
+import { LocalCallbackServer, MCP_TOOLS } from './bot/callback-server'
 import { OrcaWebhookDispatcher } from './bot/webhook-dispatcher'
 import { parseFeishuReceiveEvent } from './lark/feishu-transport'
 import {
@@ -228,7 +228,15 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
     child.kill('SIGTERM')
 
     assert.equal(responses.length, 5)
-    const toolsList = responses[1].result as { tools: Array<{ name: string }> }
+    const toolsList = responses[1].result as { tools: typeof MCP_TOOLS }
+    // The two registries are deployed independently. Compare the actual wire schemas and guidance.
+    assert.deepEqual(toolsList.tools, MCP_TOOLS)
+    const description = (name: string) => toolsList.tools.find((tool) => tool.name === 'lark_bridge_' + name)!.description
+    for (const name of ['complete', 'notify', 'open_thread', 'item_card', 'ask']) {
+      assert.match(description(name), /one sentence.*pipe table with a separator.*2–4.*≤5.*evidence below.*short bullets/)
+    }
+    assert.match(description('ask'), /options.*short trade-off.*recommended_index/)
+    assert.match(description('report_progress'), /≤80 characters, no tables/)
     assert.deepEqual(
       toolsList.tools.map((t) => t.name),
       [
