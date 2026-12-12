@@ -1166,6 +1166,64 @@ test('cardReadingMode defaults, rejects invalid mixed writes, and persists acros
   }
 })
 
+for (const external of [false, true]) {
+  const edit = external ? 'an external App ID and reading mode change' : 'an offline reading mode patch'
+  test('a concurrent snapshot cannot supersede ' + edit, async () => {
+    const connections: string[] = []
+    const transport = new MockLarkTransport()
+    setWorkerTestOverrides({
+      createTransport: async ({ appId }) => {
+        connections.push(appId)
+        return transport
+      },
+      startCallbackServer: false
+    })
+    const host = mockHost({
+      settings: { appId: 'cli_before', autoConnect: true },
+      secrets: { [SECRET_APP_SECRET]: randomUUID() }
+    })
+    const worker = await mountWorker(main, { host })
+    const controller = getActiveBridgeController()!
+    if (!external) transport.simulateStatus('offline')
+
+    // Hold the settings reload in flight while the panel requests a snapshot.
+    const handle = controller as unknown as { orca: OrcaWorkerApi }
+    const { orca } = handle
+    let started!: () => void
+    let release!: () => void
+    const reading = new Promise<void>((resolve) => { started = resolve })
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let reads = 0
+    const settings = Object.create(orca.settings, {
+      get: {
+        value: async () => {
+          const value = await orca.settings.get()
+          const first = ++reads === 1
+          started()
+          await gate
+          // Any competing read finishes after the edit's reload.
+          if (!first) await new Promise((resolve) => setTimeout(resolve, 0))
+          return value
+        }
+      }
+    })
+    handle.orca = Object.create(orca, { settings: { value: settings } })
+    const update = external
+      ? Promise.all([orca.settings.set('cardReadingMode', 'compact'), orca.settings.set('appId', 'cli_after')])
+      : worker.request('bridge.updateSettings', { cardReadingMode: 'compact' })
+    await reading
+    const snapshot = worker.request('bridge.getSnapshot')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    release()
+    const [current, applied] = await Promise.all([snapshot, update])
+    if (!Array.isArray(applied)) assert.equal(applied.cardReadingMode, 'compact')
+    await controller.waitForReconnect()
+    assert.equal(current.cardReadingMode, 'compact')
+    assert.deepEqual(connections, external ? ['cli_before', 'cli_after'] : ['cli_before'])
+    await worker.deactivate()
+  })
+}
+
 test('only reading changes bypass callbacks, group refresh and transport on both settings paths', async () => {
   const transport = new MockLarkTransport()
   let connections = 0
@@ -1203,6 +1261,15 @@ test('only reading changes bypass callbacks, group refresh and transport on both
     assert.deepEqual(controller.engine.getSnapshot().connection, before)
     assert.deepEqual({ connections, callbacks, groups }, { connections: 1, callbacks: 0, groups: 0 }, state)
   }
+
+  // An invalid stored value and an explicit smart preference normalize to the same mode.
+  transport.simulateStatus('offline')
+  await orca.settings.set('cardReadingMode', 'unknown')
+  await tick()
+  assert.equal(controller.engine.getSnapshot().cardReadingMode, 'smart')
+  await worker.request('bridge.updateSettings', { cardReadingMode: 'smart' })
+  await controller.waitForReconnect()
+  assert.deepEqual({ connections, callbacks, groups }, { connections: 1, callbacks: 0, groups: 0 })
 
   // A mixed change must take the normal path even when the credential itself hasn't changed.
   await worker.request('bridge.updateSettings', { cardReadingMode: 'expanded', contextImages: 3 })

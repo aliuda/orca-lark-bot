@@ -132,8 +132,14 @@ test('pending Markdown is clipped before storage at the same safe boundaries as 
   assert.equal(record.finalAnswer, '结论。\n\n…')
   assert.ok(Array.from(record.errorMessage!).length <= 2000)
   assert.match(record.errorMessage!, /^~~~~ts[\s\S]*\n~~~~\n…$/)
+  const lead = '**结论**：my_project 已通过。'
+  await h.store.saveRequest(request('req_inline', {
+    status: 'completed', outcome: 'completed', finalAnswer: lead + '界😀'.repeat(8000)
+  }))
   const restored = new BridgeStore(h.storage)
   await restored.load()
+  const inline = restored.getRequest('req_inline')?.finalAnswer
+  assert.ok(inline?.startsWith(lead) && inline.endsWith('…'))
   assert.equal(restored.getRequest('req_markdown')?.errorMessage, record.errorMessage)
   assert.equal(restored.getRequest('req_markdown')?.finalAnswer, record.finalAnswer)
   assertBudget(h.writes)

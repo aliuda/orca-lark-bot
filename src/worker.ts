@@ -199,7 +199,7 @@ export class BridgeWorkerController {
   private callbackServer: LocalCallbackServer | null = null
   private stopped = false
   private updatingSettingsFromPanel = false
-  /** Serializes route edits (`withRouteLock`). */
+  /** Serializes settings changes from route edits, the sidebar and Orca Settings. */
   private routeEditChain: Promise<unknown> = Promise.resolve()
   private reconnectInFlight: Promise<{
     ok: boolean
@@ -299,7 +299,7 @@ export class BridgeWorkerController {
     const current = this.settings
     const credentialsChanged =
       previousSecret !== this.appSecret || previous.appId !== current.appId || previous.domain !== current.domain
-    const readingOnly = !credentialsChanged && previous.cardReadingMode !== current.cardReadingMode &&
+    const readingOnly = !credentialsChanged &&
       (Object.keys(current) as (keyof BridgeSettings)[]).every((key) =>
         key === 'cardReadingMode' || previous[key] === current[key]
       )
@@ -450,7 +450,7 @@ export class BridgeWorkerController {
     this.disposables.push(
       this.orca.settings.onDidChange(() => {
         if (this.updatingSettingsFromPanel) return
-        void (async () => {
+        void this.withRouteLock(async () => {
           const previous = this.settings
           const previousSecret = this.appSecret
           if (!(await this.reloadConfig())) return
@@ -464,7 +464,7 @@ export class BridgeWorkerController {
           } else {
             this.engine.emitSnapshot()
           }
-        })()
+        })
       })
     )
 
@@ -656,8 +656,7 @@ export class BridgeWorkerController {
     if (generation !== this.reloadGeneration || this.stopped) return false
     this.settings = parseSettings(rawSettings)
     this.appSecret = appSecret
-    // Every settings path (start, Orca settings, panel save, snapshot refresh) follows the watch
-    // configuration; an unchanged configuration keeps the running instance.
+    // All reloads follow the watch configuration, keeping the instance when unchanged.
     this.applyOwnerWatch()
     return true
   }
@@ -1008,7 +1007,7 @@ export class BridgeWorkerController {
     })
   }
 
-  /** Route edits (and panel settings saves) run one at a time: each plans against what the last wrote. */
+  /** Each edit compares against the settings committed by the previous one. */
   private withRouteLock<T>(fn: () => Promise<T>): Promise<T> {
     const run = this.routeEditChain.then(fn, fn)
     this.routeEditChain = run.catch(() => undefined)
@@ -1223,7 +1222,8 @@ export class BridgeWorkerController {
   private registerHandlers(): void {
     this.disposables.push(
       this.orca.panels.handle('bridge.getSnapshot', async () => {
-        await this.reloadConfig()
+        // Readers wait for queued settings edits without superseding their reloads.
+        await this.routeEditChain
         return this.engine.getSnapshot()
       }),
 
@@ -1270,7 +1270,8 @@ export class BridgeWorkerController {
           const previousSecret = this.appSecret
           await this.writeSettingsPatch(patch)
           const change = this.configChange(previous, previousSecret)
-          return this.applyConfigChange(change.credentialsChanged, change.readingOnly)
+          const modeOnly = patch.cardReadingMode !== undefined && Object.keys(patch).length === 1
+          return this.applyConfigChange(change.credentialsChanged, modeOnly && change.readingOnly)
         })
       ),
 
@@ -1303,7 +1304,7 @@ export class BridgeWorkerController {
       }),
 
       this.orca.panels.handle('bridge.getScopeHelper', async () => {
-        await this.reloadConfig()
+        await this.routeEditChain
         return this.buildScopeHelper()
       }),
 

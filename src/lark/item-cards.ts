@@ -286,28 +286,28 @@ export function buildItemCard(params: BuildItemCardParams): Record<string, unkno
   // callback values are never edited. Only if the links alone still overflow are the folded extra
   // links (beyond the first 3) left out.
   const texts = [spec.description ?? '', spec.question ?? '', spec.doneMeans ?? '']
-  const render = (dropExtraLinks: boolean) => (t: string[]) =>
-    renderItemCard(
-      { ...params, spec: { ...spec, description: t[0] || undefined, question: t[1] || undefined, doneMeans: t[2] || undefined } },
-      dropExtraLinks
-    )
+  const render = (dropExtraLinks: boolean) => (fitted: string[]) => renderItemCard(params, fitted, dropExtraLinks)
   const card = fitCardTexts(texts, render(false))
   return jsonByteLength(card) <= MAX_CARD_BYTES ? card : fitCardTexts(texts, render(true))
 }
 
-function renderItemCard(params: BuildItemCardParams, dropExtraLinks: boolean): Record<string, unknown> {
+function renderItemCard(
+  params: BuildItemCardParams,
+  [description, question, doneMeans]: string[],
+  dropExtraLinks: boolean
+): Record<string, unknown> {
   const { spec } = params
   const botName = truncateRunes(params.botName, 64)
   const meta = ITEM_STATUS_META[spec.status]
   const closed = isClosedStatus(spec.status)
   const elements: Record<string, unknown>[] = []
-  if (spec.question && !closed) {
-    elements.push({ tag: 'markdown', content: '**<font color="orange">等你回答</font>**' }, ...layoutMarkdown(spec.question).lead)
+  if (question && !closed) {
+    elements.push({ tag: 'markdown', content: '**<font color="orange">等你回答</font>**' }, ...layoutMarkdown(question).lead)
   }
-  const doneMeansInSubtitle = spec.doneMeans && Array.from(spec.doneMeans).length <= ITEM_SUBTITLE_RUNES &&
-    !spec.doneMeans.includes('\n') && !startsBlock(spec.doneMeans)
-  if (spec.doneMeans && !doneMeansInSubtitle) {
-    elements.push({ tag: 'markdown', content: '**完成标准**' }, ...layoutMarkdown(spec.doneMeans).lead)
+  const doneMeansInSubtitle = doneMeans && Array.from(doneMeans).length <= ITEM_SUBTITLE_RUNES &&
+    !doneMeans.includes('\n') && !startsBlock(doneMeans)
+  if (doneMeans && !doneMeansInSubtitle) {
+    elements.push({ tag: 'markdown', content: '**完成标准**' }, ...layoutMarkdown(doneMeans).lead)
   }
   const links = spec.links ?? []
   const topLinks = links.slice(0, ITEM_VISIBLE_LINKS)
@@ -315,8 +315,8 @@ function renderItemCard(params: BuildItemCardParams, dropExtraLinks: boolean): R
   if (topLinks.length > 0) {
     elements.push({ tag: 'markdown', content: `**链接**\n${topLinks.map(linkLine).join('\n')}` })
   }
-  const description = layoutMarkdown(spec.description ?? '', DESCRIPTION_READING, { firstOnly: true })
-  elements.push(...description.lead)
+  const { lead, rest } = layoutMarkdown(description, DESCRIPTION_READING, { firstOnly: true })
+  elements.push(...lead)
   if (dropExtraLinks && links.length > ITEM_VISIBLE_LINKS) {
     elements.push(grey(`其余 ${links.length - ITEM_VISIBLE_LINKS} 个链接过长，卡片放不下`))
   }
@@ -351,9 +351,8 @@ function renderItemCard(params: BuildItemCardParams, dropExtraLinks: boolean): R
       ])
     )
   }
-  const background = description.rest
-  if (params.reading === null) elements.push(...background)
-  const folded = params.reading === null ? [] : [...background]
+  if (params.reading === null) elements.push(...rest)
+  const folded = params.reading === null ? [] : rest
   const hasBackground = folded.length > 0
   if (moreLinks.length) folded.push({ tag: 'markdown', content: moreLinks.map(linkLine).join('\n') })
   if (folded.length) {
@@ -371,7 +370,7 @@ function renderItemCard(params: BuildItemCardParams, dropExtraLinks: boolean): R
     header: {
       template: meta.template,
       title: { tag: 'plain_text', content: spec.title },
-      ...(doneMeansInSubtitle ? { subtitle: { tag: 'plain_text', content: `完成标准：${spec.doneMeans}` } } : {}),
+      ...(doneMeansInSubtitle ? { subtitle: { tag: 'plain_text', content: `完成标准：${doneMeans}` } } : {}),
       // At most 3 tags (Feishu hides the rest): Bot first, then the item status.
       text_tag_list: [
         botHeaderTag(botName, params.botColor),
@@ -418,31 +417,22 @@ export function buildQuestionCard(params: BuildQuestionCardParams): Record<strin
   // 28 KB budget: the question text, then option details give way; labels, buttons and callback
   // values are never edited.
   const texts = [record.question, ...record.options.map((opt) => opt.detail ?? '')]
-  return fitCardTexts(texts, ([question, ...details]) =>
-    renderQuestionCard({
-      ...params,
-      record: {
-        ...record,
-        question,
-        options: record.options.map((opt, i) => (details[i] ? { ...opt, detail: details[i] } : { label: opt.label }))
-      }
-    })
-  )
+  return fitCardTexts(texts, (fitted) => renderQuestionCard(params, fitted))
 }
 
-function renderQuestionCard(params: BuildQuestionCardParams): Record<string, unknown> {
+function renderQuestionCard(params: BuildQuestionCardParams, [question, ...details]: string[]): Record<string, unknown> {
   const { record } = params
   const botName = truncateRunes(params.botName, 64)
   const [source, jump] = params.source ? privateGroupSourceElements(params.source) : []
-  const { lead, rest } = layoutMarkdown(record.question, ASK_READING)
+  const { lead, rest } = layoutMarkdown(question, ASK_READING)
   const elements = source ? [source, ...lead] : lead
   // Honest receipts: while the choice is being handed to the Bot the card stays open with its
   // buttons disabled; it reads as answered only once the Bot's webhook accepted it.
   const submitting = record.answered?.stage === 'submitting' ? record.answered : undefined
   const answered = submitting ? undefined : record.answered
   if (!answered) {
-    const details = record.options.flatMap((opt) => opt.detail ? [`- **${opt.label}**：${opt.detail}`] : [])
-    if (details.length) elements.push(...layoutMarkdown(details.join('\n')).lead)
+    const lines = details.flatMap((detail, i) => detail ? [`- **${record.options[i].label}**：${detail}`] : [])
+    if (lines.length) elements.push(...layoutMarkdown(lines.join('\n')).lead)
   }
   const chosenIndexes = new Set(submitting?.indexes ?? [])
   const disabled = submitting ? { disabled: true, disabled_tips: { tag: 'plain_text', content: '正在提交，请稍候' } } : {}
@@ -517,7 +507,7 @@ function renderQuestionCard(params: BuildQuestionCardParams): Record<string, unk
     config: {
       update_multi: true,
       summary: {
-        content: cardSummary(`${head.summaryTag} ${truncateRunes(botName, 12)}：`, [record.question], '需要你决定')
+        content: cardSummary(`${head.summaryTag} ${truncateRunes(botName, 12)}：`, [question], '需要你决定')
       }
     },
     header: {

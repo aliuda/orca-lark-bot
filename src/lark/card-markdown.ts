@@ -37,10 +37,10 @@ const SEPARATOR = /^\s*(?:\|\s*)?:?-+:?\s*(?:\|\s*:?-+:?\s*)+\|?\s*$/
 const LONG_CODE_LINES = 15
 
 /** Ignore escaped pipes and inline code for recognition only. */
-function pipeRow(line: string): boolean {
+function pipeRow(line: string, continuation = false): boolean {
   if (!line.includes('|')) return false
   const row = line.replace(/\\.|(`+).*?\1/g, 'x').trim()
-  return row.replace(/^\||\|$/g, '').includes('|')
+  return (continuation ? row : row.replace(/^\||\|$/g, '')).includes('|')
 }
 
 /** Trim blank separators, preserving the indentation of the first line and Markdown hard breaks. */
@@ -63,18 +63,14 @@ export function startsBlock(text: string): boolean {
 function scan(text: string): Block[] {
   const blocks: Block[] = []
   const lines = text.split(/\r?\n/)
-  const offsets: number[] = []
-  let offset = 0
-  for (const line of lines) {
-    offsets.push(offset)
-    offset += line.length
-    offset += text[offset] === '\r' ? 2 : 1
-  }
+  const offsets = [0]
+  for (const newline of text.matchAll(/\n/g)) offsets.push(newline.index + 1)
   // Only a matching marker at least as long, without an info string, closes the fence.
-  const fenceEnd = (from: number, marker: string) => {
+  const fenceEnd = (from: number, marker: string, nested = false) => {
     for (let j = from; j < lines.length; j++) {
-      const closing = FENCE.exec(lines[j])?.[1]
-      if (closing?.startsWith(marker) && closing === lines[j].trim()) return j
+      const line = nested ? lines[j].trimStart() : lines[j]
+      const closing = FENCE.exec(line)?.[1]
+      if (closing?.startsWith(marker) && closing === line.trim()) return j
     }
     return lines.length
   }
@@ -105,7 +101,7 @@ function scan(text: string): Block[] {
     } else if (tableAt(start)) {
       block.kind = 'table'
       i++ // delimiter
-      while (i < lines.length && pipeRow(lines[i]) && !tableAt(i) && !FENCE.test(lines[i]) && !QUOTE.test(lines[i])) i++
+      while (i < lines.length && pipeRow(lines[i], true) && !tableAt(i) && !FENCE.test(lines[i]) && !QUOTE.test(lines[i])) i++
       block.rows = i - start - 2
     } else if (item) {
       block.kind = 'list'
@@ -121,8 +117,8 @@ function scan(text: string): Block[] {
         }
         if (next.search(/\S/) <= item[1].length &&
             (ITEM.test(next) || HEADING.test(next) || FENCE.test(next) || QUOTE.test(next) || tableAt(i))) break
-        const nestedFence = FENCE.exec(next)?.[1]
-        if (nestedFence) i = Math.min(lines.length, fenceEnd(i + 1, nestedFence) + 1)
+        const nestedFence = FENCE.exec(next.trimStart())?.[1]
+        if (nestedFence) i = Math.min(lines.length, fenceEnd(i + 1, nestedFence, true) + 1)
         else i++
       }
     } else {
@@ -151,7 +147,7 @@ export function* headlineLines(text: string): Iterable<string> {
   }
 }
 
-const count = (text: string) => Array.from(text).length
+export const runeCount = (text: string) => Array.from(text).length
 const INLINE = /[\\`*_~<>\[\]]|https?:\/\//i
 
 /** Soft cuts are optional. Leave a paragraph containing inline markup intact on uncertainty. */
@@ -169,28 +165,26 @@ function proseBreak(text: string, limits: Limits): number {
 
 function leadEnd(text: string, blocks: Block[], limits: Limits, firstOnly: boolean): number {
   const longCode = (block: Block) => (block.codeLines ?? 0) > LONG_CODE_LINES
-  if (count(text) <= limits.bodyRunes && blocks.reduce((n, block) => n + block.lines, 0) <= limits.bodyLines &&
+  if (runeCount(text) <= limits.bodyRunes && blocks.reduce((n, block) => n + block.lines, 0) <= limits.bodyLines &&
       !blocks.some(longCode)) return text.length
-  // Keep a conclusion and an immediately adjacent, one-page comparison together.
-  const second = blocks[1]
-  const comparison = blocks[0].kind === 'prose' && second?.rows !== undefined && second.rows <= 5 &&
-    count(text.slice(second.start, second.end)) <= limits.bodyRunes
   let lines = 0
   let runes = 0
   let end = 0
   for (const [i, block] of blocks.entries()) {
-    if (longCode(block)) break
-    runes += count(text.slice(end, block.end))
+    if (longCode(block) || (i && firstOnly)) break
+    // Only a concise opening can extend the lead to include a one-page comparison.
+    const comparison = i === 1 && blocks[0].kind === 'prose' && block.rows !== undefined && block.rows <= 5 &&
+      runes <= limits.leadRunes && lines <= limits.leadLines
+    runes += runeCount(text.slice(end, block.end))
     lines += block.lines
-    if (i && firstOnly) break
     if (runes > limits.leadRunes || lines > limits.leadLines) {
-      if (i && !(i === 1 && comparison)) {
+      if (i && (!comparison || runes > limits.bodyRunes)) {
         // Avoid a disclosure for a short closing sentence.
         if (i === blocks.length - 1 && block.kind === 'prose' && block.lines === 1 &&
-            count(text.slice(block.start, block.end)) <= 60) return text.length
+            runeCount(text.slice(block.start, block.end)) <= 60) return text.length
         break
       }
-      if (!i && !firstOnly && block.kind === 'prose' && block.start === block.contentStart && !comparison) {
+      if (!i && !firstOnly && block.kind === 'prose' && block.start === block.contentStart) {
         const cut = proseBreak(text.slice(0, block.end), limits)
         if (cut) return cut
       }
@@ -261,12 +255,43 @@ export function layoutMarkdown(
   return { lead, rest: cut < text.length ? render(cut, text.length) : [] }
 }
 
+/** A hard cut may land inside a link or code span. Completed inline markup stays verbatim. */
+function inlinePrefix(text: string, end: number): string {
+  let code = ''
+  let codeStart = -1
+  let linkStart = -1
+  let depth = 0
+  for (const match of text.matchAll(/\\.|`+|!?\[|\]\(|[\]()]/g)) {
+    const token = match[0]
+    if (match.index >= end) break
+    if (code) {
+      if (token === code && match.index + code.length <= end) code = ''
+    } else if (depth) {
+      if (token === '(') depth++
+      if (token === ')' && --depth === 0) linkStart = -1
+    } else if (token.startsWith('`')) {
+      code = token
+      codeStart = match.index
+    } else if (token === '[' || token === '![') linkStart = match.index
+    else if (token === '](' && linkStart >= 0) depth = 1
+    else if (token === ']') linkStart = -1
+  }
+  // A bare opening bracket in ordinary prose is not a link.
+  const link = linkStart >= 0 && (depth > 0 || text.includes('](', end))
+  const cut = link ? linkStart : code ? codeStart : end
+  let lead = text.slice(0, cut).trimEnd()
+  // When the token itself is the entire lead, retain its label or code as plain text.
+  if (!lead && link) lead = text.slice(linkStart, end).replace(/^!?\[/, '').split(']')[0]
+  else if (!lead && code) lead = text.slice(codeStart + code.length, end)
+  return lead.trimEnd().replace(/\\+$/, (slashes) => slashes.slice(slashes.length % 2)).trimEnd()
+}
+
 const encoder = new TextEncoder()
 
 /** Hard field and transport ceilings. Prefer omitting a whole trailing block. When the very
  * first block overflows, never expose half a Markdown link, table row or unmatched fence. */
 export function clipMarkdown(text: string, limit: number, bytes = false): string {
-  const measure = bytes ? (s: string) => encoder.encode(s).length : count
+  const measure = bytes ? (s: string) => encoder.encode(s).length : runeCount
   if (measure(text) <= limit) return text
   const marker = '…'
   const omitted = '…（内容过长，已省略）'
@@ -287,8 +312,9 @@ export function clipMarkdown(text: string, limit: number, bytes = false): string
   const safe = blocks.filter((b) => b.end <= end - 2).at(-1)
   if (safe) return text.slice(0, safe.end) + '\n\n' + marker
   const first = blocks[0]
-  const prefix = text.slice(0, end)
+  if (first?.kind === 'table') return fallback
   if (first?.fence) {
+    const prefix = text.slice(0, end)
     const suffix = '\n' + first.fence + '\n' + marker
     const available = limit - measure(suffix)
     // Keep complete code lines and reserve space for the same fence (including its length).
@@ -297,8 +323,6 @@ export function clipMarkdown(text: string, limit: number, bytes = false): string
     return stop > first.contentStart && prefix.slice(first.contentStart, stop).includes('\n')
       ? prefix.slice(0, stop) + suffix : fallback
   }
-  if (first?.kind === 'prose' && !INLINE.test(prefix)) return prefix.trimEnd() + marker
-  const lastLine = prefix.lastIndexOf('\n', end - 2)
-  if (lastLine > 0 && first?.kind === 'prose') return prefix.slice(0, lastLine).trimEnd() + '\n\n' + marker
-  return fallback
+  const lead = inlinePrefix(text, end)
+  return lead ? lead + marker : fallback
 }

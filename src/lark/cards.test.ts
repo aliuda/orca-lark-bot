@@ -8,6 +8,7 @@ import { MockLarkTransport } from '../mock-transport'
 import { BOT_TAG_COLORS, botTagColor, resolveBotRoutes } from '../routes'
 import { BridgeStore, STORAGE_KEYS } from '../store'
 import type { BridgeRequestRecord, BridgeSettings, ItemCardSpec, QuestionRecord } from '../types'
+import { clipMarkdown } from './card-markdown'
 import {
   buildNoticeCard,
   buildNotifyCard,
@@ -20,7 +21,7 @@ import {
   type CardStage
 } from './cards'
 import { FeishuDirectTransport } from './feishu-transport'
-import { buildItemCard, buildQuestionCard } from './item-cards'
+import { buildItemCard, buildQuestionCard, normalizeAskInput } from './item-cards'
 import { describeMessageContent } from './message-content'
 import { FeishuNodeSdkTransport } from './node-sdk-transport'
 import type { LarkIncomingMessage } from './types'
@@ -493,6 +494,64 @@ test('oversized inputs stay within 28 KB on every builder, folded or not', () =>
     buildNoticeCard(huge, SOURCE)
   ]
   for (const card of cards) assert.ok(jsonByteLength(card) <= MAX_CARD_BYTES, `${jsonByteLength(card)} bytes`)
+})
+
+test('a short row stays in an established table and escaped or inline pipes end the table', () => {
+  const table = '| A | B |\n| --- | --- |\n| ' + 'x'.repeat(480) + ' | y |\n| x |\n| z | w |'
+  for (const next of ['a \\| b', 'a `|` b']) {
+    const tail = next + '尾'.repeat(600)
+    const card = notify(table + '\n' + tail)
+    assert.equal(firstScreen(card), table)
+    assert.equal(tailOf(card), tail)
+  }
+})
+
+test('deeply indented fences keep blank lines and apparent bullets inside their parent item', () => {
+  const list = '- 示例\n    ~~~~md\n    ' + 'x'.repeat(500) + '\n    ~~~\n\n- literal\n    ~~~~'
+  const tail = '尾'.repeat(600) + '\n\n~~~ts\ncode\n~~~'
+  const card = notify(list + '\n\n' + tail)
+  assert.equal(firstScreen(card), list)
+  assert.equal(tailOf(card), tail)
+})
+
+test('a comparison only extends a concise opening within the combined body budget', () => {
+  const table = '| A | B |\n| --- | --- |\n| ' + 'x'.repeat(900) + ' | y |'
+  for (const [opening, comparison] of [
+    ['结论。'.repeat(280), table], ['结'.repeat(100), table],
+    ['结'.repeat(501), COMPARISON], ['行\n'.repeat(10) + '行', COMPARISON]
+  ]) {
+    const card = notify(opening + '\n\n' + comparison + '\n\n' + '尾'.repeat(1000))
+    assert.ok(!firstScreen(card).includes(comparison))
+    assert.ok(tailOf(card).includes(comparison))
+  }
+})
+
+test('hard clipping retains inline-rich single-paragraph answers and actionable questions', () => {
+  const lead = '**结论**：my_project 已通过。'
+  const card = buildStageCard({
+    stage: 'completed', botName: 'Bot', requestId: 'r', promptPreview: 'p', finalAnswer: lead + '界😀'.repeat(9000)
+  })
+  assert.ok(firstScreen(card).startsWith(lead))
+  assert.ok(firstScreen(card).endsWith('…'))
+  assert.ok(jsonByteLength(card) <= MAX_CARD_BYTES)
+
+  const ask = normalizeAskInput({ question: '部署 my_project 吗？' + '背景'.repeat(2000), options: ['是', '否'] })
+  assert.ok(ask.ok)
+  const decision = buildQuestionCard({ botName: 'Bot', record: question(ask.value) })
+  assert.match(firstScreen(decision), /^部署 my_project 吗？背景.*…$/)
+  assert.equal(buttonsOf(decision).length, 2)
+})
+
+test('hard clipping keeps list and quote leads and backs off incomplete links, code and escapes', () => {
+  assert.equal(clipMarkdown('[项目](https://example.invalid/path)', 15), '项目…')
+  assert.equal(clipMarkdown('`my_project`', 7), 'my_pr…')
+  assert.equal(clipMarkdown('array[0 if x', 9), 'array[0…')
+  for (const lead of ['- **结论**', '> my_project', '正文 `code`']) {
+    for (const token of ['[说明](https://example.invalid/a(b)c)', '``code ` inside``']) {
+      assert.equal(clipMarkdown(lead + ' ' + token, lead.length + 10), lead + '…')
+    }
+    assert.equal(clipMarkdown(lead + ' \\*text', lead.length + 3), lead + '…')
+  }
 })
 
 test('field and byte limits retreat before a table, reclose code, and disable expensive columns first', () => {

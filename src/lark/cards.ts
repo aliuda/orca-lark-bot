@@ -1,6 +1,6 @@
 import type { BotTagColor } from '../routes'
 import type { ProgressEntry } from '../types'
-import { clipMarkdown, headlineLines, layoutMarkdown, READING_POLICIES, startsBlock, trimBlankLines, type ReadingPolicy } from './card-markdown'
+import { clipMarkdown, headlineLines, layoutMarkdown, READING_POLICIES, runeCount, startsBlock, trimBlankLines, type ReadingPolicy } from './card-markdown'
 import { truncateRunes } from './message-content'
 
 export { READING_POLICIES }
@@ -83,10 +83,6 @@ export function fitCardTexts(texts: readonly string[], render: (texts: string[])
     }
   }
   return card
-}
-
-function runeCount(text: string): number {
-  return Array.from(text).length
 }
 
 /** Code-point safe (never splits a surrogate pair). */
@@ -310,9 +306,8 @@ function appendDiagnostics(elements: Card[], lines: string[], tail?: Card): void
   else elements.push(collapsiblePanel('运行详情', [details]))
 }
 
-function stageSubtitle(params: BuildProgressCardParams): string {
-  const elapsed = params.elapsedMs !== undefined && Number.isFinite(params.elapsedMs) ? formatDuration(params.elapsedMs) : ''
-  switch (params.stage) {
+function stageSubtitle(stage: CardStage, elapsed: string): string {
+  switch (stage) {
     case 'received':
     case 'completed':
       return ''
@@ -335,6 +330,7 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
   // and run details, and must not be able to exhaust the card byte budget on its own.
   const params = { ...input, botName: truncate(input.botName, MAX_BOT_NAME_RUNES) }
   const meta = STAGE_META[params.stage]
+  const elapsed = params.elapsedMs !== undefined && Number.isFinite(params.elapsedMs) ? formatDuration(params.elapsedMs) : ''
   const history = (params.progressHistory ?? []).slice(-CARD_TEXT_LIMITS.progressEntries)
   const bot = summaryBotName(params.botName)
   const requestHeadline = headline(params.promptPreview, FOLD_LIMITS.titleRunes)
@@ -415,11 +411,10 @@ export function buildStageCard(input: BuildProgressCardParams): Record<string, u
       return { schema: '2.0', config, body: { elements } }
     }
     const trace = params.stage === 'processing' ? [] : history.map((e) => stepLine(e, FOLD_LIMITS.stepRunes))
-    const elapsed = params.stage === 'completed' && params.elapsedMs !== undefined && Number.isFinite(params.elapsedMs)
-      ? ` · 用时 ${formatDuration(params.elapsedMs)}` : ''
-    const status = `Bot: ${params.botName} · Request: \`${params.requestId}\` · Status: ${meta.badge}${elapsed}`
+    const duration = params.stage === 'completed' && elapsed ? ` · 用时 ${elapsed}` : ''
+    const status = `Bot: ${params.botName} · Request: \`${params.requestId}\` · Status: ${meta.badge}${duration}`
     appendDiagnostics(elements, [status, ...trace], mainText ? main.at(-1) : undefined)
-    const subtitle = stageSubtitle(params)
+    const subtitle = stageSubtitle(params.stage, elapsed)
     return {
       schema: '2.0',
       config,
@@ -447,7 +442,6 @@ export function buildLateSettledCard(params: {
   lateByMs?: number
   compact?: boolean
   botColor?: BotTagColor
-  reading?: ReadingPolicy
   source?: PrivateGroupSource
 }): Record<string, unknown> {
   const botName = truncate(params.botName, MAX_BOT_NAME_RUNES)
