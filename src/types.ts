@@ -128,6 +128,13 @@ export function isGroupReplyMode(value: unknown): value is GroupReplyMode {
   return value === 'in-place' || value === 'owner-dm'
 }
 
+/** Global reading preference, independent of the route and group delivery style. */
+export type CardReadingMode = 'smart' | 'compact' | 'expanded'
+
+export function isCardReadingMode(value: unknown): value is CardReadingMode {
+  return value === 'smart' || value === 'compact' || value === 'expanded'
+}
+
 export type ConnectionState =
   | 'unconfigured'
   | 'offline'
@@ -149,6 +156,7 @@ export interface BridgeSettings {
   /** Owner may trigger `/<BotName>` in allowed groups without @bot (needs scope `im:message.group_msg`). */
   allowGroupPrefixWithoutMention: boolean
   groupReplyMode: GroupReplyMode
+  cardReadingMode: CardReadingMode
   /** Earlier group messages attached to each group request (0 = off, max 100). */
   groupRecentContextMessages: number
   /** Per-group overrides, one `oc_xxx = 20` per line. */
@@ -693,6 +701,7 @@ export interface BridgeSnapshot {
   requestTimeoutSec: number
   allowGroupPrefixWithoutMention: boolean
   groupReplyMode: GroupReplyMode
+  cardReadingMode: CardReadingMode
   groupRecentContextMessages: number
   groupRecentContextOverrides: string
   contextImages: number

@@ -24,6 +24,7 @@ export type SettingsPatch = Partial<
     | 'requestTimeoutSec'
     | 'allowGroupPrefixWithoutMention'
     | 'groupReplyMode'
+    | 'cardReadingMode'
     | 'groupRecentContextMessages'
     | 'groupRecentContextOverrides'
     | 'contextImages'
@@ -63,6 +64,7 @@ declare module 'orca' {
     'bridge.disconnect': { output: { ok: true } }
     /**
      * Updates basic bridge settings from the sidebar panel.
+     * `cardReadingMode` must be `smart`, `compact` or `expanded`,
      * `requestTimeoutSec` must be an integer in 5..3600, `groupReplyMode` one of `in-place` | `owner-dm`,
      * `allowGroupPrefixWithoutMention` a boolean, `groupRecentContextMessages` an integer in 0..100,
      * `groupRecentContextOverrides` lines of `oc_xxx = <0-100>`, `contextImages` an integer in 0..20;

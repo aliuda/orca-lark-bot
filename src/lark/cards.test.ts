@@ -15,6 +15,7 @@ import {
   FOLD_LIMITS,
   jsonByteLength,
   MAX_CARD_BYTES,
+  READING_POLICIES,
   SUMMARY_MAX_RUNES,
   type CardStage
 } from './cards'
@@ -173,10 +174,10 @@ test('summary templates read like the design: [状态] Bot：<摘要>', () => {
 })
 
 test('full stage cards: conclusion-first title, meta subtitle, one Bot text_tag, status-only templates, request id folded', () => {
-  const expected: Record<CardStage, { template: string; title: string; subtitle: RegExp }> = {
-    received: { template: 'wathet', title: '已收到 · 修复登录页 404', subtitle: /等待开工/ },
-    processing: { template: 'blue', title: '处理中 · 修复登录页 404', subtitle: /^已用 3 分 12 秒 · 分析$/ },
-    completed: { template: 'green', title: '已完成 · 修复登录页 404', subtitle: /^用时 3 分 12 秒$/ },
+  const expected: Record<CardStage, { template: string; title: string; subtitle?: RegExp }> = {
+    received: { template: 'wathet', title: '已收到 · 修复登录页 404' },
+    processing: { template: 'blue', title: '处理中 · 修复登录页 404', subtitle: /^已用 3 分 12 秒$/ },
+    completed: { template: 'green', title: '已完成 · 修复登录页 404' },
     failed: { template: 'red', title: '失败 · 修复登录页 404', subtitle: /用时 3 分 12 秒/ },
     timeout: { template: 'yellow', title: '还没等到回复 · 修复登录页 404', subtitle: /^已等 3 分 12 秒 · 原来那轮可能仍在跑$/ }
   }
@@ -195,7 +196,11 @@ test('full stage cards: conclusion-first title, meta subtitle, one Bot text_tag,
     const h = header(card)
     assert.equal(h.template, expected[stage].template, stage)
     assert.equal((h.title as Node).content, expected[stage].title, stage)
-    assert.match(String((h.subtitle as Node).content), expected[stage].subtitle, stage)
+    const subtitle = expected[stage].subtitle
+    if (subtitle) assert.match(String((h.subtitle as Node).content), subtitle, stage)
+    else assert.equal(h.subtitle, undefined)
+    if (stage === 'completed') assert.match(JSON.stringify(panels(card)), /用时 3 分 12 秒/)
+    if (stage === 'processing') assert.equal(JSON.stringify(card).split('分析').length, 2)
     assert.deepEqual(h.text_tag_list, [{ tag: 'text_tag', text: { tag: 'plain_text', content: 'Rotta' }, color: 'violet' }])
     // No noisy grey footer on the first screen: request id lives in the collapsed 运行详情 panel.
     assert.equal(firstScreen(card).includes('req_7c1'), false, `${stage}: request id off the first screen`)
@@ -211,7 +216,8 @@ test('full stage cards: conclusion-first title, meta subtitle, one Bot text_tag,
 test('notify cards use the neutral default template (not indigo) and keep the notify id off the first screen', () => {
   const card = buildNotifyCard({ botName: 'Rotta', notifyId: 'ntf_42', text: '部署完成。详情见下', botColor: 'violet' })
   assert.equal(header(card).template, 'default')
-  assert.equal(((header(card).title as Node).content), '部署完成')
+  assert.equal(((header(card).title as Node).content), '消息')
+  assert.equal(header(card).subtitle, undefined)
   assert.deepEqual((header(card).text_tag_list as Node[])[0].color, 'violet')
   assert.equal(firstScreen(card).includes('ntf_42'), false)
   assert.match(JSON.stringify(panels(card)), /ntf_42/)
@@ -263,21 +269,22 @@ test('long bodies show only the lead paragraph first and fold the rest; the lead
   const long = `${paragraph}\n\n${'背景说明。'.repeat(200)}`
   const card = buildStageCard({ stage: 'completed', botName: 'Rotta', requestId: 'r', promptPreview: 'p', finalAnswer: long })
   assert.equal(firstScreen(card), paragraph)
-  const full = panels(card).find((p) => panelTitle(p).includes('展开全文'))
+  const full = panels(card).find((p) => panelTitle(p).includes('更多细节'))
   assert.ok(full)
   assert.equal(full.expanded, false)
-  assert.match(panelTitle(full), /展开全文（约 1,0\d\d 字）/)
+  assert.equal(panels(card).length, 1)
+  assert.match(JSON.stringify(full.elements), /Request:/)
   assert.match(JSON.stringify(full.elements), /背景说明/)
 
-  // > 12 lines folds even when short; a fenced block with blank lines inside is never split.
-  const fenced = `看这段：\n\`\`\`ts\nconst a = 1\n\nconst b = 2\n${'x()\n'.repeat(4)}\`\`\`\n${'行\n'.repeat(10)}`
+  // > 20 lines folds even when short; a fenced block with blank lines inside is never split.
+  const fenced = `看这段：\n\`\`\`ts\nconst a = 1\n\nconst b = 2\n${'x()\n'.repeat(4)}\`\`\`\n${'行\n'.repeat(20)}`
   const fencedCard = buildStageCard({ stage: 'completed', botName: 'B', requestId: 'r', promptPreview: 'p', finalAnswer: fenced })
   for (const e of body(fencedCard).filter((el) => el.tag === 'markdown')) {
     const fences = (String(e.content).match(/```/g) ?? []).length
     assert.equal(fences % 2, 0, `balanced fences on the first screen: ${String(e.content)}`)
   }
 
-  // A lead paragraph whose code block straddles the 300-rune lead cap: only the prose stays.
+  // A lead paragraph whose code block exceeds the 10-line lead cap: only the prose stays.
   const prose = '说明'.repeat(120) // 240 runes
   const straddle = `${prose}\n\`\`\`\n${'console.log(1)\n'.repeat(10)}\`\`\`\n\n${'尾'.repeat(700)}`
   const straddleCard = buildStageCard({ stage: 'completed', botName: 'B', requestId: 'r', promptPreview: 'p', finalAnswer: straddle })
@@ -285,15 +292,15 @@ test('long bodies show only the lead paragraph first and fold the rest; the lead
   assert.ok(runes(firstScreen(straddleCard)) <= FOLD_LIMITS.leadRunes)
   assert.match(JSON.stringify(panels(straddleCard)[0].elements), /console\.log/)
 
-  // A long single paragraph is cut at a sentence end within 300 runes.
-  const sentences = '这是一句话。'.repeat(150)
+  // A long single paragraph is cut at a sentence end within 500 runes.
+  const sentences = '这是一句话。'.repeat(200)
   const cut = firstScreen(buildStageCard({ stage: 'completed', botName: 'B', requestId: 'r', promptPreview: 'p', finalAnswer: sentences }))
   assert.ok(runes(cut) <= FOLD_LIMITS.leadRunes && cut.endsWith('。'))
 
   // Short answers are untouched.
   const short = buildStageCard({ stage: 'completed', botName: 'B', requestId: 'r', promptPreview: 'p', finalAnswer: '好的' })
   assert.equal(firstScreen(short), '好的')
-  assert.equal(panels(short).some((p) => panelTitle(p).includes('展开全文')), false)
+  assert.equal(panels(short).some((p) => panelTitle(p).includes('更多细节')), false)
 })
 
 test('a code block longer than 15 lines never sits on the first screen', () => {
@@ -303,6 +310,142 @@ test('a code block longer than 15 lines never sits on the first screen', () => {
   assert.match(JSON.stringify(panels(card)[0].elements), /\+ line/)
   const notify = buildNotifyCard({ botName: 'B', notifyId: 'n', text: answer, compact: true })
   assert.equal(firstScreen(notify).includes('+ line'), false)
+})
+
+function notify(text: string, mode: keyof typeof READING_POLICIES = 'smart', compact = false): Card {
+  return buildNotifyCard({ botName: 'Bot', notifyId: 'ntf_hidden', text, reading: READING_POLICIES[mode], compact })
+}
+
+function tailOf(card: Card): string {
+  const tail = panels(card).find((p) => panelTitle(p).includes('更多细节'))
+  return tail ? String((tail.elements as Node[])[0].content) : ''
+}
+
+const COMPARISON = '| 方案 | 耗时 |\r\n| :--- | ---: |\r\n| A\\|B | `a|b` |\r\n| C | 3s |'
+
+test('smart and compact use exact code point and nonblank line budgets independently of delivery style', () => {
+  for (const [mode, runes, lines, leadRunes, leadLines] of [
+    ['smart', 1000, 20, 500, 10], ['compact', 600, 12, 300, 6]
+  ] as const) {
+    const lead = '😀。'.repeat(leadRunes / 2)
+    const exact = lead + '结。'.repeat((runes - leadRunes) / 2)
+    assert.equal(firstScreen(notify(exact, mode)), exact)
+    assert.equal(tailOf(notify(exact, mode)), '')
+    const over = notify(exact + '字', mode)
+    assert.equal(firstScreen(over), lead)
+    assert.equal(firstScreen(over) + tailOf(over), exact + '字')
+    assert.equal(panels(over).length, 1)
+    assert.equal(header(over).template, 'default')
+    const byLine = Array.from({ length: lines + 1 }, (_, i) => '行' + i)
+    const atLimit = byLine.slice(0, lines).join('\r\n\r\n')
+    assert.equal(firstScreen(notify(atLimit, mode)), atLimit)
+    const extra = notify(byLine.join('\r\n\r\n'), mode)
+    assert.equal(firstScreen(extra), byLine.slice(0, leadLines).join('\r\n\r\n'))
+    assert.equal(tailOf(extra), byLine.slice(leadLines).join('\r\n\r\n'))
+    const inline = notify(exact + '字', mode, true)
+    assert.equal(inline.header, undefined)
+    assert.ok(firstScreen(inline).endsWith(lead))
+    assert.equal(panels(inline).length, 1)
+  }
+  const long = '正文。\n\n'.repeat(500).trimEnd()
+  const expanded = notify(long, 'expanded')
+  assert.equal(firstScreen(expanded), long)
+  assert.equal(tailOf(expanded), '')
+  assert.equal(panels(expanded).length, 1)
+  assert.ok(panelTitle(panels(expanded)[0]).includes('运行详情'))
+  assert.equal(panels(notify(long, 'expanded', true)).length, 0)
+})
+
+test('table pagination, heading and opening comparisons survive folding and stay in order', () => {
+  const big = '方案 | 值\n--- | ---\n' + 'A | 42\n'.repeat(50).trimEnd()
+  for (const mode of ['compact', 'smart'] as const) {
+    const lead = '结'.repeat(290) + '。\r\n\r\n## 比较\r\n' + COMPARISON
+    const long = notify(lead + '\r\n\r\n' + '细节'.repeat(500), mode)
+    assert.equal(firstScreen(long), lead)
+    assert.equal(tailOf(long), '细节'.repeat(500))
+    assert.equal(firstScreen(notify(big + '\n\n' + '细节'.repeat(500), mode)), big)
+    assert.ok(firstScreen(notify(big, mode, true)).endsWith('\n' + big))
+    const unrelated = '先说明。\n\n' + '中间证据。'.repeat(210) + '\n\n' + COMPARISON
+    const ordered = notify(unrelated, mode)
+    assert.equal(firstScreen(ordered), '先说明。')
+    assert.ok(tailOf(ordered).endsWith(COMPARISON))
+    assert.equal(summaryOf(notify(big + '\n\n建议选 A。', mode)), 'Bot：建议选 A')
+  }
+  const paged = big + '\n\n' + '行\n'.repeat(14).trimEnd()
+  assert.equal(firstScreen(notify(paged)), paged)
+  assert.equal(firstScreen(notify(paged + '\n行')), big)
+  const trivial = '结'.repeat(995) + '。\n\n完毕。'
+  assert.equal(firstScreen(notify(trivial)), trivial)
+  const tableOnly = notify('A | B\n--- | ---\n' + '1 | 2\n'.repeat(150))
+  assert.equal(summaryOf(tableOnly), 'Bot：新消息')
+  assert.equal(summaryOf(notify(COMPARISON)), 'Bot：新消息')
+})
+
+test('a fifth real table starts another Markdown element, never counting code or escaped pipes', () => {
+  const code = '~~~md\n' + COMPARISON + '\n~~~'
+  const prefix = code + '\n\n' + 'A\\|B and `a|b`\n---|---\n\n'
+  const tables = Array.from({ length: 5 }, (_, i) => COMPARISON.replace('方案', '表' + i))
+  const text = prefix + tables.join('\n\n')
+  const visible = body(notify(text, 'expanded')).filter((e) => e.tag === 'markdown')
+  assert.deepEqual(visible.map((e) => e.content), [prefix + tables.slice(0, 4).join('\n\n'), tables[4]])
+  const folded = notify('结论\n\n' + '中'.repeat(1001) + '\n\n' + text)
+  const children = panels(folded)[0].elements as Node[]
+  assert.equal(children[1].content, tables[4])
+  assert.match(String(children[2].content), /^<font color="grey">Bot:/)
+  const quote = describeMessageContent('interactive', JSON.stringify(folded))
+  assert.ok(quote.includes('表4') && !quote.includes('ntf_hidden'))
+  const crowded = notify('a|b\n-|-\n\n'.repeat(1150), 'expanded')
+  assert.ok(nodes(crowded).filter(({ node }) => node.tag).length <= 200)
+  assert.ok(jsonByteLength(crowded) <= MAX_CARD_BYTES)
+  assert.ok(firstScreen(crowded).endsWith('…'))
+})
+
+test('indivisible code, inline markup, nested continuations and headings retain original offsets', () => {
+  const code = '~~~~js\r\n' + 'line\r\n'.repeat(16) + '~~~~'
+  const only = notify(code)
+  assert.equal(firstScreen(only), '代码示例 · 16 行')
+  assert.equal(panels(only).length, 1)
+  assert.equal(tailOf(only), code)
+  assert.equal(firstScreen(notify(code, 'expanded')), code)
+  const exact = '```\n' + 'a\n'.repeat(15) + '```'
+  assert.equal(firstScreen(notify(exact)), exact)
+  const start = '结'.repeat(480)
+  const list = '## 步骤\r\n\r\n- 父项\r\n  - 子项\r\n\r\n    继续说明与 `x|y`\r\n- 下一项'
+  const nested = notify(start + '\r\n\r\n' + list + '\r\n\r\n' + '证据。'.repeat(210))
+  assert.equal(firstScreen(nested), start)
+  assert.ok(tailOf(nested).startsWith(list))
+  const marked = '**看。这里** [正文。](https://example.invalid/a?b=2) `行。内` \\*转义\\*'
+  const grouped = notify(marked + '\n\n' + '尾'.repeat(1000))
+  assert.equal(firstScreen(grouped), marked)
+  assert.equal(tailOf(grouped), '尾'.repeat(1000))
+})
+
+test('only canonical standalone numeric bullets become stretch columns, quoted in source order', () => {
+  const pair = '- **通过率** 98%\n- **耗时** 32s'
+  const triple = pair + '\n- **内存** 2.5 GB'
+  for (const group of [pair, triple]) {
+    const card = notify('结论。\n\n' + group + '\n\n依据。')
+    const columns = body(card)[1]
+    assert.equal(columns.tag, 'column_set')
+    assert.equal(columns.flex_mode, 'stretch')
+    const items = group.split('\n').map((s) => s.slice(2))
+    assert.deepEqual((columns.columns as Node[]).map((c) => c.elements), items.map((content) => [{ tag: 'markdown', content }]))
+    const quoted = describeMessageContent('interactive', JSON.stringify(card))
+    assert.ok(quoted.includes(['结论。', ...items, '依据。'].join('\n')))
+    assert.equal(quoted.includes('ntf_hidden'), false)
+  }
+  for (const text of [
+    pair.split('\n')[0], pair + '\n' + pair, pair + '\n- 还有一项', pair + '\n  - 子项',
+    '  ' + pair, '说明\n' + pair, pair + '\n没有空行', '耗时 32s，通过率 98%', '```\n' + pair + '\n```',
+    '> ' + pair.replace('\n', '\n> '), pair.replace('98%', '版本 98'), pair.replace('耗时', '长'.repeat(15)),
+    pair.replace('32s', '12345678901234567890s'), '- **数字** 3\n- **说明** 还有 4 人'
+  ]) {
+    assert.equal(firstScreen(notify(text)), text)
+    assert.equal(body(notify(text)).some((e) => e.tag === 'column_set'), false)
+  }
+  const crowded = ('结论\n\n' + pair + '\n\n').repeat(55).trimEnd()
+  assert.equal(firstScreen(notify(crowded, 'expanded')), crowded)
+  assert.ok(jsonByteLength(notify(crowded, 'expanded')) <= MAX_CARD_BYTES)
 })
 
 test('progress cards show the latest 3 steps (≤ 80 runes each) and fold older ones; long quoted requests fold', () => {
@@ -352,21 +495,46 @@ test('oversized inputs stay within 28 KB on every builder, folded or not', () =>
   for (const card of cards) assert.ok(jsonByteLength(card) <= MAX_CARD_BYTES, `${jsonByteLength(card)} bytes`)
 })
 
-test('decision card: Bot tag, headline title, folded long context, form never inside a collapsible_panel', () => {
+test('field and byte limits retreat before a table, reclose code, and disable expensive columns first', () => {
+  const lead = '界😀'.repeat(2000)
+  const table = '| 项 | 结果 |\n| --- | --- |\n' + '|文字值|文字值|\n'.repeat(780)
+  const input = lead + '\n\n' + table
+  assert.ok(runes(input) <= 12000 && jsonByteLength(input) > MAX_CARD_BYTES)
+  const clipped = notify(input, 'expanded')
+  assert.equal(firstScreen(clipped), lead + '\n\n…')
+  assert.ok(jsonByteLength(clipped) <= MAX_CARD_BYTES)
+  const code = '~~~~ts\n' + '界😀\n'.repeat(3700) + '~~~~'
+  const codeCard = notify(code, 'expanded')
+  assert.ok(jsonByteLength(codeCard) <= MAX_CARD_BYTES)
+  assert.match(firstScreen(codeCard), /^~~~~ts\n(?:界😀\n)+~~~~\n…$/)
+  const hugeTable = notify('| A | B |\n| --- | --- |\n' + '| 😀 | 甲 |\n'.repeat(2000))
+  assert.match(firstScreen(hugeTable), /已省略/)
+  assert.ok(!firstScreen(hugeTable).includes('|'))
+  const metrics = '\n\n- **A** 1\n- **B** 2'
+  const base = jsonByteLength(notify('结论。' + metrics.replaceAll('- ', ': '), 'expanded'))
+  const withMetrics = '结论。' + '😀'.repeat(Math.floor((MAX_CARD_BYTES - base - 80) / 4)) + metrics
+  const pressured = notify(withMetrics, 'expanded')
+  assert.equal(firstScreen(pressured), withMetrics)
+  assert.ok(jsonByteLength(pressured) <= MAX_CARD_BYTES)
+})
+
+test('decision card: Bot tag, decision title, folded long context, form never inside a collapsible_panel', () => {
   const card = buildQuestionCard({ record: question(), botName: 'Rotta', botColor: 'violet' })
-  assert.equal(((header(card).title as Node).content), '需要你决定：上线窗口选哪个')
+  assert.equal(((header(card).title as Node).content), '需要你决定')
   assert.match(String((header(card).subtitle as Node).content), /2 个选项/)
   assert.deepEqual((header(card).text_tag_list as Node[])[0], { tag: 'text_tag', text: { tag: 'plain_text', content: 'Rotta' }, color: 'violet' })
   assert.equal(header(card).template, 'orange')
   // The question id only travels in callback values, never in visible text (no grey footer).
   assert.equal(firstScreen(card).includes('q_1') || JSON.stringify(card.header).includes('q_1'), false)
 
-  const context = '上线窗口选哪个？\n今晚流量低\n但值班只有一人\n明早全员但流量高\n下周一与版本窗口对齐'
+  const context = '上线窗口选哪个？\n今晚流量低\n但值班只有一人\n明早全员但流量高\n下周一与版本窗口对齐\n5\n6\n7\n8'
   const long = buildQuestionCard({ record: question({ question: context, multi: true }), botName: 'Rotta' })
-  const panel = panels(long).find((p) => panelTitle(p).includes('完整问题与背景'))
+  const panel = panels(long).find((p) => panelTitle(p).includes('背景'))
   assert.ok(panel)
-  // First screen: the first 3 question lines only; the full context sits in the folded panel.
-  assert.equal(String(body(long)[0].content), '上线窗口选哪个？\n今晚流量低\n但值班只有一人')
+  // Only the trailing context goes below the form.
+  assert.ok(body(long).indexOf(panel) > body(long).findIndex((e) => e.tag === 'form'))
+  assert.equal(JSON.stringify(panel).includes('上线窗口选哪个'), false)
+  assert.equal(String(body(long)[0].content), '上线窗口选哪个？\n今晚流量低\n但值班只有一人\n明早全员但流量高')
   assert.match(JSON.stringify(panel.elements), /下周一与版本窗口对齐/)
   for (const { node, ancestors } of nodes(long)) {
     if (node.tag === 'form') {
@@ -412,7 +580,7 @@ test('item card: Bot + status tags (≤ 3), question on top, medium primary acti
     title: '迁移计费表到新库',
     status: 'needs_you',
     doneMeans: '新旧库对账 0 差异',
-    description: '把 billing_v1 迁到 pg-17，保留历史账单。'.repeat(4),
+    description: '计划分步迁移。\n\n' + '把 billing_v1 迁到 pg-17，保留历史账单。'.repeat(9),
     question: '周末能停写 30 分钟吗？',
     links: Array.from({ length: 5 }, (_, i) => ({ label: `链接${i}`, url: `https://x.y/${i}` }))
   }
@@ -421,7 +589,8 @@ test('item card: Bot + status tags (≤ 3), question on top, medium primary acti
   assert.ok(tags.length <= 3)
   assert.deepEqual(tags.map((t) => [(t.text as Node).content, t.color]), [['Rotta', 'violet'], ['需要你', 'orange']])
   assert.equal(((header(card).subtitle as Node).content), '完成标准：新旧库对账 0 差异')
-  assert.match(String(body(card)[0].content), /等你回答.*周末能停写/)
+  assert.match(firstScreen(card), /等你回答.*\n周末能停写/)
+  assert.ok(firstScreen(card).includes('计划分步迁移。'))
   const screen = firstScreen(card)
   assert.ok(screen.includes('链接2') && !screen.includes('链接3'))
   assert.equal(screen.includes('billing_v1'), false)
@@ -437,6 +606,127 @@ test('item card: Bot + status tags (≤ 3), question on top, medium primary acti
   assert.equal(summaryOf(card), '[需要你] 迁移计费表到新库 · Rotta')
   // No bottom grey footer repeating the Bot name.
   assert.equal(screen.includes('事项卡 ·'), false)
+})
+
+test('ask keeps a single question and recommendation, followed by controls, jump and only the background', () => {
+  const ask = (text: string, mode: keyof typeof READING_POLICIES = 'smart') =>
+    buildQuestionCard({
+      record: question({ question: text, multi: true, recommendedIndex: 1 }),
+      botName: 'Bot', source: SOURCE, reading: READING_POLICIES[mode]
+    })
+  const exact = '问。'.repeat(225)
+  for (const mode of ['smart', 'compact'] as const) {
+    assert.equal(panels(ask(exact, mode)).length, 0)
+    assert.equal(panels(ask('问\n'.repeat(8).trimEnd(), mode)).length, 0)
+    const over = ask(exact + '字', mode)
+    assert.equal(firstScreen(over), '问。'.repeat(125))
+    assert.equal((panels(over)[0].elements as Node[])[0].content, '问。'.repeat(100) + '字')
+    const lead = '建议明天吗？' + '详'.repeat(230) + '\r\n\r\n' + COMPARISON
+    const card = ask(lead + '\r\n\r\n' + '背景说明。'.repeat(80), mode)
+    assert.equal(firstScreen(card), lead)
+    assert.deepEqual(body(card).map((e) => e.tag), ['div', 'markdown', 'form', 'button', 'collapsible_panel'])
+    assert.match(JSON.stringify(body(card)[0]), /私密回复/)
+    assert.match(JSON.stringify(body(card)[3]), /回到来源群聊/)
+    assert.equal(JSON.stringify(card.body).split('建议明天吗').length, 2)
+    assert.equal(JSON.stringify(card.body).split('明早').length, 2)
+    assert.match(JSON.stringify(card.body), /明早（推荐）/)
+    assert.equal((panels(card)[0].elements as Node[])[0].content, '背景说明。'.repeat(80))
+  }
+  const expanded = ask('问题？\n\n' + '背景。'.repeat(180), 'expanded')
+  assert.equal(panels(expanded).length, 0)
+  assert.equal(body(expanded).at(-1)?.content, '背景。'.repeat(180))
+  const explained = buildQuestionCard({
+    botName: 'Bot',
+    record: question({ recommendedIndex: 1, options: [{ label: '甲', detail: '较快' }, { label: '乙' }] })
+  })
+  assert.equal(firstScreen(explained), '上线窗口选哪个？\n- **甲**：较快')
+})
+
+test('the choice payload, form and receipt state stay independent of how the background is displayed', () => {
+  const choice = { at: 0, indexes: [1], labels: ['明早'] }
+  for (const reading of Object.values(READING_POLICIES)) {
+    const base = { question: '何时上线？\n\n' + '依据。'.repeat(180), recommendedIndex: 0 }
+    for (const submitting of [false, true]) {
+      const answered = submitting ? { ...choice, stage: 'submitting' as const } : undefined
+      const build = (multi: boolean) => buildQuestionCard({
+        botName: 'Bot', reading, record: question({ ...base, answered, multi })
+      })
+      const buttons = buttonsOf(build(false))
+      assert.deepEqual(buttons.map((b) => b.behaviors), [0, 1].map((i) => [
+        { type: 'callback', value: { lbb: 1, kind: 'ask', q: 'q_1', i } }
+      ]))
+      assert.deepEqual(buttons.map((b) => b.disabled), submitting ? [true, true] : [undefined, undefined])
+      assert.equal(buttons[submitting ? 1 : 0].type, 'primary_filled')
+      const multi = build(true)
+      const form = body(multi).find((e) => e.tag === 'form')!
+      assert.equal(form.name, 'lbb_ask_form')
+      const children = form.elements as Node[]
+      assert.deepEqual(children.map((child) => child.name), ['lbb_opt_0', 'lbb_opt_1', 'lbb_ask_submit'])
+      assert.deepEqual(children.slice(0, 2).map((c) => c.checked), [false, submitting])
+      assert.ok(children.every((c) => c.disabled === (submitting || undefined)))
+      assert.equal(children[2].form_action_type, 'submit')
+      assert.equal(children[2].behaviors, undefined)
+      assert.equal(JSON.stringify(panels(multi)).includes('lbb_'), false)
+    }
+    for (const [stage, template] of [
+      ['dispatched', 'wathet'], ['handled', 'green'], ['failed', 'red'], ['timeout', 'yellow'], [undefined, 'green']
+    ] as const) {
+      const card = buildQuestionCard({
+        botName: 'Bot', reading, record: question({ ...base, answered: { ...choice, stage } })
+      })
+      assert.equal(header(card).template, template)
+      assert.equal(buttonsOf(card).length, 0)
+      const json = JSON.stringify(card)
+      assert.equal(json.split('明早').length, 2)
+      assert.equal(json.match(/\d\d-\d\d \d\d:\d\d/g)?.length, 1)
+      if (stage === 'failed') assert.match(firstScreen(card), /⚠️/)
+      if (stage === 'timeout') assert.match(firstScreen(card), /还没等到/)
+    }
+  }
+})
+
+test('item fields preserve blocks, show the first description block, and keep all actions and confirmations', () => {
+  const item = (description: string, mode: keyof typeof READING_POLICIES = 'smart') =>
+    buildItemCard({
+      botName: 'Bot', reading: READING_POLICIES[mode],
+      spec: { title: '测试', status: 'needs_you', question: COMPARISON, doneMeans: '- 通过\n  - 测试', description }
+    })
+  const exact = '介绍\n\n' + '字'.repeat(236)
+  assert.equal(panels(item(exact)).length, 0)
+  assert.equal(panels(item('介绍\n\n' + '字\n'.repeat(7))).length, 0)
+  for (const description of [exact + '😀', '介绍\n\n' + '字\n'.repeat(8)]) {
+    const card = item(description)
+    assert.ok(body(card).some((e) => e.content === COMPARISON))
+    assert.ok(body(card).some((e) => e.content === '- 通过\n  - 测试'))
+    assert.ok(firstScreen(card).endsWith('介绍'))
+    assert.equal(body(card).at(-1)?.tag, 'collapsible_panel')
+    assert.equal((panels(card)[0].elements as Node[])[0].content, description.slice(4).trimEnd())
+    assert.ok(!JSON.stringify(card.body).includes('grey\\">介绍'))
+    const expanded = item(description, 'expanded')
+    assert.equal(panels(expanded).length, 0)
+    assert.equal(body(expanded).at(-1)?.content, description.slice(4).trimEnd())
+  }
+  for (const status of ['planned', 'needs_you', 'waiting', 'in_progress', 'done', 'canceled'] as const) {
+    const spec = { title: '测试', status }
+    const sparse = buildItemCard({ spec, botName: 'Bot' })
+    assert.equal(body(sparse)[0].tag, 'column_set')
+    const actions = ['done', 'canceled'].includes(status) ? ['reopen'] : ['done', 'snooze', 'cancel']
+    const buttons = buttonsOf(sparse)
+    assert.deepEqual(buttons.map((b) => b.behaviors), actions.map((action) => [
+      { type: 'callback', value: { lbb: 1, kind: 'item', action } }
+    ]))
+    if (actions.length === 3) assert.match(JSON.stringify(buttons[2].confirm), /取消这个事项/)
+    for (const stage of ['submitting', 'dispatched', undefined] as const) {
+      const pending = buildItemCard({ spec, botName: 'Bot', pendingAction: { action: 'done', stage, at: 0 } })
+      assert.deepEqual(buttonsOf(pending), buttons)
+      assert.match(firstScreen(pending), stage === 'submitting' ? /正在提交/ : /已交给/)
+    }
+    for (const kind of ['dispatch_failed', 'failed', 'timeout'] as const) {
+      const failed = buildItemCard({ spec, botName: 'Bot', actionIssue: { kind, at: 0 } })
+      assert.deepEqual(buttonsOf(failed), buttons)
+      assert.match(firstScreen(failed), /⚠️/)
+    }
+  }
 })
 
 test('quoted cards: extractCardText skips buttons, grey footers and config, and renders inline Bot tags', () => {
@@ -509,6 +799,7 @@ const SETTINGS: BridgeSettings = {
   requestTimeoutSec: 600,
   autoConnect: false,
   allowGroupPrefixWithoutMention: false,
+  cardReadingMode: 'smart',
   groupReplyMode: 'in-place',
   groupRecentContextMessages: 40,
   groupRecentContextOverrides: '',
@@ -800,45 +1091,41 @@ test('R1-3: summaries fall back to a constant label, never to a raw URL / open_i
 })
 
 test('R1-4: folding tracks fence length, never splits a link, folds intact without a safe break, and closes a truncated fence', () => {
-  const rest = '后续说明。'.repeat(150)
+  const rest = '后续说明。'.repeat(220)
   // A 4-backtick fence: an inner ``` and a blank line do not end it.
   const longFence = `示例：\n\`\`\`\`md\n\`\`\`\n\nstill code\n\`\`\`\`\n\n${rest}`
   const fenced = firstScreen(buildStageCard({ stage: 'completed', botName: 'B', requestId: 'r', promptPreview: 'p', finalAnswer: longFence }))
   assert.ok(fenced.includes('still code') && fenced.endsWith('````'), fenced)
 
-  // A link straddling the 300-rune cap moves the cut before the link.
-  const prose = '字'.repeat(290)
+  // A paragraph with inline syntax stays together, even when it exceeds the soft target.
   const link = '[很长的链接标签](https://example.com/very/long/path)'
-  const linked = buildStageCard({ stage: 'completed', botName: 'B', requestId: 'r', promptPreview: 'p', finalAnswer: `${prose}${link}${'尾'.repeat(400)}` })
-  assert.equal(firstScreen(linked), `${prose}…`)
-  assert.match(JSON.stringify(panels(linked)[0].elements), /\[很长的链接标签\]\(https:\/\/example\.com\/very\/long\/path\)/)
-
-  // No safe break inside the cap: nothing on the first screen, the whole text folds intact.
-  const unbreakable = `[${'标'.repeat(400)}](https://x.y)${'尾'.repeat(400)}`
+  const unbreakable = '字'.repeat(490) + link + '尾'.repeat(510)
   const intact = buildStageCard({ stage: 'completed', botName: 'B', requestId: 'r', promptPreview: 'p', finalAnswer: unbreakable })
-  assert.equal(firstScreen(intact), '')
-  assert.equal((panels(intact)[0].elements as Node[])[0].content, unbreakable)
+  assert.equal(firstScreen(intact), unbreakable)
+  assert.ok(panelTitle(panels(intact)[0]).includes('运行详情'))
 
-  // fitCard cutting into a huge code block closes the fence and keeps the conclusion lead.
-  const huge = `结论：已修复。\n\n\`\`\`ts\n${'const x = "界界界界";\n'.repeat(3000)}\`\`\``
-  const fit = buildStageCard({ stage: 'completed', botName: 'B', requestId: 'r', promptPreview: 'p', finalAnswer: huge })
+  // Retreat to the complete conclusion, or close the fence if code is the only block.
+  const huge = `\`\`\`ts\n${'const x = "界界界界";\n'.repeat(3000)}\`\`\``
+  const fit = buildStageCard({ stage: 'completed', botName: 'B', requestId: 'r', promptPreview: 'p', finalAnswer: '结论：已修复。\n\n' + huge })
   assert.ok(jsonByteLength(fit) <= MAX_CARD_BYTES)
-  assert.equal(firstScreen(fit), '结论：已修复。')
-  const folded = String((panels(fit)[0].elements as Node[])[0].content)
-  assert.equal(folded.split('\n').filter((l) => l.startsWith('```')).length % 2, 0, 'fence closed after truncation')
-  assert.ok(folded.endsWith('\n```'))
+  assert.equal(firstScreen(fit), '结论：已修复。\n\n…')
+  const codeOnly = buildNotifyCard({ botName: 'B', notifyId: 'n', text: huge })
+  assert.ok(jsonByteLength(codeOnly) <= MAX_CARD_BYTES)
+  const folded = String((panels(codeOnly)[0].elements as Node[])[0].content)
+  assert.equal(folded.split('\n').filter((l) => l.startsWith('```')).length, 2)
+  assert.ok(folded.endsWith('\n```\n…'))
 
   // The decision-card context preview uses the same rules.
-  const code = buildQuestionCard({ record: question({ question: '先看代码：\n```\na\nb\nc\nd\n```' }), botName: 'B' })
+  const code = buildQuestionCard({ record: question({ question: '先看代码：\n```\na\nb\nc\nd\ne\nf\n```' }), botName: 'B' })
   assert.equal(String(body(code)[0].content), '先看代码：')
-  assert.match(JSON.stringify(panels(code)[0].elements), /```\\na\\nb\\nc\\nd\\n```/)
+  assert.match(JSON.stringify(panels(code)[0].elements), /```\\na\\nb\\nc\\nd\\ne\\nf\\n```/)
 })
 
 test('R1-5: quoting an item card keeps its description (inline and folded); only generated footers are dropped', () => {
   const inline = buildItemCard({ spec: { title: '迁移', status: 'in_progress', description: '保留历史账单' }, botName: 'Rotta' })
   assert.match(describeMessageContent('interactive', JSON.stringify(inline)), /保留历史账单/)
-  const longDescription = '把 billing_v1 迁到 pg-17，保留历史账单。'.repeat(4)
-  const folded = buildItemCard({ spec: { title: '迁移', status: 'in_progress', description: longDescription }, botName: 'Rotta' })
+  const longDescription = '背景摘要\n' + '把 billing_v1 迁到 pg-17，保留历史账单。'.repeat(9)
+  const folded = buildItemCard({ spec: { title: '迁移', status: 'in_progress', description: longDescription.replace('\n', '\n\n') }, botName: 'Rotta' })
   assert.ok(panels(folded).length > 0, 'description is folded')
   assert.ok(describeMessageContent('interactive', JSON.stringify(folded)).includes(longDescription))
 
@@ -853,9 +1140,9 @@ test('R1-5: quoting an item card keeps its description (inline and folded); only
     ]
   }
   assert.equal(describeMessageContent('interactive', JSON.stringify(legacy)), '[卡片]\n正文\n<font color="grey">该请求此前已等待超时，以下是稍后送达的结果</font>')
-  const long = buildStageCard({ stage: 'completed', botName: 'B', requestId: 'req_9', promptPreview: 'p', finalAnswer: `结论。\n\n${'细节'.repeat(400)}` })
+  const long = buildStageCard({ stage: 'completed', botName: 'B', requestId: 'req_9', promptPreview: 'p', finalAnswer: `结论。\n\n${'细节'.repeat(550)}` })
   const quoted = describeMessageContent('interactive', JSON.stringify(long))
-  assert.equal(quoted.includes('展开全文'), false, 'panel header chrome is skipped')
+  assert.equal(quoted.includes('更多细节'), false, 'panel header chrome is skipped')
   assert.ok(quoted.includes('细节细节'), 'folded content is kept')
 })
 
@@ -949,7 +1236,7 @@ test('R2-2: a write straddling the timer never lets two frames PATCH inside one 
 })
 
 test('R2-3: CRLF code blocks fold as one block, and "运行详情…" prose survives quoting', () => {
-  const crlf = `说明\r\n\`\`\`\r\na\r\n\r\nb\r\n\`\`\`\r\n\r\n${'后续说明。'.repeat(150)}`
+  const crlf = `说明\r\n\`\`\`\r\na\r\n\r\nb\r\n\`\`\`\r\n\r\n${'后续说明。'.repeat(220)}`
   const screen = firstScreen(buildStageCard({ stage: 'completed', botName: 'B', requestId: 'r', promptPreview: 'p', finalAnswer: crlf }))
   assert.ok(screen.includes('\r\nb\r\n```'), `the blank line inside the CRLF block does not split it: ${JSON.stringify(screen)}`)
 

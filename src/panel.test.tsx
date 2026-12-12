@@ -76,6 +76,7 @@ function makeSnapshot(overrides: Partial<BridgeSnapshot> = {}): BridgeSnapshot {
     allowedChatIds: ['oc_team_1'],
     requestTimeoutSec: 600,
     allowGroupPrefixWithoutMention: false,
+    cardReadingMode: 'smart',
     groupReplyMode: 'in-place',
     groupRecentContextMessages: 40,
     groupRecentContextOverrides: '',
@@ -266,6 +267,33 @@ test('shows the 600s default request timeout and saves a validated timeout via b
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
+  assert.deepEqual(view.refusals, [])
+})
+
+test('the global card reading Select saves only the mode and follows snapshots', async () => {
+  const patches: SettingsPatch[] = []
+  view = await mount(panel, { host: mockHost({ requests: {
+    'bridge.getSnapshot': () => makeSnapshot(),
+    'bridge.updateSettings': (patch) => {
+      patches.push(patch)
+      return makeSnapshot({ cardReadingMode: patch.cardReadingMode })
+    }
+  } }) })
+  await showTab(view, 'settings')
+  const select = { type: 'Select', label: '卡片阅读' }
+  assert.equal(view.valueOf(select), 'smart')
+  assert.deepEqual(view.find(select)?.props.options, [
+    { value: 'smart', label: '智能' },
+    { value: 'compact', label: '精简' },
+    { value: 'expanded', label: '正文展开' }
+  ])
+  await view.select(select, 'compact')
+  assert.deepEqual(patches, [{ cardReadingMode: 'compact' }])
+  assert.equal(view.valueOf(select), 'compact')
+  assert.equal(view.valueOf({ label: '群聊回复方式' }), 'in-place')
+  await view.post('bridge.snapshot', makeSnapshot({ cardReadingMode: 'expanded' }))
+  assert.equal(view.valueOf(select), 'expanded')
+  assert.equal(patches.length, 1)
   assert.deepEqual(view.refusals, [])
 })
 
@@ -1095,8 +1123,8 @@ test('tabbed layout: header actions, 概览 / 配置 / 请求 / 使用说明 wit
   await view.press({ text: /去「配置」填凭证/ })
   assert.equal(view.valueOf({ type: 'Tabs', label: 'Lark Bot' }), 'settings')
 
-  // Settings: three uniformly framed cards with summaries in their headers.
-  for (const id of ['card-credentials', 'card-owner', 'card-groups']) {
+  // Settings: uniformly framed cards with summaries in their headers.
+  for (const id of ['card-credentials', 'card-owner', 'card-reading', 'card-groups']) {
     const card = view.find({ testId: id })
     assert.ok(card, id)
     assert.equal(card.props.border, true)

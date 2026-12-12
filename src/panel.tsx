@@ -49,6 +49,7 @@ import {
   buildSetupChecklist
 } from './setup-guide'
 import {
+  isCardReadingMode,
   isGroupReplyMode,
   DEFAULT_CONTEXT_IMAGES,
   MAX_CONTEXT_IMAGES,
@@ -297,9 +298,9 @@ async function handleSaveRecentContext(): Promise<void> {
   })
 }
 
-/** Group trigger / reply-mode toggles apply immediately (no separate save button). */
-async function handleGroupSetting(patch: SettingsPatch, okText: string): Promise<void> {
-  await runAction('groupSetting', async () => {
+/** Single-setting controls apply immediately (no separate save button). */
+async function handleImmediateSetting(patch: SettingsPatch, okText: string): Promise<void> {
+  await runAction('immediateSetting', async () => {
     const snap = await plugin.request('bridge.updateSettings', patch)
     set(snapshotAtom, snap)
     set(noticeAtom, { tone: 'success', text: okText })
@@ -866,7 +867,7 @@ function renderGroupsCard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
         checked={snap.allowGroupPrefixWithoutMention}
         disabled={busy !== null}
         onChange={(checked) =>
-          void handleGroupSetting(
+          void handleImmediateSetting(
             { allowGroupPrefixWithoutMention: checked },
             checked ? '已开启：白名单群内 Owner 可直接发送 /<BotName> 触发。' : '已关闭：白名单群需 @机器人 触发。'
           )
@@ -882,7 +883,7 @@ function renderGroupsCard(snap: BridgeSnapshot, busy: string | null): OrcaNode {
         ]}
         onChange={(value) => {
           if (!isGroupReplyMode(value) || value === snap.groupReplyMode) return
-          void handleGroupSetting(
+          void handleImmediateSetting(
             { groupReplyMode: value },
             value === 'owner-dm' ? '群聊请求的进度与结果将私信给 Owner。' : '群聊请求将在群内回复。'
           )
@@ -1851,6 +1852,24 @@ function renderSettingsTab(snap: BridgeSnapshot, busy: string | null, oneClickOn
     <Stack gap="sm">
       {renderCredentialsCard(snap, busy, oneClickOnTop)}
       {renderOwnerCard(snap, busy)}
+      {sectionCard(
+        'card-reading',
+        sectionHeader('消息显示'),
+        <Select
+          label="卡片阅读"
+          value={snap.cardReadingMode}
+          disabled={busy !== null}
+          options={[
+            { value: 'smart', label: '智能' },
+            { value: 'compact', label: '精简' },
+            { value: 'expanded', label: '正文展开' }
+          ]}
+          onChange={(value) => {
+            if (!isCardReadingMode(value) || value === snap.cardReadingMode) return
+            void handleImmediateSetting({ cardReadingMode: value }, '已更新所有 Bot 的卡片阅读方式。')
+          }}
+        />
+      )}
       {renderGroupsCard(snap, busy)}
       {renderWatchCard(snap)}
     </Stack>

@@ -265,11 +265,14 @@ const ITEM_CARD_SCHEMA = {
 const SEND_IMAGE_DESCRIPTION =
   'Send a local image file (screenshot, chart, rendered artifact) into the Feishu conversation of `conversation_key`, at any time, like lark_bridge_notify: the paired Owner DM, an allowlisted group, or inside a thread for a thread conversation_key. Only .png / .jpg / .jpeg / .gif / .webp files up to 10 MB whose content matches the extension; paths in protected locations (.ssh, .aws, .git, .env, settings.json, /etc, keychains, credential stores) are refused. Without caption it posts one image message; with caption it posts one message with the caption text above the image. Returns { message_id, name, mime_type, bytes, width, height }.'
 
+const CARD_WRITING_GUIDE =
+  ' Lead with the answer or decision in one sentence. For comparable facts use a Markdown pipe table with a separator, 2–4 short columns and ideally ≤5 rows. Put evidence below. Use short bullets for narrative or long cells.'
+
 export const MCP_TOOLS = [
   {
     name: 'lark_bridge_report_progress',
     description:
-      'Report interim progress for `request_id`. DMs (and Owner-DM mode) update the progress card. In groups nothing is posted before you choose how to answer (the progress stays in the plugin panel); once a thread is open, progress goes to a card in that thread.',
+      'Report interim progress for `request_id` in one sentence (≤80 characters, no tables). DMs (and Owner-DM mode) update the progress card. In groups nothing is posted before you choose how to answer (the progress stays in the plugin panel); once a thread is open, progress goes to a card in that thread.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -283,7 +286,7 @@ export const MCP_TOOLS = [
   {
     name: 'lark_bridge_complete',
     description:
-      'Finish a Feishu request by delivering the final Markdown answer for `request_id`. In a group, `reply_mode` chooses where: "inline" (default) replies to the original message in the group, no thread; "thread" answers inside a thread under it, opening and binding one if needed (the result then carries the thread conversation_key and thread_link). Messages that already sit in a thread are answered in that thread. If the request already timed out, the answer is posted to the same conversation as a new message.',
+      'Finish a Feishu request by delivering the final Markdown answer for `request_id`. In a group, `reply_mode` chooses where: "inline" (default) replies to the original message in the group, no thread; "thread" answers inside a thread under it, opening and binding one if needed (the result then carries the thread conversation_key and thread_link). Messages that already sit in a thread are answered in that thread. If the request already timed out, the answer is posted to the same conversation as a new message.' + CARD_WRITING_GUIDE,
     inputSchema: {
       type: 'object',
       properties: {
@@ -314,7 +317,7 @@ export const MCP_TOOLS = [
   {
     name: 'lark_bridge_notify',
     description:
-      'Proactively send a new Markdown message to the Feishu conversation identified by `conversation_key`, at any time (no active request needed: after complete, timeout, or plugin restart). A thread conversation_key posts into that thread. Only the paired Owner DM and groups still in the allowlist are reachable.',
+      'Proactively send a new Markdown message to the Feishu conversation identified by `conversation_key`, at any time (no active request needed: after complete, timeout, or plugin restart). A thread conversation_key posts into that thread. Only the paired Owner DM and groups still in the allowlist are reachable.' + CARD_WRITING_GUIDE,
     inputSchema: {
       type: 'object',
       properties: {
@@ -330,7 +333,7 @@ export const MCP_TOOLS = [
   {
     name: 'lark_bridge_open_thread',
     description:
-      'Group requests only: open a Feishu thread under the original message, post `intro_markdown` there (with `item_card` first, when given, so it sits at the top) and bind the thread. Returns { conversation_key, thread_link, thread_id }: every later message in that thread maps to this conversation_key, and the paired Owner can reply there without @bot. Use it for work that needs follow-up (an Orca item). Calling it again for the same request returns the same thread (already_open).',
+      'Group requests only: open a Feishu thread under the original message, post `intro_markdown` there (with `item_card` first, when given, so it sits at the top) and bind the thread. Returns { conversation_key, thread_link, thread_id }: every later message in that thread maps to this conversation_key, and the paired Owner can reply there without @bot. Use it for work that needs follow-up (an Orca item). Calling it again for the same request returns the same thread (already_open).' + CARD_WRITING_GUIDE,
     inputSchema: {
       type: 'object',
       properties: {
@@ -344,7 +347,7 @@ export const MCP_TOOLS = [
   {
     name: 'lark_bridge_item_card',
     description:
-      'Create or update the item card of a thread opened with lark_bridge_open_thread: the first call posts it into the thread, later calls patch the same message in place. Its buttons (完成 / 暂缓 / 取消, or 重开 once done/canceled) come back as a webhook call in that thread with text "[按钮] 完成" etc. and action done | snooze | cancel | reopen; update the card after handling one.',
+      'Create or update the item card of a thread opened with lark_bridge_open_thread: the first call posts it into the thread, later calls patch the same message in place. Its buttons (完成 / 暂缓 / 取消, or 重开 once done/canceled) come back as a webhook call in that thread with text "[按钮] 完成" etc. and action done | snooze | cancel | reopen; update the card after handling one.' + CARD_WRITING_GUIDE,
     inputSchema: {
       type: 'object',
       properties: {
@@ -357,7 +360,7 @@ export const MCP_TOOLS = [
   {
     name: 'lark_bridge_ask',
     description:
-      'Post a decision card into the conversation of `conversation_key` (usually an item thread): one button per option with the recommended one highlighted, or checkboxes plus a submit button when multi is true. The paired Owner\'s answer comes back as a webhook call in that conversation with text "[按钮] 选择：<labels>", action "answer", question_id and option_labels; the card then shows who chose what and when and cannot be answered twice. The Owner may also just type an answer.',
+      'Post a decision card into the conversation of `conversation_key` (usually an item thread): one button per option with the recommended one highlighted, or checkboxes plus a submit button when multi is true. The paired Owner\'s answer comes back as a webhook call in that conversation with text "[按钮] 选择：<labels>", action "answer", question_id and option_labels; the card then shows who chose what and when and cannot be answered twice. The Owner may also just type an answer. Keep choices in options with a short trade-off in each detail. Use recommended_index for the recommendation.' + CARD_WRITING_GUIDE,
     inputSchema: {
       type: 'object',
       properties: {

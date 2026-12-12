@@ -6,6 +6,7 @@ import {
   writeBoundedValue,
   type KeyValueStorage
 } from './bounded-storage'
+import { clipMarkdown, trimBlankLines } from './lark/card-markdown'
 import { CARD_TEXT_LIMITS } from './lark/cards'
 import { truncateRunes } from './lark/message-content'
 import type {
@@ -97,6 +98,8 @@ function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
   const posted = record.status === 'posted'
   const preview = (text: string | undefined, limit: number): string | undefined =>
     text === undefined ? undefined : truncateRunes(text.trim(), limit)
+  const body = (text: string | undefined, postedLimit: number, pendingLimit: number) =>
+    posted || text === undefined ? preview(text, postedLimit) : clipMarkdown(trimBlankLines(text), pendingLimit)
   const progressHistory = !record.outcome && !posted
     ? (record.progressHistory ?? []).slice(-CARD_TEXT_LIMITS.progressEntries).map((entry) => ({
         at: entry.at,
@@ -109,8 +112,8 @@ function compactRequest(record: BridgeRequestRecord): BridgeRequestRecord {
     rawText: posted ? '' : preview(record.rawText, CARD_TEXT_LIMITS.prompt) ?? '',
     promptText: preview(record.promptText || record.rawText, posted ? 80 : CARD_TEXT_LIMITS.prompt) ?? '',
     progressHistory,
-    finalAnswer: preview(record.finalAnswer, posted ? 120 : CARD_TEXT_LIMITS.answer),
-    errorMessage: preview(record.errorMessage, posted ? 200 : CARD_TEXT_LIMITS.error),
+    finalAnswer: body(record.finalAnswer, 120, CARD_TEXT_LIMITS.answer),
+    errorMessage: body(record.errorMessage, 200, CARD_TEXT_LIMITS.error),
     deliveryError: preview(record.deliveryError, 240)
   }
 }

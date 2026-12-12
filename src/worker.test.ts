@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+import type { OrcaWorkerApi } from 'orca/worker'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { BotDispatchOptions, BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
 import type { LarkIncomingMessage } from './lark/types'
@@ -1134,6 +1136,88 @@ test('automatically triggers non-blocking reconnect after saving App ID/domain a
   assert.equal(createdTransports[1].domain, 'https://open.larksuite.com')
   assert.deepEqual(worker.refusals, [])
 
+  await worker.deactivate()
+})
+
+test('cardReadingMode defaults, rejects invalid mixed writes, and persists across restarts', async () => {
+  setWorkerTestOverrides({ startCallbackServer: false })
+  const cases: Record<string, string | number>[] = [{}, { cardReadingMode: 'unknown' }, { cardReadingMode: 1 }]
+  for (const settings of cases) {
+    const host = mockHost({ settings: { ...settings, autoConnect: false, targetBot: 'Before' } })
+    const worker = await mountWorker(main, { host })
+    assert.equal((await worker.request('bridge.getSnapshot')).cardReadingMode, 'smart')
+    for (const value of ['SMART', 'short', '', 1, null, false]) {
+      const cardReadingMode = value as 'smart'
+      await assert.rejects(worker.request('bridge.updateSettings', { cardReadingMode }), /cardReadingMode/)
+      await assert.rejects(worker.request('bridge.updateSettings', {
+        cardReadingMode, targetBot: 'After', requestTimeoutSec: 55
+      }), /cardReadingMode/)
+    }
+    assert.equal(host.data().settings.targetBot, 'Before')
+    assert.equal(host.data().settings.requestTimeoutSec, undefined)
+    assert.equal(host.data().settings.cardReadingMode, settings.cardReadingMode)
+    const updated = await worker.request('bridge.updateSettings', { cardReadingMode: 'expanded' })
+    assert.equal(updated.cardReadingMode, 'expanded')
+    assert.equal(host.data().settings.cardReadingMode, 'expanded')
+    await worker.deactivate()
+    const restarted = await mountWorker(main, { host })
+    assert.equal((await restarted.request('bridge.getSnapshot')).cardReadingMode, 'expanded')
+    await restarted.deactivate()
+  }
+})
+
+test('only reading changes bypass callbacks, group refresh and transport on both settings paths', async () => {
+  const transport = new MockLarkTransport()
+  let connections = 0
+  setWorkerTestOverrides({
+    createTransport: async () => {
+      connections++
+      return transport
+    },
+    startCallbackServer: false
+  })
+  const host = mockHost({
+    settings: { appId: 'cli_fixture', webhookUrl: 'https://example.invalid/', autoConnect: true },
+    secrets: { [SECRET_APP_SECRET]: randomUUID() }
+  })
+  const worker = await mountWorker(main, { host })
+  const controller = getActiveBridgeController()!
+  const { orca } = controller as unknown as { orca: OrcaWorkerApi }
+  let callbacks = 0
+  let groups = 0
+  controller.ensureCallbackServer = async () => { callbacks++; return null }
+  controller.engine.refreshAllowedGroupNames = async () => { groups++ }
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
+  for (const state of ['connected', 'offline', 'error'] as const) {
+    transport.simulateStatus(state)
+    const before = controller.engine.getSnapshot().connection
+    const updated = await worker.request('bridge.updateSettings', { cardReadingMode: 'compact' })
+    assert.deepEqual(updated.connection, before)
+    assert.equal(updated.cardReadingMode, 'compact')
+    const posts = worker.posts.length
+    await orca.settings.set('cardReadingMode', 'smart')
+    await tick()
+    assert.ok(worker.posts.slice(posts).some((p) =>
+      p.event === 'bridge.snapshot' && (p.payload as { cardReadingMode: string }).cardReadingMode === 'smart'
+    ))
+    assert.deepEqual(controller.engine.getSnapshot().connection, before)
+    assert.deepEqual({ connections, callbacks, groups }, { connections: 1, callbacks: 0, groups: 0 }, state)
+  }
+
+  // A mixed change must take the normal path even when the credential itself hasn't changed.
+  await worker.request('bridge.updateSettings', { cardReadingMode: 'expanded', contextImages: 3 })
+  await tick()
+  assert.equal(connections, 2)
+  assert.ok(callbacks && groups)
+  // Changing the credential between reads must not be mistaken for a display-only edit.
+  await orca.secrets.set(SECRET_APP_SECRET, randomUUID())
+  await orca.settings.set('cardReadingMode', 'compact')
+  await tick()
+  assert.equal(connections, 3)
+  await orca.secrets.set(SECRET_APP_SECRET, randomUUID())
+  await worker.request('bridge.updateSettings', { cardReadingMode: 'smart' })
+  await tick()
+  assert.equal(connections, 4)
   await worker.deactivate()
 })
 

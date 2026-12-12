@@ -53,6 +53,7 @@ import {
   DEFAULT_CONTEXT_IMAGES,
   DEFAULT_GROUP_RECENT_CONTEXT_MESSAGES,
   DEFAULT_REQUEST_TIMEOUT_SEC,
+  isCardReadingMode,
   isGroupReplyMode,
   MAX_CONTEXT_IMAGES,
   MAX_GROUP_RECENT_CONTEXT_MESSAGES,
@@ -169,6 +170,7 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
     ),
     autoConnect: readBoolean(raw, 'autoConnect', true),
     allowGroupPrefixWithoutMention: readBoolean(raw, 'allowGroupPrefixWithoutMention', false),
+    cardReadingMode: isCardReadingMode(raw.cardReadingMode) ? raw.cardReadingMode : 'smart',
     groupReplyMode: isGroupReplyMode(raw.groupReplyMode) ? raw.groupReplyMode : 'in-place',
     groupRecentContextMessages: Math.min(
       MAX_GROUP_RECENT_CONTEXT_MESSAGES,
@@ -290,6 +292,18 @@ export class BridgeWorkerController {
 
   private hasCredentialsReady(): boolean {
     return Boolean(this.settings.appId.trim() && this.appSecret && this.appSecret.trim())
+  }
+
+  /** Compare the normalized, flat settings and the separately stored credential on both edit paths. */
+  private configChange(previous: BridgeSettings, previousSecret: string | null) {
+    const current = this.settings
+    const credentialsChanged =
+      previousSecret !== this.appSecret || previous.appId !== current.appId || previous.domain !== current.domain
+    const readingOnly = !credentialsChanged && previous.cardReadingMode !== current.cardReadingMode &&
+      (Object.keys(current) as (keyof BridgeSettings)[]).every((key) =>
+        key === 'cardReadingMode' || previous[key] === current[key]
+      )
+    return { credentialsChanged, readingOnly }
   }
 
   private shouldAutoReconnect(credentialsOrDomainChanged: boolean): boolean {
@@ -437,15 +451,15 @@ export class BridgeWorkerController {
       this.orca.settings.onDidChange(() => {
         if (this.updatingSettingsFromPanel) return
         void (async () => {
-          const prevAppId = this.settings.appId
-          const prevDomain = this.settings.domain
-          await this.reloadConfig()
+          const previous = this.settings
+          const previousSecret = this.appSecret
+          if (!(await this.reloadConfig())) return
+          const change = this.configChange(previous, previousSecret)
+          if (change.readingOnly) return this.engine.emitSnapshot()
           if (this.hasAnyWebhookConfigured() && !this.callbackServer) {
             await this.ensureCallbackServer()
           }
-          const endpointChanged =
-            this.settings.appId !== prevAppId || this.settings.domain !== prevDomain
-          if (this.settings.autoConnect && this.shouldAutoReconnect(endpointChanged)) {
+          if (this.settings.autoConnect && this.shouldAutoReconnect(change.credentialsChanged)) {
             this.triggerAutoReconnect()
           } else {
             this.engine.emitSnapshot()
@@ -863,7 +877,7 @@ export class BridgeWorkerController {
    * Shared by the panel's "save" and one-click app creation.
    */
   private async writeSettingsPatch(patch: SettingsPatch): Promise<void> {
-    const keys = ['appId', 'domain', 'targetBot', 'webhookUrl', 'botRoutes', 'allowedChatIds'] as const
+    const keys = ['appId', 'domain', 'targetBot', 'webhookUrl', 'botRoutes', 'allowedChatIds', 'cardReadingMode'] as const
     let requestTimeoutSec: number | undefined
     if (patch.requestTimeoutSec !== undefined) {
       const checked = validateRequestTimeoutSec(patch.requestTimeoutSec)
@@ -876,6 +890,9 @@ export class BridgeWorkerController {
       (typeof patch.webhookUrl !== 'string' || (patch.webhookUrl.trim() && !isHttpWebhookUrl(patch.webhookUrl)))
     ) {
       throw new Error(WEBHOOK_URL_HELP)
+    }
+    if (patch.cardReadingMode !== undefined && !isCardReadingMode(patch.cardReadingMode)) {
+      throw new Error('cardReadingMode must be "smart", "compact" or "expanded"')
     }
     if (patch.groupReplyMode !== undefined && !isGroupReplyMode(patch.groupReplyMode)) {
       throw new Error('groupReplyMode must be "in-place" or "owner-dm"')
@@ -958,7 +975,11 @@ export class BridgeWorkerController {
   }
 
   /** After credentials/settings were written: start callbacks if needed, push state, reconnect. */
-  private async applyConfigChange(credentialsChanged: boolean): Promise<BridgeSnapshot> {
+  private async applyConfigChange(credentialsChanged: boolean, readingOnly = false): Promise<BridgeSnapshot> {
+    if (readingOnly) {
+      this.engine.emitSnapshot()
+      return this.engine.getSnapshot()
+    }
     if (this.hasAnyWebhookConfigured() && !this.callbackServer) {
       await this.ensureCallbackServer()
     }
@@ -1245,12 +1266,11 @@ export class BridgeWorkerController {
       this.orca.panels.handle('bridge.updateSettings', async (patch: SettingsPatch) =>
         // Same lock as route edits: it can write targetBot / webhookUrl / botRoutes too.
         this.withRouteLock(async () => {
-          const prevAppId = this.settings.appId
-          const prevDomain = this.settings.domain
+          const previous = this.settings
+          const previousSecret = this.appSecret
           await this.writeSettingsPatch(patch)
-          return this.applyConfigChange(
-            this.settings.appId !== prevAppId || this.settings.domain !== prevDomain
-          )
+          const change = this.configChange(previous, previousSecret)
+          return this.applyConfigChange(change.credentialsChanged, change.readingOnly)
         })
       ),
 
