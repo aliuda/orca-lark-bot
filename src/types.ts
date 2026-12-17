@@ -321,6 +321,12 @@ export interface BridgeRequestRecord {
    * by the default entry Bot only; no thread, item card, decision card or proactive push). Absent = Owner.
    */
   senderRole?: SenderRole
+  /**
+   * Set (and never cleared) once a group-member request lost its access: opt-out, allowlist
+   * removal, `owner-dm`, or an Owner pairing change. Every later operation on it is refused, also
+   * after a re-enable or a restart.
+   */
+  memberRevoked?: boolean
   rawText: string
   promptText: string
   targetBot: string

@@ -733,3 +733,145 @@ test('round 1 item 6: the member path needs an explicit in-place groupReplyMode'
   assert.equal(groupMemberGate(memberAt('x'), guardCtx({ groupReplyMode: undefined })), false)
   assert.equal(groupMemberGate(memberAt('x'), guardCtx({ groupReplyMode: 'in-place' })), true)
 })
+
+test('round 2 fix 1: a secret or raw id in a member display name never reaches sender_name, the header or the panel', async () => {
+  const { worker, transport, dispatched } = await setup()
+  transport.chatMembers.set('oc_grp', [{ openId: 'ou_boss_member', name: `Boss ${APP_SECRET} ou_hidden_1234567` }])
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  await transport.simulateIncoming(memberAt('问个问题', { messageId: 'om_q_name', senderOpenId: 'ou_boss_member' }))
+  const { payload } = dispatched[0]
+  for (const leak of [APP_SECRET, APP_SECRET.slice(0, 20), 'ou_hidden', 'ou_boss']) {
+    assert.equal(payload.sender_name.includes(leak), false, `sender_name leaked ${leak}: ${payload.sender_name}`)
+    assert.equal(payload.text.split('\n')[0].includes(leak), false, `header leaked ${leak}`)
+  }
+  assert.match(payload.sender_name, /^Boss /)
+  const snap = JSON.stringify(await worker.request('bridge.getSnapshot'))
+  assert.equal(snap.includes(APP_SECRET.slice(0, 20)), false)
+})
+
+test('round 2 fix 2: a revoked, timed-out member request stays revoked after re-enable and restart (no late reply, no reads)', async () => {
+  const { worker, host, transport, dispatched, engine, advance } = await setup()
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  await transport.simulateIncoming(memberAt('会超时', { messageId: 'om_q_timeout' }))
+  const requestId = dispatched[0].payload.request_id
+  advance(61_000)
+  assert.deepEqual(await engine.sweepTimeouts(), [requestId])
+
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: false })
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  await worker.deactivate()
+  const restarted = await setup({ host })
+  assert.deepEqual((await restarted.worker.request('bridge.getSnapshot')).groupMemberChatIds, ['oc_grp'], 're-enabled')
+  const late = await restarted.engine.handleBotComplete({ requestId, answer: '迟到的答复' })
+  assert.equal(late.code, 'forbidden', late.message)
+  assert.equal((await restarted.engine.handleBotFail({ requestId, error: 'x' })).ok, false)
+  assert.equal((await restarted.engine.handleBotChatHistory({ requestId })).code, 'forbidden')
+  assert.equal(writes(restarted.transport), 0, 'no late reply, DONE reaction or timeout-card PATCH')
+  void transport
+})
+
+test('round 2 fix 2: re-enabling never revives a closed request for webhook retries or history', async () => {
+  const { worker, transport, dispatched, engine } = await setup()
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  await transport.simulateIncoming(memberAt('在飞行中', { messageId: 'om_q_revive' }))
+  await transport.simulateIncoming(memberAt('已答完', { messageId: 'om_q_answered' }))
+  const inflight = dispatched[0]
+  const answered = dispatched[1].payload.request_id
+  assert.equal((await engine.handleBotComplete({ requestId: answered, answer: '好' })).ok, true)
+
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: false })
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  assert.equal(inflight.options!.canAttempt!(), false, 'a pending retry stays cancelled')
+  for (const requestId of [inflight.payload.request_id, answered]) {
+    assert.equal((await engine.handleBotChatHistory({ requestId })).code, 'forbidden')
+    assert.equal((await engine.handleBotGetImages({ requestId, images: ['img_abcd'] })).code, 'forbidden')
+  }
+  // A new request after re-enable works normally.
+  await transport.simulateIncoming(memberAt('新问题', { messageId: 'om_q_new' }))
+  assert.equal(dispatched[2].options!.canAttempt!(), true)
+  assert.notEqual((await engine.handleBotChatHistory({ requestId: dispatched[2].payload.request_id })).code, 'forbidden')
+})
+
+test('round 2 fix 2: an Owner replacement or one-click rebind revokes every member request', async () => {
+  const { worker, transport, dispatched, engine } = await setup()
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  await transport.simulateIncoming(memberAt('换主人之前', { messageId: 'om_q_owner_change' }))
+  await transport.simulateIncoming(memberAt('已答完', { messageId: 'om_q_owner_done' }))
+  const inflight = dispatched[0]
+  const answered = dispatched[1].payload.request_id
+  assert.equal((await engine.handleBotComplete({ requestId: answered, answer: '好' })).ok, true)
+
+  // Another account takes over with a fresh pairing code (Owner replacement).
+  const { code } = await worker.request('bridge.generatePairingCode')
+  await transport.simulateIncoming(msg({
+    chatType: 'p2p', chatId: 'oc_new_owner_dm', senderOpenId: 'ou_new_owner', text: `/pair ${code}`, messageId: 'om_repair'
+  }))
+  assert.notEqual((await worker.request('bridge.getSnapshot')).ownerPairing.ownerOpenId, undefined)
+  const writesBefore = writes(transport)
+  assert.equal(inflight.options!.canAttempt!(), false)
+  assert.equal((await engine.handleBotComplete({ requestId: inflight.payload.request_id, answer: 'x' })).code, 'already_settled')
+  assert.equal((await engine.handleBotChatHistory({ requestId: answered })).code, 'forbidden')
+  assert.equal(writes(transport), writesBefore)
+
+  // One-click app rebind also revokes requests accepted after the re-pair.
+  await transport.simulateIncoming(memberAt('新主人之后', { messageId: 'om_q_after_repair' }))
+  const afterRepair = dispatched.at(-1)!
+  assert.equal(afterRepair.payload.sender_role, 'group_member')
+  await engine.prebindOwner('ou_creator', 'cli_team_app')
+  assert.equal(afterRepair.options!.canAttempt!(), false)
+})
+
+test('round 2 fix 3: an in-flight media read for a member request returns nothing once access is revoked', async () => {
+  const { worker, transport, dispatched, engine } = await setup()
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  await transport.simulateIncoming(memberAt('看图', { messageId: 'om_q_media' }))
+  const requestId = dispatched[0].payload.request_id
+  const media = engine.media as unknown as Record<'viewOne' | 'viewMany' | 'readFile', (...args: unknown[]) => Promise<unknown>>
+  for (const method of ['viewOne', 'viewMany', 'readFile'] as const) {
+    media[method] = async () => {
+      // Revoked while Feishu is still returning the bytes.
+      await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: false })
+      return { ok: true, count: 1, images: [{ handle: 'img_abcd', data: 'SECRET-BYTES' }], text: 'SECRET-FILE' }
+    }
+  }
+  const results = [
+    await engine.handleBotGetImages({ requestId, images: ['img_abcd'] }),
+    await engine.handleBotGetImage({ requestId, image: 'img_abcd' }),
+    await engine.handleBotReadFile({ requestId, file: 'file_abcd' })
+  ]
+  for (const [i, res] of results.entries()) {
+    assert.equal(res.code, 'forbidden', `call ${i}: ${JSON.stringify(res)}`)
+    assert.equal(JSON.stringify(res).includes('SECRET-'), false)
+    // Re-enable for the next call; the request itself stays revoked, so it is refused upfront.
+    await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  }
+})
+
+test('round 2 fix 4: member answers in a thread are strict (no unchecked quoted-reply fallback), on time and late', async () => {
+  const { worker, transport, dispatched, engine, advance } = await setup()
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  const calls: Array<{ messageId: string; replyInThread: boolean; strictThread?: boolean }> = []
+  const replyCard = transport.replyCard.bind(transport)
+  transport.replyCard = async (params) => {
+    calls.push({ messageId: params.messageId, replyInThread: params.replyInThread, strictThread: params.strictThread })
+    return replyCard(params)
+  }
+  await transport.simulateIncoming(memberAt('话题里的问题', { messageId: 'om_q_strict', threadId: 'omt_member_strict' }))
+  assert.equal((await engine.handleBotComplete({ requestId: dispatched[0].payload.request_id, answer: '答复' })).ok, true)
+  assert.deepEqual(calls.at(-1), { messageId: 'om_q_strict', replyInThread: true, strictThread: true })
+
+  // Late: the in-thread reply fails; nothing falls back to a quoted reply or a main-chat message.
+  await transport.simulateIncoming(memberAt('话题里会超时', { messageId: 'om_q_strict_late', threadId: 'omt_member_strict2' }))
+  const lateId = dispatched[1].payload.request_id
+  advance(61_000)
+  await engine.sweepTimeouts()
+  const sends = transport.cardSends.length + transport.sentCards.length
+  transport.replyCard = async (params) => {
+    calls.push({ messageId: params.messageId, replyInThread: params.replyInThread, strictThread: params.strictThread })
+    throw new Error('thread reply rejected')
+  }
+  const late = await engine.handleBotComplete({ requestId: lateId, answer: '迟到' })
+  assert.equal(late.code, 'delivery_failed')
+  assert.deepEqual(calls.at(-1), { messageId: 'om_q_strict_late', replyInThread: true, strictThread: true })
+  assert.equal(transport.cardSends.length + transport.sentCards.length, sends, 'no main-chat fallback')
+})

@@ -1119,8 +1119,8 @@ export class BridgeEngine {
       await this.store.load()
       await this.store.saveOwnerState({})
     })
-    // No paired Owner: every open group-member request is closed for good.
-    await this.closeRevokedMemberRequests()
+    // No paired Owner: every group-member request is revoked for good.
+    await this.closeRevokedMemberRequests({ all: true })
     this.emitSnapshot()
   }
 
@@ -1145,6 +1145,8 @@ export class BridgeEngine {
           : {}
       )
     )
+    // The previous app's Owner is gone: every group-member request is revoked for good.
+    await this.closeRevokedMemberRequests({ all: true })
     this.emitSnapshot()
   }
 
@@ -1283,6 +1285,8 @@ export class BridgeEngine {
     }
 
     if (decision.action === 'pair_success') {
+      // A new (or replaced) Owner: requests accepted under the previous pairing are revoked for good.
+      await this.closeRevokedMemberRequests({ all: true })
       this.emitSnapshot()
       return {
         completion: (async (): Promise<IncomingResult> => {
@@ -1845,7 +1849,7 @@ export class BridgeEngine {
         return { ok: true, count: 0, images: [], note: 'No images were shown in this context.' }
       }
     }
-    return this.media.viewMany(handles, resolved.target)
+    return this.afterMemberRead(input.requestId, await this.media.viewMany(handles, resolved.target))
   }
 
   /** `lark_bridge_get_image`: one image handle (see `handleBotGetImages`). */
@@ -1861,7 +1865,7 @@ export class BridgeEngine {
     }
     const resolved = this.mediaTarget(input, 'image')
     if ('error' in resolved) return resolved.error
-    return this.media.viewOne(handle, resolved.target)
+    return this.afterMemberRead(input.requestId, await this.media.viewOne(handle, resolved.target))
   }
 
   /** `lark_bridge_read_file`: a text file shown as `[文件 file_xxxx: ...]` in this conversation. */
@@ -1877,7 +1881,16 @@ export class BridgeEngine {
     }
     const resolved = this.mediaTarget(input, 'file')
     if ('error' in resolved) return resolved.error
-    return this.media.readFile(handle, resolved.target)
+    return this.afterMemberRead(input.requestId, await this.media.readFile(handle, resolved.target))
+  }
+
+  /**
+   * A media read for a group-member request is re-authorized after its download: content fetched
+   * while access was revoked (or the request was revoked) is never returned.
+   */
+  private afterMemberRead(requestId: string | undefined, result: CallbackOutcome): CallbackOutcome {
+    const rec = requestId ? this.store.getRequest(requestId) : undefined
+    return (rec && this.memberAccessRefusal(rec)) ?? result
   }
 
   /** Reads missing / stale names of allowlisted groups for the panel (sequential, best-effort). */
@@ -1971,7 +1984,9 @@ export class BridgeEngine {
       senderOpenId: msg.senderOpenId,
       // Real Feishu events carry no display name, and the raw open_id must never reach the Bot
       // payload. A group member's name is resolved (and sanitized) before dispatch.
-      senderName: memberRequest ? sanitizeGroupMemberName(msg.senderName) : msg.senderName?.trim() || 'Owner',
+      senderName: memberRequest
+        ? sanitizeGroupMemberName(msg.senderName === undefined ? undefined : this.memberRedactor()(msg.senderName))
+        : msg.senderName?.trim() || 'Owner',
       senderRole: memberRequest ? 'group_member' : undefined,
       rawText: msg.text,
       promptText: decision.promptText,
@@ -2102,7 +2117,8 @@ export class BridgeEngine {
           : undefined
       if (record.senderRole === 'group_member') {
         // Display name from the cached member list (never the open_id), sanitized for the header.
-        const senderName = sanitizeGroupMemberName(members?.names?.get(msg.senderOpenId) ?? msg.senderName)
+        const rawName = members?.names?.get(msg.senderOpenId) ?? msg.senderName
+        const senderName = sanitizeGroupMemberName(rawName === undefined ? undefined : this.memberRedactor()(rawName))
         if (senderName !== record.senderName) {
           record.senderName = senderName
           await this.store.updateRequest(requestId, (cur) => ({ ...cur, senderName })).catch(() => undefined)
@@ -2154,7 +2170,7 @@ export class BridgeEngine {
       chat_name: chatName,
       message_id: record.messageId,
       thread_id: record.threadId ?? thread?.threadId,
-      sender_name: memberPayload ? record.senderName || 'Group member' : record.senderName || 'Owner',
+      sender_name: memberPayload ? this.memberRedactor()(record.senderName || 'Group member') : record.senderName || 'Owner',
       sender_role: memberPayload ? 'group_member' : 'owner',
       is_owner: !memberPayload,
       target_bot: targetBot,
@@ -3587,10 +3603,15 @@ export class BridgeEngine {
    * in `groupMemberChatIds`), the Owner is paired and `groupReplyMode` is not `owner-dm`. Owner
    * requests are unaffected (undefined).
    */
-  private memberAccessRefusal(record: Pick<BridgeRequestRecord, 'senderRole' | 'chatId'>): CallbackOutcome | undefined {
+  private memberAccessRefusal(
+    record: Pick<BridgeRequestRecord, 'senderRole' | 'chatId' | 'requestId' | 'memberRevoked'>
+  ): CallbackOutcome | undefined {
     if (record.senderRole !== 'group_member') return undefined
     const settings = this.getSettings()
+    // Revocation is permanent: a re-enable or restart never revives a revoked request.
+    const revoked = record.memberRevoked || this.store.getRequest(record.requestId)?.memberRevoked
     if (
+      !revoked &&
       this.store.getOwnerState().ownerOpenId &&
       settings.groupReplyMode === 'in-place' &&
       effectiveGroupMemberChatIds(settings).includes(record.chatId)
@@ -3618,6 +3639,7 @@ export class BridgeEngine {
     await this.store.updateRequest(record.requestId, (cur) => ({
       ...cur,
       status: 'posted',
+      memberRevoked: true,
       outcome: cur.outcome ?? 'failed',
       errorMessage: cur.errorMessage ?? 'Group-member access was revoked.',
       deliveryError: 'Not posted: group-member access was revoked.',
@@ -3632,21 +3654,32 @@ export class BridgeEngine {
   }
 
   /**
-   * Closes every open group-member request (in flight, or settled but not yet posted) whose access is
-   * revoked now. Called after every settings / pairing change and on startup, so disabling, then
-   * re-enabling or restarting can never replay a delivery from before the revocation.
+   * Marks every group-member request whose access is gone now as permanently revoked, closing the
+   * open ones (in flight, or settled but not yet posted). `all`: an Owner pairing change revokes every
+   * member request, whatever the current settings. Called after every settings / pairing change and
+   * on startup, so disabling, then re-enabling or restarting can never revive or replay one.
    */
-  async closeRevokedMemberRequests(): Promise<string[]> {
+  async closeRevokedMemberRequests(options: { all?: boolean } = {}): Promise<string[]> {
     await this.store.load()
     const closed: string[] = []
+    const forced: CallbackOutcome = {
+      ok: false,
+      code: 'forbidden',
+      message: 'The Owner pairing changed; this group-member request was closed and nothing was posted to Feishu.'
+    }
     for (const req of this.store.listAllRequests()) {
-      if (req.senderRole !== 'group_member' || req.status === 'posted') continue
+      if (req.senderRole !== 'group_member' || req.memberRevoked) continue
       await this.withRequestLock(req.requestId, async () => {
         const current = this.store.getRequest(req.requestId)
-        if (!current || current.status === 'posted') return
-        const refusal = this.memberAccessRefusal(current)
+        if (!current || current.memberRevoked) return
+        const refusal = options.all ? forced : this.memberAccessRefusal(current)
         if (!refusal) return
-        await this.closeRevokedMemberDelivery(current, refusal)
+        if (current.status === 'posted') {
+          await this.store.updateRequest(current.requestId, (cur) => ({ ...cur, memberRevoked: true, updatedAt: this.now() }))
+          this.media.release(current.requestId)
+        } else {
+          await this.closeRevokedMemberDelivery(current, refusal)
+        }
         closed.push(current.requestId)
       })
     }
@@ -3842,6 +3875,7 @@ export class BridgeEngine {
         note: '该请求此前已等待超时，以下是 Bot 稍后回传的结果。'
       })
       let reply: LarkReplyResult
+      const lateInThread = this.replyInThreadFor({ ...existing, replyMode: detail.replyMode ?? existing.replyMode })
       try {
         reply = existing.ownerDm
           ? {
@@ -3857,7 +3891,9 @@ export class BridgeEngine {
               {
                 chatId: existing.chatId,
                 anchorMessageId: this.replyAnchorFor(existing),
-                replyInThread: this.replyInThreadFor({ ...existing, replyMode: detail.replyMode ?? existing.replyMode })
+                replyInThread: lateInThread,
+                // A member answer in a thread never falls back to a quoted reply or a main-chat message.
+                strictThread: existing.senderRole === 'group_member' && lateInThread
               },
               `${requestId}-late`
             )
@@ -3872,7 +3908,9 @@ export class BridgeEngine {
       }
       // Reactions are cosmetic: a failure must not make the Bot retry an already-posted result.
       // Owner-DM mode stays silent in the source group.
-      if (outcome === 'completed' && !existing.ownerDm) {
+      // A member request revoked while its result was on the wire gets no further writes.
+      const memberGone = Boolean(this.memberAccessRefusal(existing))
+      if (outcome === 'completed' && !existing.ownerDm && !memberGone) {
         await transport.addReaction(existing.messageId, 'DONE').catch((err) => {
           this.log(`late DONE reaction failed for ${requestId}: ${errText(err)}`)
         })
@@ -3901,7 +3939,7 @@ export class BridgeEngine {
       }
       // The timeout card above now points at the result instead of contradicting it.
       const timeoutCardId = existing.replyMessageId ?? existing.progressMessageId
-      if (timeoutCardId && timeoutCardId !== reply.messageId) {
+      if (timeoutCardId && timeoutCardId !== reply.messageId && !memberGone) {
         const settledCard = buildLateSettledCard({
           outcome,
           ...this.cardContextFor(existing.targetBot),
@@ -4179,10 +4217,13 @@ export class BridgeEngine {
           // Never fall back to the group in owner-dm mode: post a fresh card in the Owner DM instead.
           replyMessageId = (await this.sendOwnerDmCard(transport, staged.ownerDm, card, terminalUuid)).messageId
         } else {
+          const replyInThread = this.replyInThreadFor(staged)
           const reply = await transport.replyCard({
             messageId: this.replyAnchorFor(staged),
             card,
-            replyInThread: this.replyInThreadFor(staged),
+            replyInThread,
+            // A member answer stays in its thread: no unchecked quoted-reply fallback in the group.
+            ...(staged.senderRole === 'group_member' && replyInThread ? { strictThread: true } : {}),
             uuid: terminalUuid
           })
           replyMessageId = reply.messageId
