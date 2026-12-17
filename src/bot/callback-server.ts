@@ -5,8 +5,17 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { IMAGE_CAPTION_MAX_CHARS, LOCAL_IMAGE_PATH_MAX_CHARS } from '../send-image'
 import { isGroupChatId } from '../guard'
+import { isPersonalKey, personalRefusal } from '../personal/requests'
 import { validMentions, type GroupSelector, type NotifyInput, type GroupTarget, type historyIdentity } from '../lark/group-targets'
 import { isReplyMode, type ReplyMode } from '../types'
+
+export interface ChatHistoryInput extends GroupSelector {
+  requestId?: string
+  limit?: number
+  beforeMessageId?: string
+  beforePosition?: number
+  includeIds?: boolean
+}
 
 export interface CallbackOutcome {
   ok: boolean
@@ -54,6 +63,7 @@ export interface CallbackOutcome {
   has_more?: boolean
   /** Pass as `before_message_id` to read further back. */
   next_before_message_id?: string
+  next_before_position?: number | null
   groups?: Array<{ chatId: string; name: string; conversationKey: string }>
   targets?: GroupTarget[]
   messages?: Array<ReturnType<typeof historyIdentity>>
@@ -125,13 +135,7 @@ export interface CallbackHandlers {
   onOpenThread(input: { requestId: string; introMarkdown: string; itemCard?: unknown }): Promise<CallbackOutcome>
   onItemCard(input: { conversationKey: string; card: unknown }): Promise<CallbackOutcome>
   onAsk(input: { conversationKey: string; args: Record<string, unknown> }): Promise<CallbackOutcome>
-  onChatHistory(input: {
-    requestId?: string
-    conversationKey?: string
-    limit?: number
-    beforeMessageId?: string
-    includeIds?: boolean
-  }): Promise<CallbackOutcome>
+  onChatHistory(input: ChatHistoryInput): Promise<CallbackOutcome>
   onGetImage(input: { requestId?: string; conversationKey?: string; image: string }): Promise<CallbackOutcome>
   onGetImages(input: { requestId?: string; conversationKey?: string; images?: string[]; limit?: number }): Promise<CallbackOutcome>
   onReadFile(input: { requestId?: string; conversationKey?: string; file: string }): Promise<CallbackOutcome>
@@ -429,7 +433,12 @@ export const MCP_TOOLS = [
           type: 'string',
           description: 'Opaque conversation_key of a group conversation or thread: messages up to now. Give this or request_id.'
         },
-        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'How many messages (default 40, max 100).' },
+        chat_id: { type: 'string', description: 'Official Bot only. An allowlisted group, instead of either key.' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Default 40. Official Bot max 100, Personal Web max 200.' },
+        before_position: {
+          type: 'integer', minimum: 1,
+          description: 'Personal Web only. With either live pweb_ key, read before the trigger, then pass next_before_position to page back in the same group. Up to 1,000 messages per request. Never supply chat_id or before_message_id.'
+        },
         include_ids: { type: 'boolean', description: 'Also return messages with senderType, senderOpenId or senderAppId when known, and mentions, in transcript order.' },
         before_message_id: {
           type: 'string',
@@ -663,6 +672,10 @@ export class LocalCallbackServer {
   }
 
   private async dispatchCallback(kind: CallbackKind, body: Record<string, unknown>, signal?: AbortSignal): Promise<CallbackOutcome> {
+    const personal = [body.request_id, body.conversation_key, body.requestId, body.conversationKey]
+      .some(key => typeof key === 'string' && isPersonalKey(key.trim()))
+    if (personal && (body.chat_id !== undefined || body.chatId !== undefined ||
+        !['chat-history', 'complete', 'progress', 'fail'].includes(kind))) return personalRefusal()
     if (kind === 'chat-history') return this.dispatchChatHistory(body)
     if (kind === 'get-image') return this.dispatchGetImage(body)
     if (kind === 'get-images') return this.dispatchGetImages(body)
@@ -745,18 +758,29 @@ export class LocalCallbackServer {
     return this.handlers.onFail({ requestId, error })
   }
 
-  /** `lark_bridge_chat_history`: exactly one of request_id / conversation_key, optional limit and cursor. */
+  /** Exactly one selector. Personal Web position cursors never reach the official transport. */
   private dispatchChatHistory(body: Record<string, unknown>): Promise<CallbackOutcome> {
     const invalid = (message: string) => Promise.resolve<CallbackOutcome>({ ok: false, code: 'invalid_params', message })
     const requestId = typeof body.request_id === 'string' ? body.request_id.trim() : ''
     const conversationKey = typeof body.conversation_key === 'string' ? body.conversation_key.trim() : ''
-    if (!requestId && !conversationKey) return invalid('Provide request_id or conversation_key')
+    const personal = isPersonalKey(requestId || conversationKey)
+    const chatId = body.chat_id ?? body.chatId
+    if (chatId !== undefined && (!isGroupChatId(chatId) || requestId || conversationKey)) {
+      return Promise.resolve({ ok: false, code: 'forbidden', message: 'Use a single allowed group selector.' })
+    }
+    if (!requestId && !conversationKey && !chatId) return invalid('Provide request_id or conversation_key')
     if (requestId && conversationKey) return invalid('Provide either request_id or conversation_key, not both')
+    const beforePosition = body.before_position
+    if (beforePosition !== undefined && (!personal || typeof beforePosition !== 'number' ||
+        !Number.isSafeInteger(beforePosition) || beforePosition < 1)) {
+      return invalid('before_position must be a positive integer for Personal Web.')
+    }
+    const max = personal ? 200 : 100
     let limit: number | undefined
     if (body.limit !== undefined && body.limit !== null && body.limit !== '') {
       const n = typeof body.limit === 'string' ? Number(body.limit.trim()) : body.limit
-      if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > 100) {
-        return invalid('limit must be an integer between 1 and 100')
+      if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > max) {
+        return invalid(`limit must be an integer between 1 and ${max}`)
       }
       limit = n
     }
@@ -768,7 +792,8 @@ export class LocalCallbackServer {
     if (body.include_ids !== undefined && typeof body.include_ids !== 'boolean') return invalid('include_ids must be boolean')
     return this.handlers.onChatHistory({
       ...(body.include_ids ? { includeIds: true } : {}),
-      ...(requestId ? { requestId } : { conversationKey }),
+      ...(requestId ? { requestId } : chatId ? { chatId } : { conversationKey }),
+      ...(beforePosition !== undefined ? { beforePosition } : {}),
       ...(limit !== undefined ? { limit } : {}),
       ...(beforeMessageId ? { beforeMessageId } : {})
     })

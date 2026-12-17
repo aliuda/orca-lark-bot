@@ -201,7 +201,12 @@ const TOOLS = [
           type: 'string',
           description: 'Opaque conversation_key of a group conversation or thread: messages up to now. Give this or request_id.'
         },
-        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'How many messages (default 40, max 100).' },
+        chat_id: { type: 'string', description: 'Official Bot only. An allowlisted group, instead of either key.' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Default 40. Official Bot max 100, Personal Web max 200.' },
+        before_position: {
+          type: 'integer', minimum: 1,
+          description: 'Personal Web only. With either live pweb_ key, read before the trigger, then pass next_before_position to page back in the same group. Up to 1,000 messages per request. Never supply chat_id or before_message_id.'
+        },
         include_ids: { type: 'boolean', description: 'Also return messages with senderType, senderOpenId or senderAppId when known, and mentions, in transcript order.' },
         before_message_id: {
           type: 'string',

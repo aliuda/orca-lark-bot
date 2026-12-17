@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import type { CallbackOutcome } from './bot/callback-server'
+import type { CallbackOutcome, ChatHistoryInput } from './bot/callback-server'
 import { officialPrompt, type OfficialYield } from './personal/official-yield'
 import { isPersonalKey, personalRefusal, personalUnavailable, type PersonalCallbacks } from './personal/requests'
 import type { BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
@@ -1731,13 +1731,16 @@ export class BridgeEngine {
    * allowlisted, same app); groups only. Explicit include_ids adds structured metadata for shown lines.
    * `request_id` reads before that request's message; `conversation_key` up to now.
    */
-  async handleBotChatHistory(input: {
-    requestId?: string
-    conversationKey?: string
-    limit?: number
-    beforeMessageId?: string
-    includeIds?: boolean
-  }): Promise<CallbackOutcome> {
+  async handleBotChatHistory(input: ChatHistoryInput): Promise<CallbackOutcome> {
+    if (isPersonalKey(input.requestId) || isPersonalKey(input.conversationKey)) {
+      if (input.chatId !== undefined || (input.requestId && input.conversationKey)) return personalRefusal()
+      return this.personal?.history(input) ?? personalUnavailable()
+    }
+    if (input.chatId !== undefined && (input.requestId || !validSelector(input) ||
+        !parseAllowedChatIds(this.getSettings().allowedChatIds).includes(input.chatId))) {
+      return { ok: false, code: 'forbidden', message: 'Group access denied.' }
+    }
+    if (input.beforePosition !== undefined) return { ok: false, code: 'invalid_params' }
     await this.store.load()
     const settings = this.getSettings()
     const resolved = this.resolveReadTarget(input)
@@ -1837,7 +1840,7 @@ export class BridgeEngine {
     page.items = page.items.filter((item) => !item.chatId || item.chatId === chatId)
     this.signals.recentChatReadAt = this.now()
     // Images / files shown here count as this request's (or conversation's) context.
-    const scopes = rec ? [`req:${rec.requestId}`, `conv:${rec.conversationKey}`] : [`conv:${input.conversationKey}`]
+    const scopes = rec ? [`req:${rec.requestId}`, `conv:${rec.conversationKey}`] : [`conv:${input.conversationKey ?? send!.binding.conversationKey}`]
     const images = this.media.issuer(chatId, scopes)
     const extras = await this.historyExtras(transport, page.items, labeler, images)
     if (!canRead()) return denied
@@ -3772,7 +3775,7 @@ export class BridgeEngine {
   }
 
   /** Configured secrets and raw Feishu user ids removed from untrusted group-member prompt parts. */
-  private memberRedactor(): (text: string) => string {
+  memberRedactor(): (text: string) => string {
     const secrets = this.secretsToRedact()
     return (text) => maskFeishuUserIds(redactSecrets(text, secrets))
   }

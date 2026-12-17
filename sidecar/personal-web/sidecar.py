@@ -88,6 +88,7 @@ class Sidecar:
         self.session: Optional[Dict[str, Any]] = None
         self.should_stop = False
         self.write_lock = threading.Lock()
+        self.history_thread: Optional[threading.Thread] = None
 
     # ---------- output and logs ----------
 
@@ -294,6 +295,40 @@ class Sidecar:
         self.emit("disconnected", reason="requested")
         return {"connected": False}
 
+    def _chat_history(self, params: Mapping[str, Any]) -> Dict[str, Any]:
+        adapter = self.adapter
+        if (adapter is None or not self.session or not self.user_id
+                or self.connection_state not in ("connected", "reconnecting")):
+            raise SidecarError("INVALID_STATE", "an authenticated account is required")
+        chat = params.get("chat_id")
+        before, maximum = params.get("before_position"), params.get("max_position")
+        limit = params.get("limit", 40)
+        light, parent = params.get("light") is True, params.get("parent_id")
+        if (not isinstance(chat, str) or not chat.strip() or type(limit) is not int
+                or any(p is not None and (type(p) is not int or p < 1) for p in (before, maximum))
+                or (parent is not None and (not light or not isinstance(parent, str)))):
+            raise SidecarError("INVALID_PARAMS", "invalid history parameters")
+
+        # A single upstream HTTP operation can outlive the deadline. Bound the IPC
+        # wait and never queue more work behind an abandoned network call.
+        if self.history_thread and self.history_thread.is_alive():
+            raise SidecarError("BUSY", "history read still in progress")
+        pages = []
+
+        def read():
+            try:
+                pages.append(adapter.chat_history(chat, before_position=before, max_position=maximum,
+                                                  limit=limit, light=light, parent_id=parent))
+            except Exception:
+                pass  # Do not print third-party errors or historical content.
+
+        self.history_thread = threading.Thread(target=read, daemon=True)
+        self.history_thread.start()
+        self.history_thread.join(2.2 if light else 20)
+        if not pages or adapter is not self.adapter or self.connection_state == "disconnected":
+            raise SidecarError("HISTORY_FAILED", "history unavailable")
+        return pages[0]
+
     def _send_reply(self, params: Mapping[str, Any]) -> Dict[str, Any]:
         chat_id = params.get("chat_id")
         text = params.get("text")
@@ -352,6 +387,7 @@ class Sidecar:
             "login_poll": self._login_poll,
             "connect": self._connect,
             "disconnect": self._disconnect,
+            "chat_history": self._chat_history,
             "send_reply": self._send_reply,
             "logout": self._logout,
             "shutdown": self._shutdown,
@@ -363,7 +399,7 @@ class Sidecar:
             response: Dict[str, Any] = {"type": "response", "id": request_id, "ok": True, "result": result}
             # Also expose common result fields at the top level for simple hosts.
             for key, value in result.items():
-                if key not in response:
+                if key not in response and command != "chat_history":
                     response[key] = value
             return response
         except InstallError as error:

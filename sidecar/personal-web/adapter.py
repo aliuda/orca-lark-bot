@@ -2,15 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import threading
 import time
+from collections import OrderedDict
 from typing import Any, Mapping, Optional
 
 RECONNECT_DELAYS = (1, 2, 5, 10, 30)
 
 
 def live_message(raw: Mapping[str, Any], owner: str, since_ms: int, proto: Any) -> Optional[dict]:
-    """Only the live callback calls this. Never forward another user's content over the pipe."""
+    """Only the authenticated user's own live messages can trigger dispatch."""
     if not owner or raw.get("from_id") != owner or raw.get("sender_type", "user") != "user":
         return None
     # New topic groups use GROUP with a thread chatMode, older groups use TOPIC_GROUP (3).
@@ -38,6 +40,7 @@ def live_message(raw: Mapping[str, Any], owner: str, since_ms: int, proto: Any) 
             self_tags.append(mention.content)
     return {
         "message_id": raw.get("msg_id"), "chat_id": raw.get("chat_id"),
+        "position": raw.get("position"), "parent_id": raw.get("parent_id"),
         "chat_type": "p2p" if raw["chat_type"] == 1 else "group",
         "sender_id": owner, "sender_type": "user", "self_user_id": owner,
         "create_time_ms": created_ms, "is_backfill": False, "text": raw["content"],
@@ -58,17 +61,35 @@ def render_qr(content: str) -> str:
     )
 
 
+def _summary(message):
+    # The upstream media summaries include attachment keys. Only expose the media type.
+    kind = message.get("msg_type_name") or "TEXT"
+    text = message.get("content") if kind in ("TEXT", "POST", "CARD") else None
+    if kind == "CARD" and isinstance(message.get("content_data"), dict):
+        # The upstream summary can append the entire JSON card, including actions.
+        card = message["content_data"]
+        header = card.get("cardHeader") or {}
+        title = header.get("title") or header.get("mainTitle")
+        text = " ".join(s for s in ("[卡片]", title, card.get("cardDesc")) if isinstance(s, str))
+    if not isinstance(text, str) or not text.strip() or "消息解析失败:" in text:
+        return f"[{kind[:32]}]"
+    line = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+    return line if len(line) <= 400 else line[:399] + "…"
+
+
 class LarkXAdapter:
-    """Single QR-authorized account and a single WebSocket. No history pulls or read receipts."""
+    """Single QR-authorized account and a single WebSocket. No read receipts."""
 
     def __init__(self, on_message, on_session, on_state):
         import larkx
-        from larkx.proto import builders, ids, proto_pb2
+        from larkx.proto import builders, decoders, ids, proto_pb2
         from larkx.region import get_region
         from loguru import logger
 
         logger.remove()
         self.api = larkx
+        self.decoders = decoders
+        self.names = OrderedDict()
         self.builders, self.ids, self.proto = builders, ids, proto_pb2
         self.region = get_region
         self.on_message, self.on_session = on_message, on_session
@@ -194,6 +215,96 @@ class LarkXAdapter:
             self.disconnect()
             raise RuntimeError("connection failed")
         return {"state": "connected" if opened.is_set() else "reconnecting"}
+
+    def _quoted(self, chat_id, parent_id, before):
+        # Only the host's live trigger supplies this ID. Check both chat and position
+        # before decoding a parent outside the recent window.
+        response = self.client.api("messages.PullMessagesByIdsRequest", {"messageIds": [parent_id]})
+        raw = (response.get("messages") or {}).get(parent_id)
+        if not raw or (raw.get("chatId") or raw.get("channelId")) != chat_id or raw.get("id") != parent_id:
+            return None
+        if not 0 < raw.get("position", 0) < before:
+            return None
+        kind = self.decoders.enum_to_int(raw.get("type"))
+        summary, data = self.decoders.decode_message_content(kind, raw.get("content", b""))
+        return dict(msg_id=parent_id, position=raw["position"], from_id=raw.get("fromId"),
+                    create_time=raw.get("createTime"), content=summary, content_data=data,
+                    msg_type_name=self.decoders.MSG_TYPE_NAMES.get(kind, "UNKNOWN"))
+
+    def chat_history(self, chat_id, before_position=None, limit=40, max_position=None,
+                     *, light=False, parent_id=None, sleep=time.sleep, clock=time.monotonic):
+        deadline = clock() + (2 if light else 20)
+        if not self.client or self.closing:
+            raise RuntimeError("disconnected")
+        before = before_position or max_position
+        if before is None:
+            before = int(self.client.get_chat_info(chat_id)["lastMessagePosition"]) + 1
+        if max_position is not None:
+            before = min(before, max_position)
+        # Advance by scanned positions, even across an entirely deleted batch.
+        low = max(1, before - min(200, max(1, limit)))
+        high = before
+        rows = {}
+        while high > low:
+            if high != before:
+                sleep(0.2)
+            if clock() >= deadline or self.closing:
+                raise TimeoutError()
+            start = max(low, high - 50)
+            for row in self.client.pull_history(chat_id, list(range(start, high))):
+                pos = row.get("position")
+                if (type(pos) is int and start <= pos < high and row.get("chat_id", chat_id) == chat_id
+                        and not row.get("deleted") and row.get("msg_id")):
+                    rows[pos] = row
+            high = start
+
+        quoted = None
+        if light and parent_id and clock() < deadline and not any(
+            row["msg_id"] == parent_id for row in rows.values()
+        ):
+            try:
+                quoted = self._quoted(chat_id, parent_id, before)
+            except Exception:
+                pass  # Keep the recent window if a quote is inaccessible.
+
+        # Light context uses cached names or stable labels to avoid delaying dispatch.
+        remaining = 0 if light else 25
+        failed = set()
+
+        def project(row):
+            nonlocal remaining
+            sender = str(row.get("from_id") or "")
+            key = (chat_id, sender)
+            name = self.names.get(key)
+            if name:
+                self.names.move_to_end(key)
+            elif sender and sender not in failed and remaining and clock() < deadline and not self.closing:
+                remaining -= 1
+                try:
+                    name = self.client.get_user_name(sender, chat_id)
+                except Exception:
+                    name = None
+                if isinstance(name, str) and name.strip() and name.strip() != sender:
+                    name = self.names[key] = " ".join(name.split())[:48]
+                    if len(self.names) > 500:
+                        self.names.popitem(last=False)
+                else:
+                    failed.add(sender)
+                    name = None
+            return {
+                "position": row["position"], "msg_id": str(row["msg_id"])[:128],
+                "sender": name or "User " + hashlib.sha256(sender.encode()).hexdigest()[:8],
+                "create_time": row.get("create_time"), "content": _summary(row),
+            }
+
+        result = {"messages": [project(rows[p]) for p in sorted(rows)],
+                  "next_before_position": low if low > 1 else None,
+                  "has_more": low > 1, "scanned_positions": before - low}
+        if quoted:
+            result["quoted"] = project(quoted)
+        if clock() >= deadline or self.closing:
+            raise TimeoutError()
+        return result
 
     def send_reply(self, chat_id, text, root_id, parent_id):
         # Match LarkClient.send_msg for all chats, but quote the actual trigger even

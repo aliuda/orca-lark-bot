@@ -440,6 +440,17 @@ test('lark_bridge_chat_history: request_id reads before that message; limit and 
   assert.equal(ctx.worker.logs.join('\n').includes('oc_grp'), false)
 })
 
+test('official history accepts only allowlisted raw group addresses and keeps its message cursor', async () => {
+  const { engine, transport } = await setup()
+  transport.chatHistory.set('chat:oc_grp', [item('om_a', 2, 'older'), item('om_b', 1, 'latest')])
+  const page = await engine.handleBotChatHistory({ chatId: 'oc_grp', limit: 1 })
+  assert.equal(page.next_before_message_id, 'om_b')
+  assert.equal(page.next_before_position, undefined)
+  assert.match(page.text!, /latest/)
+  assert.equal((await engine.handleBotChatHistory({ chatId: 'oc_other' })).code, 'forbidden')
+  assert.equal((await engine.handleBotChatHistory({ chatId: 'oc_grp', beforePosition: 5 })).code, 'invalid_params')
+})
+
 test('lark_bridge_chat_history: a thread conversation_key reads that thread; cursors from elsewhere are refused', async () => {
   const ctx = await setup()
   await ctx.transport.simulateIncoming(at('建个事项跟进', { messageId: 'om_root' }))
