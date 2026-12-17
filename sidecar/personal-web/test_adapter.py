@@ -1,9 +1,10 @@
 """The production adapter, with offline stand-ins for the verified package and socket."""
 import asyncio
+import threading
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call, patch
 
 from adapter import LarkXAdapter, live_message
 
@@ -20,7 +21,7 @@ class AdapterTests(unittest.TestCase):
         self.adapter = object.__new__(LarkXAdapter)
         self.adapter.closing = False
         self.adapter.client = self.adapter.loop = self.adapter.task = None
-        self.adapter.on_disconnect = Mock()
+        self.adapter.on_state = Mock()
         self.adapter.proto = self.proto
 
     def event(self, **overrides):
@@ -69,7 +70,7 @@ class AdapterTests(unittest.TestCase):
                 self.loop = Mock()
             async def connect_websocket(self, callback):
                 assert asyncio.iscoroutinefunction(callback)
-                await self.heartbeat_loop(None)
+                await self.heartbeat_loop(SimpleNamespace())
             async def heartbeat_loop(self, ws):
                 await asyncio.sleep(10)
         self.adapter.api = SimpleNamespace(LarkClient=Client)
@@ -78,7 +79,99 @@ class AdapterTests(unittest.TestCase):
         self.assertLessEqual(self.adapter.since_ms, time.time_ns() // 1_000_000)
         self.adapter.disconnect()
         self.assertFalse(self.adapter.thread.is_alive())
-        self.adapter.on_disconnect.assert_not_called()
+        self.adapter.on_state.assert_called_once_with("connected")
+
+    def test_reconnect_preserves_http_client_and_resets_live_cutoff(self):
+        adapter = self.adapter
+        adapter.builders, adapter.ids, adapter.on_message = Mock(), Mock(), Mock()
+        adapter.builders.decode_put_message_response.return_value = "posted"
+        waiting, received = threading.Event(), threading.Event()
+        delays = []
+        resume = None
+
+        async def backoff(seconds):
+            nonlocal resume
+            delays.append(seconds)
+            if len(delays) == 1:
+                resume = asyncio.Event()
+                waiting.set()
+                await resume.wait()
+
+        class Client:
+            def __init__(self, auth):
+                self.loop, self._gateway_post = Mock(), Mock()
+                self.opens = 0
+
+            async def connect_websocket(self, callback):
+                self.opens += 1
+                if self.opens == 1:
+                    await self.heartbeat_loop(SimpleNamespace())
+                    return  # normal close
+                if self.opens < 8:
+                    raise TimeoutError()
+                await self.heartbeat_loop(SimpleNamespace())
+                await callback(dict(message, create_time=1700000001000))
+                await callback(dict(message, create_time=1700000003000))
+                received.set()
+                await asyncio.Future()
+
+            async def heartbeat_loop(self, ws):
+                assert ws.ping_timeout == 90
+
+        message = self.message
+        adapter.api = SimpleNamespace(LarkClient=Client, AuthExpired=PermissionError)
+        adapter._auth = lambda session: SimpleNamespace(user_id=self.owner)
+        with patch("adapter.asyncio.sleep", backoff), patch(
+            "adapter.time.time_ns", side_effect=[1700000000000000000, 1700000002000000000]
+        ):
+            adapter.connect({"user_id": self.owner})
+            try:
+                self.assertTrue(waiting.wait(2))
+                client = adapter.client
+                self.assertEqual(adapter.send_reply("chat", "text [AI回复]", "root", "parent"),
+                                 {"message_id": "posted"})
+                client._gateway_post.assert_called_once()
+                adapter.loop.call_soon_threadsafe(resume.set)
+                self.assertTrue(received.wait(2))
+                self.assertIs(adapter.client, client)
+                self.assertEqual(delays, [1, 2, 5, 10, 30, 30, 30])
+                self.assertEqual(adapter.since_ms, 1700000002000)
+                adapter.on_message.assert_called_once()
+                self.assertEqual(adapter.on_message.call_args.args[0]["create_time_ms"], 1700000003000)
+                self.assertEqual(adapter.on_state.call_args_list,
+                                 [call("connected"), call("reconnecting"), call("connected")])
+            finally:
+                adapter.disconnect()
+        self.assertFalse(adapter.thread.is_alive())
+
+    def test_initial_socket_failure_can_be_stopped_during_backoff(self):
+        class Client:
+            def __init__(self, auth):
+                self.loop = Mock()
+
+            async def connect_websocket(self, callback):
+                raise TimeoutError()
+
+        self.adapter.api = SimpleNamespace(LarkClient=Client, AuthExpired=PermissionError)
+        self.adapter._auth = lambda session: SimpleNamespace(user_id=self.owner)
+        self.assertEqual(self.adapter.connect({"user_id": self.owner})["state"], "reconnecting")
+        self.adapter.disconnect()
+        self.assertFalse(self.adapter.thread.is_alive())
+        self.adapter.on_state.assert_called_once_with("reconnecting")
+
+    def test_invalid_auth_is_fatal_without_retries(self):
+        class Client:
+            def __init__(self, auth):
+                self.loop = Mock()
+
+            async def connect_websocket(self, callback):
+                raise PermissionError()
+
+        self.adapter.api = SimpleNamespace(LarkClient=Client, AuthExpired=PermissionError)
+        self.adapter._auth = lambda session: SimpleNamespace(user_id=self.owner)
+        with self.assertRaises(RuntimeError):
+            self.adapter.connect({"user_id": self.owner})
+        self.adapter.on_state.assert_called_once_with("disconnected")
 
     def test_exact_parent_no_thread_no_read_and_no_fallback_on_timeout(self):
         client = self.adapter.client = Mock()

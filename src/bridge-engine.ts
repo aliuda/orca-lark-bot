@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { CallbackOutcome } from './bot/callback-server'
-import { isPersonalKey, personalRefusal, type PersonalCallbacks } from './personal/requests'
+import { isPersonalKey, personalRefusal, personalUnavailable, type PersonalCallbacks } from './personal/requests'
 import type { BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
 import {
   buildAppScope,
@@ -1620,6 +1620,7 @@ export class BridgeEngine {
    * `not_found`; the caller still runs `privatePairingRefusal` and the send-time guard (`evaluateNotifyTarget`).
    */
   private resolveReadTarget(input: GroupSelector & { requestId?: string }): { target: ReadTarget } | { error: CallbackOutcome } {
+    if (isPersonalKey(input.requestId) || isPersonalKey(input.conversationKey)) return { error: personalRefusal() }
     if (input.requestId) {
       const rec = this.store.getRequest(input.requestId)
       if (!rec || rec.kind === 'notify') {
@@ -2353,7 +2354,7 @@ export class BridgeEngine {
     text: string
     stage?: string
   }): Promise<CallbackOutcome> {
-    if (isPersonalKey(input.requestId)) return this.personal?.progress(input.requestId) ?? personalRefusal()
+    if (isPersonalKey(input.requestId)) return this.personal?.progress(input.requestId) ?? personalUnavailable()
     await this.store.load()
     const result = await this.withRequestLock(input.requestId, async (): Promise<CallbackOutcome> => {
       const existing = this.store.getRequest(input.requestId)
@@ -2429,7 +2430,7 @@ export class BridgeEngine {
   async handleBotComplete(input: { requestId: string; answer: string; replyMode?: ReplyMode }): Promise<CallbackOutcome> {
     if (isPersonalKey(input.requestId)) {
       if (input.replyMode === 'thread') return personalRefusal()
-      return this.personal?.complete(input.requestId, redactSecrets(input.answer, this.secretsToRedact())) ?? personalRefusal()
+      return this.personal?.complete(input.requestId, redactSecrets(input.answer, this.secretsToRedact())) ?? personalUnavailable()
     }
     await this.store.load()
     return this.transitionTerminal(input.requestId, 'completed', (existing) => ({
@@ -2444,7 +2445,7 @@ export class BridgeEngine {
 
   /** Receives explicit failure callback from Bot MCP scoped strictly by `requestId`. */
   async handleBotFail(input: { requestId: string; error: string }): Promise<CallbackOutcome> {
-    if (isPersonalKey(input.requestId)) return this.personal?.fail(input.requestId) ?? personalRefusal()
+    if (isPersonalKey(input.requestId)) return this.personal?.fail(input.requestId) ?? personalUnavailable()
     await this.store.load()
     return this.transitionTerminal(input.requestId, 'failed', () => ({ errorMessage: input.error }))
   }

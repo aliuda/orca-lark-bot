@@ -193,7 +193,7 @@ export interface BridgeSettings {
 /** Only these fixed values may leave the personal channel via status RPC. */
 export interface PersonalWebStatus {
   enabled: boolean
-  state: 'disabled' | 'starting' | 'signed_out' | 'waiting_for_scan' | 'connected' | 'error'
+  state: 'disabled' | 'starting' | 'signed_out' | 'waiting_for_scan' | 'connected' | 'reconnecting' | 'error'
   error?: 'python' | 'install' | 'login' | 'connect' | 'sidecar' | 'logout' | 'callback'
 }
 

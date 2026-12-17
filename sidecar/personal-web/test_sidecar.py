@@ -335,10 +335,29 @@ class SidecarTests(unittest.TestCase):
         self.assertNotIn(self.SECRET_CSRF, combined)
         self.assertFalse((self.data_dir / "session.json").exists())
 
+    def test_http_reply_during_reconnect_and_state_events(self):
+        bridge, adapter = self.make_sidecar()
+        request = dict(id="send", cmd="send_reply", chat_id="chat", parent_id="parent",
+                       root_id="root", text="answer [AI回复]")
+        self.assertFalse(bridge.dispatch(request)["ok"])
+        bridge.save_session({"cookies": {"session": self.SECRET_COOKIE}, "user_id": "owner"})
+        self.assertTrue(bridge.dispatch({"cmd": "connect"})["connected"])
+        bridge._connection_changed("reconnecting")
+        self.assertFalse(bridge.dispatch({"cmd": "status"})["connected"])
+        self.assertFalse(bridge.dispatch({"cmd": "connect"})["ok"])
+        self.assertTrue(bridge.dispatch(request)["sent"])
+        bridge._connection_changed("connected")
+        self.assertTrue(bridge.dispatch({"cmd": "status"})["connected"])
+        self.assertEqual([m["event"] for m in self.lines(self.output)], ["reconnecting", "connected"])
+        bridge.dispatch({"cmd": "disconnect"})
+        self.assertFalse(bridge.dispatch(request)["ok"])
+        self.assertEqual(len(adapter.sent), 1)
+
     def test_unmarked_send_rejected_and_missing_receipt_never_retried(self):
         bridge, adapter = self.make_sidecar()
         adapter.send_reply = mock.Mock(return_value={"message_id": None})
-        bridge.connected = True
+        bridge.save_session({"cookies": {"session": self.SECRET_COOKIE}, "user_id": "owner"})
+        self.assertTrue(bridge.dispatch({"cmd": "connect"})["connected"])
         request = dict(id="send", cmd="send_reply", chat_id="chat", parent_id="parent", root_id="root")
         self.assertFalse(bridge.dispatch(dict(request, text="untagged"))["ok"])
         adapter.send_reply.assert_not_called()

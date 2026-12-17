@@ -6,6 +6,8 @@ import threading
 import time
 from typing import Any, Mapping, Optional
 
+RECONNECT_DELAYS = (1, 2, 5, 10, 30)
+
 
 def live_message(raw: Mapping[str, Any], owner: str, since_ms: int, proto: Any) -> Optional[dict]:
     """Only the live callback calls this. Never forward another user's content over the pipe."""
@@ -58,7 +60,7 @@ def render_qr(content: str) -> str:
 class LarkXAdapter:
     """Single QR-authorized account and a single WebSocket. No history pulls or read receipts."""
 
-    def __init__(self, on_message, on_session, on_disconnect):
+    def __init__(self, on_message, on_session, on_state):
         import larkx
         from larkx.proto import builders, ids, proto_pb2
         from larkx.region import get_region
@@ -69,7 +71,7 @@ class LarkXAdapter:
         self.builders, self.ids, self.proto = builders, ids, proto_pb2
         self.region = get_region
         self.on_message, self.on_session = on_message, on_session
-        self.on_disconnect = on_disconnect
+        self.on_state = on_state
         self.client = self.qr = self.thread = self.loop = self.task = None
         self.closing = False
 
@@ -121,6 +123,7 @@ class LarkXAdapter:
     def connect(self, session):
         ready = threading.Event()
         opened = threading.Event()
+        attempt = 0
         auth = self._auth(session)
         if not auth.user_id:
             raise ValueError("missing authenticated account")
@@ -129,8 +132,14 @@ class LarkXAdapter:
         class Client(self.api.LarkClient):
             # The pinned client starts its heartbeat only inside the open WebSocket context.
             async def heartbeat_loop(self, ws, *args, **kwargs):
+                nonlocal attempt
+                # websockets 15 reads this on each ping. Allow three application heartbeat
+                # intervals for a late pong, but still detect a half-open connection.
+                ws.ping_timeout = 90
                 adapter.since_ms = time.time_ns() // 1_000_000
                 opened.set()
+                attempt = 0
+                adapter.on_state("connected")
                 ready.set()
                 await super().heartbeat_loop(ws, *args, **kwargs)
 
@@ -145,26 +154,45 @@ class LarkXAdapter:
                     self.on_message(message)
 
         async def listen():
+            nonlocal attempt
             self.loop = asyncio.get_running_loop()
             self.task = asyncio.current_task()
-            await self.client.connect_websocket(receive)
+            while not self.closing:
+                try:
+                    await self.client.connect_websocket(receive)
+                except Exception as error:
+                    if isinstance(error, self.api.AuthExpired) or getattr(
+                        getattr(error, "response", None), "status_code", None
+                    ) in (401, 403):
+                        if not self.closing:
+                            self.on_state("disconnected")
+                        return
+                finally:
+                    opened.clear()
+                if self.closing:
+                    return
+                # A clean server close is just as recoverable as a socket exception.
+                if attempt == 0:
+                    self.on_state("reconnecting")
+                    ready.set()
+                await asyncio.sleep(RECONNECT_DELAYS[attempt])
+                attempt = min(attempt + 1, len(RECONNECT_DELAYS) - 1)
 
         def run():
             try:
                 asyncio.run(listen())
-            except (Exception, asyncio.CancelledError):
+            except asyncio.CancelledError:
                 pass
             finally:
+                self.closing = True
                 ready.set()
-                if not self.closing:
-                    self.on_disconnect()
 
         self.thread = threading.Thread(target=run, daemon=True)
         self.thread.start()
-        if not ready.wait(30) or not opened.is_set():
+        if not ready.wait(30) or self.closing:
             self.disconnect()
             raise RuntimeError("connection failed")
-        return {"state": "connected"}
+        return {"state": "connected" if opened.is_set() else "reconnecting"}
 
     def send_reply(self, chat_id, text, root_id, parent_id):
         # send_msg(root_id=...) can open a thread. Reuse the verified text builder, with an
