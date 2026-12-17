@@ -1,5 +1,6 @@
 // The panel <-> worker contract, declared once so src/panel.tsx and src/worker.ts stay typed.
 import type { AppRegistrationSnapshot, BridgeSettings, BridgeSnapshot, ConnectionState, SelfCheckSnapshot } from './types'
+import type { PersonalWebLogin, PersonalWebStatus } from './types'
 
 /** What the group-item features need from the Feishu developer console, as a link and as steps. */
 export interface ScopeHelper {
@@ -43,6 +44,11 @@ export type RouteEditResult =
 
 declare module 'orca' {
   interface PluginRequests {
+    'personalWeb.enable': { output: PersonalWebStatus }
+    'personalWeb.login': { output: PersonalWebLogin }
+    'personalWeb.status': { output: PersonalWebStatus }
+    'personalWeb.disable': { output: PersonalWebStatus }
+    'personalWeb.logout': { output: PersonalWebStatus }
     /** Full bridge snapshot for rendering the right-sidebar panel. */
     'bridge.getSnapshot': { output: BridgeSnapshot }
     /** Persists Feishu App Secret in Orca secrets:own without echoing it back. */

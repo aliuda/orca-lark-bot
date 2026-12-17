@@ -143,6 +143,9 @@ export type ConnectionState =
   | 'error'
 
 export interface BridgeSettings {
+  /** Independent of autoConnect and the official app's credentials. */
+  personalWebEnabled?: boolean
+  personalWebTriggerPrefix?: string
   appId: string
   domain: string
   targetBot: string
@@ -185,6 +188,18 @@ export interface BridgeSettings {
    * never auto-allowlisted, never a notify / thread / card target.
    */
   allowOwnerInUnlistedGroups?: boolean
+}
+
+/** Only these fixed values may leave the personal channel via status RPC. */
+export interface PersonalWebStatus {
+  enabled: boolean
+  state: 'disabled' | 'starting' | 'signed_out' | 'waiting_for_scan' | 'connected' | 'error'
+  error?: 'python' | 'install' | 'login' | 'connect' | 'sidecar' | 'logout' | 'callback'
+}
+
+/** The QR challenge is ephemeral and only returned to the requesting login client. */
+export interface PersonalWebLogin extends PersonalWebStatus {
+  qr?: string
 }
 
 /** Who a dispatched request came from: the paired Owner, or a non-Owner member of an opted-in group. */
