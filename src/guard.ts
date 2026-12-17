@@ -1,5 +1,6 @@
 import { createHash, randomInt } from 'node:crypto'
 import type { LarkIncomingMessage } from './lark/types'
+import { hasPersonalAiMarker } from './personal/ai-marker'
 import { findBotRouteByName, parseAllowedGroups } from './routes'
 import type {
   BotRouteEntry,
@@ -260,6 +261,7 @@ export type GuardDecision =
       action: 'ignore'
       reason:
         | 'non_user_sender'
+        | 'personal_ai_echo'
         | 'group_not_allowed'
         | 'group_missing_mention_or_prefix'
         /** A non-Owner `@bot` in an opted-in group that cannot be accepted (see `groupMemberGate`). */
@@ -458,6 +460,10 @@ export function evaluateIncomingMessage(
   // Never process bot/app self-messages to avoid echo loops.
   if (msg.senderType && msg.senderType !== 'user') {
     return { action: 'ignore', reason: 'non_user_sender' }
+  }
+  // A personal Web reply arrives here as a user message, even after the sidecar stops.
+  if (hasPersonalAiMarker(msg.text)) {
+    return { action: 'ignore', reason: 'personal_ai_echo' }
   }
 
   const { ownerState, now, defaultRoute, routes } = ctx

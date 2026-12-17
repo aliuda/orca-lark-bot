@@ -1,7 +1,8 @@
 import { extractBotRouteCommand } from '../guard'
 import type { BotRouteEntry } from '../types'
+import { hasPersonalAiMarker } from './ai-marker'
 
-export const PERSONAL_AI_MARKER = '[AI回复]'
+export { PERSONAL_AI_MARKER, formatPersonalAiReply, hasPersonalAiMarker } from './ai-marker'
 export const PERSONAL_MESSAGE_MAX_AGE_MS = 10 * 60 * 1000
 export const PERSONAL_MAX_FUTURE_SKEW_MS = 30_000
 
@@ -46,23 +47,6 @@ export type PersonalGuardDecision =
       triggerKind: PersonalTriggerKind
     }
   | { accepted: false; reason: PersonalRejectReason }
-
-/** True for the fixed tag and whitespace/zero-width variants produced by Feishu rendering. */
-export function hasPersonalAiMarker(text: string): boolean {
-  if (typeof text !== 'string' || !text) return false
-  const normalized = text
-    .normalize('NFKC')
-    .replace(/[\u200B-\u200D\uFEFF]/g, '')
-    .replace(/\s+/g, '')
-  return normalized.includes('[AI回复]') || normalized.includes('[AI]') || normalized.includes('—AI助手回复')
-}
-
-// Detection is deliberately broad, but output always ends with the exact canonical tag.
-export function formatPersonalAiReply(text: string): string {
-  const body = text.trimEnd()
-  if (body.endsWith(PERSONAL_AI_MARKER)) return body
-  return body ? body + '\n\n' + PERSONAL_AI_MARKER : PERSONAL_AI_MARKER
-}
 
 export function evaluatePersonalIncoming(event: PersonalIncomingEvent, config: PersonalGuardConfig): PersonalGuardDecision {
   if (config.enabled !== true) return { accepted: false, reason: 'not_enabled' }

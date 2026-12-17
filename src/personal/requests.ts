@@ -24,6 +24,7 @@ export interface PersonalCallbacks {
 
 interface RequestOptions {
   settings: () => BridgeSettings
+  ownerDmChatId: () => string | undefined
   dispatcher: BotDispatcher
   now: () => number
   self: string
@@ -65,6 +66,8 @@ export class PersonalRequests implements PersonalCallbacks {
         !validId(event.sender_id) || typeof event.text !== 'string' ||
         typeof event.create_time_ms !== 'number' || !Number.isSafeInteger(event.create_time_ms) ||
         (event.chat_type !== 'group' && event.chat_type !== 'p2p')) return
+    // Only the official channel handles the paired DM. Pairing can change mid-connection.
+    if (event.chat_id === this.options.ownerDmChatId()) return
 
     const { defaultRoute, routes } = resolveBotRoutes(settings)
     const prefix = settings.personalWebTriggerPrefix
@@ -115,7 +118,8 @@ export class PersonalRequests implements PersonalCallbacks {
 
   private live(id: string): Target | undefined {
     const target = this.pending.get(id)
-    if (target && this.options.settings().personalWebEnabled && this.options.now() < target.deadline) return target
+    if (target && this.options.settings().personalWebEnabled && this.options.now() < target.deadline &&
+        target.chat !== this.options.ownerDmChatId()) return target
   }
 
   private take(id: string): Target | undefined {

@@ -55,6 +55,13 @@ const fixture = `
         is_backfill:false,chat_id:'personal-chat',chat_type:'group',create_time_ms:Date.now(),
         message_id:'original',text:'/rOtTa confidential request', ...data
       })
+      if (mode === 'paired') {
+        const dm = {chat_type:'p2p',chat_id:'oc_dm'}
+        message({...dm,message_id:'prefix',text:'/anna official'})
+        message({...dm,message_id:'mention',at_self:true,self_tags:['@_user_1'],text:'@_user_1 review'})
+        message({chat_type:'p2p',chat_id:'oc_other',message_id:'other',text:'/anna another DM'})
+        return
+      }
       message({message_id:'other',sender_id:'another'})
       message({message_id:'app',sender_type:'app'})
       message({message_id:'fake',self_user_id:'another',sender_id:'another'})
@@ -116,6 +123,37 @@ test('personal defaults off, status and login do not implicitly opt in or touch 
   await worker.deactivate()
   assert.equal(starts(), 0)
   await assert.rejects(access(dataDir))
+})
+
+function officialDm(transport: MockLarkTransport, messageId: string, text: string) {
+  return transport.simulateIncoming({
+    messageId, chatId: 'oc_dm', chatType: 'p2p', senderOpenId: 'ou_owner', senderType: 'user',
+    messageType: 'text', text, mentions: [], createTimeMs: Date.now(), rawContent: JSON.stringify({ text })
+  })
+}
+
+test('paired Bot DM belongs to the official channel for both prefixes and self mentions', async () => {
+  const { worker, calls, transport, dataDir } = await mount('paired')
+  const { code } = await worker.request('bridge.generatePairingCode')
+  await officialDm(transport, 'om_pair', '/pair ' + code)
+  await officialDm(transport, 'om_trigger', '/anna official')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].payload.message_id, 'om_trigger')
+  await worker.request('personalWeb.enable')
+  await until(() => calls.some(c => c.payload.text.endsWith('another DM')))
+  assert.equal(calls.length, 2)
+  assert.ok(calls[1].payload.request_id.startsWith('pweb_'))
+  assert.equal(JSON.parse(await readFile(join(dataDir, 'ledger.json'), 'utf8')).entries.length, 1)
+})
+
+test('a newly paired Bot DM cannot receive an outstanding personal reply', async () => {
+  const { worker, calls, transport, dataDir, engine } = await mount('paired', true)
+  await until(() => calls.length === 3)
+  const requestId = calls.find(c => c.payload.text.endsWith('official'))!.payload.request_id
+  const { code } = await worker.request('bridge.generatePairingCode')
+  await officialDm(transport, 'om_pair', '/pair ' + code)
+  assert.equal((await engine.handleBotComplete({ requestId, answer: 'late' })).code, 'forbidden')
+  await assert.rejects(access(join(dataDir, 'sends')))
 })
 
 test('personal enable, private QR, guarded webhooks, inline-only tools and coordinated logout', async () => {

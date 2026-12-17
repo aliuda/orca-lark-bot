@@ -11,6 +11,7 @@ import { SidecarProcess, startPython, type Frame } from './sidecar-process'
 export interface SidecarOptions {
   pluginDir: () => string | null
   settings: () => BridgeSettings
+  ownerDmChatId: () => string | undefined
   now: () => number
   dispatcher: BotDispatcher
   ensureCallbacks: () => Promise<void>

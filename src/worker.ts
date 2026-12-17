@@ -260,6 +260,7 @@ export class BridgeWorkerController {
       ...overrides?.personalWeb,
       pluginDir: () => this.pluginDirInfo.pluginDir,
       settings: () => this.settings,
+      ownerDmChatId: () => this.store.getOwnerState().ownerDmChatId,
       now: () => this.nowMs(),
       dispatcher: this.dispatcher,
       ensureCallbacks: async () => {

@@ -2,6 +2,31 @@ import { assert, test } from 'orca/testing'
 import { evaluateIncomingMessage, type GuardContext } from './guard'
 import type { LarkIncomingMessage } from './lark/types'
 
+for (const chatType of ['p2p', 'group'] as const) {
+  test('official guard drops personal AI replies in a paired Owner ' + chatType, () => {
+    const defaultRoute = { name: 'anna', webhookUrl: 'https://hooks.orca.test/default', isDefault: true }
+    const ctx: GuardContext = {
+      ownerState: { ownerOpenId: 'ou_owner', ownerDmChatId: 'oc_dm' },
+      allowedChatIds: ['oc_group'],
+      allowGroupPrefixWithoutMention: true,
+      defaultRoute,
+      routes: [defaultRoute],
+      now: Date.now()
+    }
+    const message: LarkIncomingMessage = {
+      messageId: 'om_message', chatId: chatType === 'p2p' ? 'oc_dm' : 'oc_group', chatType,
+      senderOpenId: 'ou_owner', senderType: 'user', messageType: 'text', mentions: [],
+      text: '/anna hello', rawContent: '{"text":"/anna hello"}', createTimeMs: ctx.now
+    }
+    assert.equal(evaluateIncomingMessage(message, ctx).action, 'dispatch')
+    for (const tag of ['[AI回复]', '[ A I 回 复 ]']) {
+      const text = message.text + '\n\n' + tag
+      assert.deepEqual(evaluateIncomingMessage({ ...message, text, rawContent: JSON.stringify({ text }) }, ctx),
+        { action: 'ignore', reason: 'personal_ai_echo' })
+    }
+  })
+}
+
 test('the creator DM pairs only and tells the Owner how to verify the next DM', () => {
   const defaultRoute = { name: 'MyBot', webhookUrl: 'https://hooks.orca.test/default', isDefault: true }
   const ctx: GuardContext = {
