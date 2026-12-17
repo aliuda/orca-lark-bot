@@ -148,6 +148,11 @@ const MEMBER_ESCALATION_MESSAGE =
  * never becomes an address for proactive or structural tools.
  */
 const UNLISTED_REQUEST_PREFIX = 'unl_'
+const UNLISTED_POLICY_CHANGED: CallbackOutcome = {
+  ok: false,
+  code: 'forbidden',
+  message: 'The unlisted-group policy changed while this request was being accepted; it was closed and nothing was posted to Feishu.'
+}
 const UNLISTED_ESCALATION_MESSAGE =
   'This conversation_key belongs to a single Owner request from a group outside allowedChatIds. Answer it with lark_bridge_complete / lark_bridge_report_progress / lark_bridge_fail on its request_id; threads, item cards, decision cards, notify and images are refused for it.'
 /** `chat_name` sent for direct messages. */
@@ -554,6 +559,13 @@ export class BridgeEngine {
    * orphaned `received` records are still recovered by `initialize()` / sweeps.
    */
   private readonly preparingRequestIds = new Set<string>()
+  /**
+   * Bumped whenever the unlisted-group policy (toggle, Owner pairing, `groupReplyMode`, allowlist)
+   * changes, so a request accepted under an older policy is revoked even if its record was still
+   * being written while the revocation sweep ran.
+   */
+  private unlistedPolicyGeneration = 0
+  private unlistedPolicy = ''
   /** request_ids whose late complete/fail is being posted, so concurrent retries cannot double-post. */
   private readonly lateDeliveries = new Set<string>()
   /** Capability evidence seen during this run (memory only: ignored chatter never touches storage). */
@@ -1175,6 +1187,8 @@ export class BridgeEngine {
     const currentNow = this.now()
 
     const settings = this.getSettings()
+    // Captured before any await: an unlisted-group request accepted across a policy change is revoked.
+    const unlistedGeneration = this.unlistedPolicyGeneration
     const groups = parseAllowedGroups(settings.allowedChatIds)
     // Per-group routing: an allowlisted group with its own webhook sends default-Bot traffic there.
     const { defaultRoute, routes } = this.routesFor(settings, msg.chatType === 'group' ? msg.chatId : undefined, groups)
@@ -1237,6 +1251,14 @@ export class BridgeEngine {
         await this.store.claimMessageId(msg.messageId, currentNow).catch((err) => {
           this.log(`dedupe index write failed for message_id=${msg.messageId} (request record dedupes): ${errText(err)}`)
         })
+        if (accepted.record.unlistedGroup) {
+          // The policy changed while this record was evaluated or written (the sweep may have missed
+          // it): closed for good before anything reaches Feishu or the Bot.
+          const refusal = this.unlistedPolicyGeneration !== unlistedGeneration
+            ? UNLISTED_POLICY_CHANGED
+            : this.scopedAccessRefusal(accepted.record)
+          if (refusal) await this.closeRevokedScopedDelivery(accepted.record, refusal)
+        }
         return { decision, ownerState, claimed: true, accepted }
       }
       // Claim first, owner state second: if the owner write fails the claim is rolled back, so
@@ -1351,6 +1373,11 @@ export class BridgeEngine {
     // Authorized request: its record was durably accepted inside the guard step above.
     const { record, conv, timeoutMs, replyHandle } = gate.accepted!
     const { requestId, targetBot } = record
+    if (record.unlistedGroup && this.isSettled(requestId)) {
+      // Revoked during acceptance (see above): no reaction, no context reads, no dispatch.
+      this.preparingRequestIds.delete(requestId)
+      return done({ handled: true, reason: 'already_settled', requestId })
+    }
     // Group-member (`mem_`) and unlisted-group (`unl_`) requests keep a per-message key with no
     // binding: nothing can address them later.
     if (!replyHandle && !isScopedRequest(record)) {
@@ -1583,8 +1610,8 @@ export class BridgeEngine {
         return { error: { ok: false, code: 'not_found', message: 'Unknown request_id.' } }
       }
       // A group-member request reads only while its group is still opted in (not merely allowlisted);
-      // an unlisted-group request only while the Owner access stays on and was never revoked.
-      const scopedRefusal = this.scopedAccessRefusal(rec)
+      // an unlisted-group request only while it is live and its access was never revoked.
+      const scopedRefusal = this.scopedReadRefusal(rec)
       if (scopedRefusal) return { error: scopedRefusal }
       const settings = this.getSettings()
       return {
@@ -1748,7 +1775,7 @@ export class BridgeEngine {
 
     const canRead = () =>
       !this.privatePairingRefusal(privateOwner) &&
-      !(rec && this.scopedAccessRefusal(rec)) &&
+      !(rec && this.scopedReadRefusal(rec)) &&
       this.evaluateNotifyTarget(resolved.target, rec).allowed
     const denied: CallbackOutcome = { ok: false, code: 'forbidden', message: 'Group access revoked.' }
     if (!canRead()) return denied
@@ -1811,9 +1838,19 @@ export class BridgeEngine {
   }
 
   /** Resolves the conversation of a media tool call and runs the send-time guard. */
-  private mediaTarget(input: { requestId?: string; conversationKey?: string }, what: string): { target: MediaTarget } | { error: CallbackOutcome } {
+  private mediaTarget(
+    input: { requestId?: string; conversationKey?: string },
+    what: string,
+    handles: readonly string[]
+  ): { target: MediaTarget } | { error: CallbackOutcome } {
     const resolved = this.resolveReadTarget(input)
     if ('error' in resolved) return resolved
+    // An unlisted-group request opens only the handles shown in its own context, never ones from
+    // another request in the same group.
+    const rec = resolved.target.record
+    if (rec?.unlistedGroup && handles.some((h) => !this.media.inScope(h, `req:${rec.requestId}`))) {
+      return { error: { ok: false, code: 'forbidden', message: 'Only handles shown in this request can be opened.' } }
+    }
     const privateRefusal = this.privatePairingRefusal(resolved.target.privateOwner)
     if (privateRefusal) return { error: privateRefusal }
     const decision = this.evaluateNotifyTarget(resolved.target, resolved.target.record)
@@ -1851,7 +1888,7 @@ export class BridgeEngine {
     if (asked.length > IMAGE_LIMITS.maxImagesPerCall) {
       return { ok: false, code: 'invalid_params', message: `At most ${IMAGE_LIMITS.maxImagesPerCall} images per call.` }
     }
-    const resolved = this.mediaTarget(input, 'image')
+    const resolved = this.mediaTarget(input, 'image', asked)
     if ('error' in resolved) return resolved.error
     let handles = asked
     if (handles.length === 0) {
@@ -1884,7 +1921,7 @@ export class BridgeEngine {
         message: 'image must be a handle shown in the conversation text, like img_ab12 in [图片 img_ab12].'
       }
     }
-    const resolved = this.mediaTarget(input, 'image')
+    const resolved = this.mediaTarget(input, 'image', [handle])
     if ('error' in resolved) return resolved.error
     return this.afterScopedRead(input.requestId, await this.media.viewOne(handle, resolved.target))
   }
@@ -1900,7 +1937,7 @@ export class BridgeEngine {
         message: 'file must be a handle shown in the conversation text, like file_ab12 in [文件 file_ab12: notes.md].'
       }
     }
-    const resolved = this.mediaTarget(input, 'file')
+    const resolved = this.mediaTarget(input, 'file', [handle])
     if ('error' in resolved) return resolved.error
     return this.afterScopedRead(input.requestId, await this.media.readFile(handle, resolved.target))
   }
@@ -1911,7 +1948,21 @@ export class BridgeEngine {
    */
   private afterScopedRead(requestId: string | undefined, result: CallbackOutcome): CallbackOutcome {
     const rec = requestId ? this.store.getRequest(requestId) : undefined
-    return (rec && this.scopedAccessRefusal(rec)) ?? result
+    return (rec && this.scopedReadRefusal(rec)) ?? result
+  }
+
+  /**
+   * Reads for a scoped request: `scopedAccessRefusal`, and an unlisted-group request must also still
+   * be live (unsettled): once answered, failed or timed out its group can no longer be read.
+   */
+  private scopedReadRefusal(rec: BridgeRequestRecord): CallbackOutcome | undefined {
+    const refusal = this.scopedAccessRefusal(rec)
+    if (refusal || !rec.unlistedGroup || !this.isSettled(rec.requestId)) return refusal
+    return {
+      ok: false,
+      code: 'forbidden',
+      message: 'This request from a group outside allowedChatIds is already settled; its group can no longer be read.'
+    }
   }
 
   /** Reads missing / stale names of allowlisted groups for the panel (sequential, best-effort). */
@@ -2075,12 +2126,12 @@ export class BridgeEngine {
     let memberFramed = false
     if (transport && (msg || ownerDm)) {
       await this.withRequestLock(requestId, async () => {
-        if (this.isSettled(requestId)) return
+        if (this.isSettled(requestId) || this.scopedAccessRefusal(record)) return
         try {
           if (ownerDm) {
             if (this.privatePairingRefusal(ownerDm)) return
             const card = this.buildCard(record, { stage: 'received' })
-            const sent = await this.sendOwnerDmCard(transport, ownerDm, card, requestId)
+            const sent = await this.sendOwnerDmCard(transport, ownerDm, card, requestId, record)
             await this.store.updateRequest(requestId, (cur) => ({
               ...cur,
               progressMessageId: sent.messageId || cur.progressMessageId,
@@ -2302,6 +2353,9 @@ export class BridgeEngine {
         progressHistory: [...cur.progressHistory, { at, stage: input.stage, text: input.text }],
         updatedAt: at
       }))
+      // Re-checked after the write: access may have been revoked meanwhile.
+      const revoked = updated && this.scopedAccessRefusal(updated)
+      if (revoked) return revoked
 
       const transport = this.getTransport()
       if (updated?.progressMessageId && transport) {
@@ -2312,7 +2366,7 @@ export class BridgeEngine {
       } else if (updated && transport && updated.ownerDm) {
         const card = this.buildCard(updated, { stage: 'processing', progressHistory: updated.progressHistory })
         try {
-          const sent = await this.sendOwnerDmCard(transport, updated.ownerDm, card, `${updated.requestId}-progress`)
+          const sent = await this.sendOwnerDmCard(transport, updated.ownerDm, card, `${updated.requestId}-progress`, updated)
           await this.store.updateRequest(updated.requestId, (cur) => ({
             ...cur, progressMessageId: sent.messageId, updatedAt: this.now()
           }))
@@ -3632,7 +3686,10 @@ export class BridgeEngine {
    * paired Owner. Revocation is permanent: a re-enable or restart never revives a revoked request.
    */
   private scopedAccessRefusal(
-    record: Pick<BridgeRequestRecord, 'senderRole' | 'chatId' | 'requestId' | 'memberRevoked' | 'unlistedGroup' | 'unlistedRevoked' | 'senderOpenId'>
+    record: Pick<
+      BridgeRequestRecord,
+      'senderRole' | 'chatId' | 'requestId' | 'memberRevoked' | 'unlistedGroup' | 'unlistedRevoked' | 'senderOpenId' | 'ownerDm'
+    >
   ): CallbackOutcome | undefined {
     if (!isScopedRequest(record)) return undefined
     const settings = this.getSettings()
@@ -3644,13 +3701,17 @@ export class BridgeEngine {
         !stored?.unlistedRevoked &&
         settings.allowOwnerInUnlistedGroups === true &&
         ownerOpenId &&
-        ownerOpenId === record.senderOpenId
+        ownerOpenId === record.senderOpenId &&
+        // Accepted in one `groupReplyMode`, answered in the same one (a switch revokes it).
+        Boolean(record.ownerDm) === (settings.groupReplyMode === 'owner-dm') &&
+        // Still outside the allowlist: allowlisting the group (or removing it again) revokes it.
+        !parseAllowedChatIds(settings.allowedChatIds).includes(record.chatId)
       ) return undefined
       return {
         ok: false,
         code: 'forbidden',
         message:
-          'Owner access to groups outside allowedChatIds is off now for this request (allowOwnerInUnlistedGroups turned off, or the Owner pairing changed); nothing was posted to Feishu.'
+          'Owner access to groups outside allowedChatIds is off now for this request (allowOwnerInUnlistedGroups turned off, Owner pairing, groupReplyMode or allowlist changed); nothing was posted to Feishu.'
       }
     }
     if (
@@ -3707,6 +3768,17 @@ export class BridgeEngine {
    * revive or replay one.
    */
   async closeRevokedScopedRequests(options: { all?: boolean } = {}): Promise<string[]> {
+    // Synchronously, before any await, so an acceptance in flight sees the new generation.
+    const settings = this.getSettings()
+    const owner = this.store.getOwnerState()
+    const policy = JSON.stringify([
+      settings.allowOwnerInUnlistedGroups === true, owner.ownerOpenId ?? '', owner.pairingId ?? '',
+      settings.groupReplyMode, parseAllowedChatIds(settings.allowedChatIds)
+    ])
+    if (options.all || policy !== this.unlistedPolicy) {
+      this.unlistedPolicy = policy
+      this.unlistedPolicyGeneration++
+    }
     await this.store.load()
     const closed: string[] = []
     const forced: CallbackOutcome = {
@@ -3936,15 +4008,12 @@ export class BridgeEngine {
       try {
         reply = existing.ownerDm
           ? {
-              ...(await this.sendOwnerDmCard(transport, existing.ownerDm, card, `${requestId}-late`.slice(0, 50))),
+              ...(await this.sendOwnerDmCard(transport, existing.ownerDm, card, `${requestId}-late`.slice(0, 50), existing)),
               repliedInThread: false
             }
           : await this.postNewMessageWith(
-              guardedSender(cardSender(transport, card), () => {
-                // Re-checked before the reply AND before its new-message fallback.
-                const revoked = this.scopedAccessRefusal(existing)
-                if (revoked) throw new SendRefusedError(revoked)
-              }),
+              // Re-checked before the reply AND before its new-message fallback.
+              this.scopedSender(cardSender(transport, card), existing),
               {
                 chatId: existing.chatId,
                 anchorMessageId: this.replyAnchorFor(existing),
@@ -3952,10 +4021,15 @@ export class BridgeEngine {
                 // A member / unlisted answer in a thread never falls back to a quoted reply or a main-chat message.
                 strictThread: isScopedRequest(existing) && lateInThread
               },
-              `${requestId}-late`
+              `${requestId}-late`,
+              // An unlisted-group answer is a reply to its own message or nothing: never a
+              // standalone top-level card in that group (e.g. after the message was recalled).
+              existing.unlistedGroup ? { fallbackOn: () => false } : {}
             )
       } catch (err) {
         if (err instanceof SendRefusedError) return this.closeRevokedScopedDelivery(existing, err.outcome)
+        const revoked = this.scopedAccessRefusal(existing)
+        if (revoked) return this.closeRevokedScopedDelivery(existing, revoked)
         this.log(`late ${outcome} for ${requestId} could not be posted: ${errText(err)}`)
         return {
           ok: false,
@@ -4123,9 +4197,22 @@ export class BridgeEngine {
     transport: LarkTransport,
     ownerDm: NonNullable<BridgeRequestRecord['ownerDm']>,
     card: Record<string, unknown>,
-    uuid: string
+    uuid: string,
+    record?: BridgeRequestRecord
   ): Promise<LarkReplyResult & { chatId?: string }> {
-    return this.sendOwnerDmWith(cardSender(transport, card), ownerDm, uuid)
+    return this.sendOwnerDmWith(this.scopedSender(cardSender(transport, card), record), ownerDm, uuid)
+  }
+
+  /**
+   * For a group-member / unlisted-group `record`: re-checks its access right before every send
+   * (first try, `open_id` retry and new-message fallbacks alike), throwing `SendRefusedError`.
+   */
+  private scopedSender(sender: OutboundSender, record: BridgeRequestRecord | undefined): OutboundSender {
+    if (!record || !isScopedRequest(record)) return sender
+    return guardedSender(sender, () => {
+      const revoked = this.scopedAccessRefusal(record)
+      if (revoked) throw new SendRefusedError(revoked)
+    })
   }
 
   private async sendOwnerDmWith(
@@ -4272,7 +4359,7 @@ export class BridgeEngine {
       try {
         if (staged.ownerDm) {
           // Never fall back to the group in owner-dm mode: post a fresh card in the Owner DM instead.
-          replyMessageId = (await this.sendOwnerDmCard(transport, staged.ownerDm, card, terminalUuid)).messageId
+          replyMessageId = (await this.sendOwnerDmCard(transport, staged.ownerDm, card, terminalUuid, staged)).messageId
         } else {
           const replyInThread = this.replyInThreadFor(staged)
           const reply = await transport.replyCard({
@@ -4288,6 +4375,7 @@ export class BridgeEngine {
           newThreadId = reply.threadId
         }
       } catch (err) {
+        if (err instanceof SendRefusedError) return this.closeRevokedScopedDelivery(staged, err.outcome)
         lastError = errText(err)
       }
     }
@@ -4296,11 +4384,13 @@ export class BridgeEngine {
     }
 
     // Swap OnIt -> DONE reaction on completion (in-place mode only; owner-dm stays silent in the group).
+    // A scoped request revoked while its answer was on the wire gets no further writes.
+    const accessGone = Boolean(this.scopedAccessRefusal(staged))
     try {
-      if (staged.reactionId) {
+      if (staged.reactionId && !accessGone) {
         await transport.deleteReaction(staged.messageId, staged.reactionId)
       }
-      if (outcome === 'completed' && !staged.ownerDm) {
+      if (outcome === 'completed' && !staged.ownerDm && !accessGone) {
         await transport.addReaction(staged.messageId, 'DONE')
       }
     } catch (err) {

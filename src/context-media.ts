@@ -179,6 +179,11 @@ export class ContextMedia {
     )
   }
 
+  /** Whether `handle` was shown under `scope` (e.g. `req:<request_id>`). */
+  inScope(handle: string, scope: string): boolean {
+    return this.handles.inScope(handle, scope)
+  }
+
   /** Drops the pictures fetched ahead for a request (it settled, or timed out). */
   release(requestId: string): void {
     for (const [handle, entry] of this.prefetched) {

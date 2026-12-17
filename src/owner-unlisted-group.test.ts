@@ -482,8 +482,15 @@ test('e2e negative 5: unlisted groups never become proactive / structural target
   assert.equal(JSON.stringify(history).includes(UNLISTED), false)
   const images = await engine.handleBotGetImages({ requestId })
   assert.equal(images.ok, true, images.message)
-  assert.notEqual((await engine.handleBotGetImage({ requestId, image: 'img_abcd' })).code, 'forbidden')
-  assert.notEqual((await engine.handleBotReadFile({ requestId, file: 'file_abcd' })).code, 'forbidden')
+  // Handles never shown in this request (e.g. another request's) are refused.
+  for (const res of [
+    await engine.handleBotGetImage({ requestId, image: 'img_abcd' }),
+    await engine.handleBotGetImages({ requestId, images: ['img_abcd'] }),
+    await engine.handleBotReadFile({ requestId, file: 'file_abcd' })
+  ]) {
+    assert.equal(res.code, 'forbidden', res.message)
+    assert.match(res.message ?? '', /Only handles shown in this request/)
+  }
   assert.equal((await engine.handleBotComplete({ requestId, answer: '好' })).ok, true)
   assert.equal((await worker.request('bridge.getSnapshot')).threads?.length, 0)
 })
@@ -751,4 +758,168 @@ test('e2e: once the Owner allowlists a group explicitly, normal allowlisted beha
   await transport.simulateIncoming(ownerAt('关掉开关后', { messageId: 'om_after_toggle' }))
   assert.equal(dispatched.length, 3)
   assert.match(dispatched[2].payload.conversation_key, /^conv_/)
+})
+
+// ---------------------------------------------------------------------------------------------
+// Review round 1 (Codex): five boundary fixes
+// ---------------------------------------------------------------------------------------------
+
+test('review fix 1: a groupReplyMode switch (either way) or allowlisting the group revokes unl_ requests for good', async () => {
+  const { worker, host, transport, dispatched, engine, record } = await setup({ settings: { allowOwnerInUnlistedGroups: true } })
+  // In-place request, then owner-dm: no public reply and no DM card either.
+  await transport.simulateIncoming(ownerAt('原地请求', { messageId: 'om_mode_inplace' }))
+  const inPlace = dispatched[0]
+  const writesBefore = writes(transport)
+  await worker.request('bridge.updateSettings', { groupReplyMode: 'owner-dm' })
+  assert.equal(record(inPlace.payload.request_id)?.unlistedRevoked, true)
+  assert.equal(inPlace.options!.canAttempt!(), false)
+  assert.equal((await engine.handleBotComplete({ requestId: inPlace.payload.request_id, answer: '晚了' })).code, 'already_settled')
+  assert.equal(writes(transport), writesBefore, 'nothing posted after switching to owner-dm')
+
+  // Owner-dm request, then back to in-place: revoked as well.
+  await transport.simulateIncoming(ownerAt('私密请求', { messageId: 'om_mode_dm' }))
+  const dm = dispatched[1]
+  assert.match(dm.payload.conversation_key, /^unl_/)
+  const dmWrites = writes(transport)
+  await worker.request('bridge.updateSettings', { groupReplyMode: 'in-place' })
+  assert.equal(record(dm.payload.request_id)?.unlistedRevoked, true)
+  assert.equal((await engine.handleBotProgress({ requestId: dm.payload.request_id, text: 'x' })).code, 'already_settled')
+  assert.equal(writes(transport), dmWrites)
+
+  // Allowlisting the group revokes the old unl_ record; removing it again (and restarting) never revives it.
+  await transport.simulateIncoming(ownerAt('列入白名单前', { messageId: 'om_pre_allow' }))
+  const old = dispatched[2].payload.request_id
+  await worker.request('bridge.updateSettings', { allowedChatIds: `${ALLOWED}\n${UNLISTED}` })
+  assert.equal(record(old)?.unlistedRevoked, true)
+  await worker.request('bridge.updateSettings', { allowedChatIds: ALLOWED })
+  await worker.deactivate()
+  const restarted = await setup({ host })
+  assert.equal(restarted.record(old)?.unlistedRevoked, true)
+  assert.notEqual((await restarted.engine.handleBotComplete({ requestId: old, answer: 'replay' })).ok, true)
+  assert.equal((await restarted.engine.handleBotChatHistory({ requestId: old })).code, 'forbidden')
+  assert.equal(writes(restarted.transport), 0)
+})
+
+test('review fix 2: a late unl_ result never falls back to a standalone top-level card when its message is gone', async () => {
+  const { transport, dispatched, engine, advance } = await setup({ settings: { allowOwnerInUnlistedGroups: true } })
+  await transport.simulateIncoming(ownerAt('会超时（非白名单群）', { messageId: 'om_late_unl' }))
+  await transport.simulateIncoming(ownerAt('会超时（白名单群）', { chatId: 'oc_grp', messageId: 'om_late_grp' }))
+  const [unl, grp] = dispatched.map((d) => d.payload.request_id)
+  advance(61_000)
+  assert.deepEqual((await engine.sweepTimeouts()).sort(), [unl, grp].sort())
+  // Both triggering messages were recalled after the timeout card.
+  transport.failReplyForMessageIds.add('om_late_unl')
+  transport.failReplyForMessageIds.add('om_late_grp')
+  const sends = () => transport.sentCards.filter((c) => c.target.receiveId === UNLISTED).length +
+    transport.cardSends.filter((c) => c.chatId === UNLISTED).length
+
+  const late = await engine.handleBotComplete({ requestId: unl, answer: '迟到的答复' })
+  assert.equal(late.ok, false)
+  assert.equal(late.code, 'delivery_failed', late.message)
+  assert.equal(sends(), 0, 'no top-level card in the unlisted group')
+  // Control: an allowlisted Owner request keeps the existing new-message fallback.
+  const before = transport.cardSends.length + transport.sentCards.length
+  assert.equal((await engine.handleBotComplete({ requestId: grp, answer: '迟到的答复' })).ok, true)
+  assert.ok(transport.cardSends.length + transport.sentCards.length > before)
+})
+
+test('review fix 3: unl_ reads need a live request, and handles never cross requests', async () => {
+  const { transport, dispatched, engine, advance } = await setup({ settings: { allowOwnerInUnlistedGroups: true } })
+  await transport.simulateIncoming(ownerAt('第一个', { messageId: 'om_read_1' }))
+  await transport.simulateIncoming(ownerAt('第二个', { messageId: 'om_read_2' }))
+  const [first, second] = dispatched.map((d) => d.payload.request_id)
+  // A handle shown in the first request's context only.
+  const issue = engine['media'].issuer(UNLISTED, [`req:${first}`])
+  assert.ok(issue)
+  const handle = issue({ kind: 'image', messageId: 'om_read_1', key: 'img_key_1' } as Parameters<typeof issue>[0])!
+  assert.notEqual((await engine.handleBotGetImage({ requestId: first, image: handle })).code, 'forbidden')
+  const crossed = await engine.handleBotGetImage({ requestId: second, image: handle })
+  assert.equal(crossed.code, 'forbidden', crossed.message)
+
+  // Settled (answered): every read on it is refused.
+  assert.equal((await engine.handleBotChatHistory({ requestId: first })).ok, true)
+  assert.equal((await engine.handleBotComplete({ requestId: first, answer: '好' })).ok, true)
+  for (const res of [
+    await engine.handleBotChatHistory({ requestId: first }),
+    await engine.handleBotGetImages({ requestId: first }),
+    await engine.handleBotGetImage({ requestId: first, image: handle }),
+    await engine.handleBotReadFile({ requestId: first, file: 'file_abcd' })
+  ]) {
+    assert.equal(res.code, 'forbidden', res.message)
+  }
+  // Timed out counts as settled too.
+  advance(61_000)
+  await engine.sweepTimeouts()
+  assert.equal((await engine.handleBotChatHistory({ requestId: second })).code, 'forbidden')
+  assert.match((await engine.handleBotGetImages({ requestId: second })).message ?? '', /already settled/)
+})
+
+test('review fix 4: a policy change while the unl_ record is being written revokes it before any Feishu write', async () => {
+  const { worker, transport, dispatched, engine, record } = await setup({ settings: { allowOwnerInUnlistedGroups: true } })
+  const store = engine['store']
+  const save = store.saveRequest.bind(store)
+  let savedId = ''
+  store.saveRequest = async (rec: BridgeRequestRecord) => {
+    if (rec.unlistedGroup && !savedId) {
+      savedId = rec.requestId
+      // Off and on again before the record exists: the sweep cannot see it, the generation can.
+      await worker.request('bridge.setOwnerUnlistedGroupAccess', { enabled: false })
+      await worker.request('bridge.setOwnerUnlistedGroupAccess', { enabled: true })
+    }
+    return save(rec)
+  }
+  await transport.simulateIncoming(ownerAt('竞态', { messageId: 'om_race' }))
+  assert.ok(savedId)
+  assert.equal(dispatched.length, 0, 'the Bot is never woken')
+  assert.equal(writes(transport), 0, 'no reaction, no card')
+  assert.equal(record(savedId)?.unlistedRevoked, true)
+  assert.equal(record(savedId)?.status, 'posted')
+  assert.equal((await engine.handleBotComplete({ requestId: savedId, answer: 'x' })).code, 'already_settled')
+  // The next message under the (unchanged) current policy works.
+  await transport.simulateIncoming(ownerAt('之后', { messageId: 'om_after_race' }))
+  assert.equal(dispatched.length, 1)
+})
+
+test('review fix 5: unlisted access is re-checked right before the open_id retry and follow-up reactions', async () => {
+  const { worker, transport, dispatched, engine } = await setup({ settings: { allowOwnerInUnlistedGroups: true, groupReplyMode: 'owner-dm' } })
+  const revokeDuring = () => {
+    void worker.request('bridge.setOwnerUnlistedGroupAccess', { enabled: false })
+    return (async () => {
+      for (let i = 0; i < 200 && (await engine.getSnapshot()).allowOwnerInUnlistedGroups; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 1))
+      }
+    })()
+  }
+  // The received card's DM chat_id send fails while access is revoked: the open_id retry must not go out.
+  const targets: string[] = []
+  const sendCard = transport.sendCard.bind(transport)
+  transport.sendCard = async (params) => {
+    targets.push(params.target.receiveIdType)
+    if (params.target.receiveIdType === 'chat_id') {
+      await revokeDuring()
+      throw new Error('chat_id rejected')
+    }
+    return sendCard(params)
+  }
+  await transport.simulateIncoming(ownerAt('私密进度', { messageId: 'om_dm_retry' }))
+  transport.sendCard = sendCard
+  assert.deepEqual(targets, ['chat_id'], 'no open_id retry after revocation')
+  assert.equal(dispatched.length, 0, 'revoked before dispatch: the Bot is never woken')
+  assert.equal(transport.sentCards.length, 0)
+
+  // In place: the answer was on the wire when access was revoked -> no OnIt removal, no DONE.
+  await worker.request('bridge.updateSettings', { groupReplyMode: 'in-place' })
+  await worker.request('bridge.setOwnerUnlistedGroupAccess', { enabled: true })
+  await transport.simulateIncoming(ownerAt('原地答复', { messageId: 'om_inplace_react' }))
+  const inPlace = dispatched[0].payload.request_id
+  const reactionsBefore = transport.reactions.length
+  const replyCard = transport.replyCard.bind(transport)
+  transport.replyCard = async (params) => {
+    const res = await replyCard(params)
+    await revokeDuring()
+    return res
+  }
+  await engine.handleBotComplete({ requestId: inPlace, answer: '答复' })
+  transport.replyCard = replyCard
+  assert.equal(transport.reactions.length, reactionsBefore, 'no reaction writes after revocation')
 })
