@@ -67,7 +67,7 @@ const fixture = `
           message({chat_id:'7450003',message_id:'71005',text:'/anna unlisted'})
           message({chat_id:'7450003',message_id:'71005',text:'/anna unlisted'})
         } else {
-          message({chat_id:'7450004',message_id:'71006',text:'/anna fallback'})
+          message({chat_id:'7450004',message_id:'71006',root_id:'0',text:'/anna fallback'})
         }
         // Ordered wire marker, so tests know accept() has started for every frame.
         frame({event:'reconnecting'})
@@ -88,7 +88,7 @@ const fixture = `
       message({message_id:'echo',text:'/anna loop [AI回复]'})
       message({message_id:'typed',text:'@self plain'})
       message({message_id:'old',create_time_ms:Date.now()-601000})
-      message({}); message({})
+      message({root_id:'existing-root'}); message({root_id:'existing-root'})
       message({message_id:'mention',at_self:true,self_tags:['@_user_1'],text:'@_user_1 review'})
     } else if (cmd === 'send_reply') {
       fs.appendFileSync('sends', JSON.stringify(params)+'\\n')
@@ -225,7 +225,8 @@ for (const state of ['connected', 'offline'] as const) {
     assert.equal((await engine.handleBotComplete({ requestId, answer: 'answer' })).ok, true)
     assert.equal((await engine.handleBotComplete({ requestId, answer: 'duplicate' })).ok, false)
     assert.deepEqual(JSON.parse(await readFile(ledger, 'utf8')).entries.map((e: {status: string}) => e.status), ['sent'])
-    assert.equal(JSON.parse(await readFile(join(dataDir, 'sends'), 'utf8')).chat_id, '7450004')
+    const sent = JSON.parse(await readFile(join(dataDir, 'sends'), 'utf8'))
+    assert.deepEqual([sent.chat_id, sent.root_id, sent.parent_id], ['7450004', '71006', '71006'])
   })
 }
 
@@ -306,6 +307,7 @@ test('personal enable, private QR, guarded webhooks, inline-only tools and coord
   assert.equal(sends.length, 1)
   const sent = JSON.parse(sends[0])
   assert.equal(sent.chat_id, 'personal-chat')
+  assert.equal(sent.root_id, 'existing-root')
   assert.equal(sent.parent_id, 'original')
   assert.ok(sent.text.includes(PERSONAL_AI_MARKER))
   assert.equal(transport.cardReplies.length, 0)

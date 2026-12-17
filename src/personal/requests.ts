@@ -129,7 +129,7 @@ export class PersonalRequests implements PersonalCallbacks {
     const { ttl, chat, chatType, parent, promptText, targetBot, webhookUrl } = candidate
     const target: Target = {
       key, chat, parent,
-      root: validId(event.root_id) ? event.root_id : parent,
+      root: validId(event.root_id) && event.root_id !== '0' ? event.root_id : parent,
       deadline: now() + ttl,
       timer: setTimeout(() => this.pending.delete(id), ttl)
     }

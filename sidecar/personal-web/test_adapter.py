@@ -100,6 +100,7 @@ class AdapterTests(unittest.TestCase):
         class Client:
             def __init__(self, auth):
                 self.loop, self._gateway_post = Mock(), Mock()
+                self.is_thread_chat = Mock(return_value=False)
                 self.opens = 0
 
             async def connect_websocket(self, callback):
@@ -173,15 +174,54 @@ class AdapterTests(unittest.TestCase):
             self.adapter.connect({"user_id": self.owner})
         self.adapter.on_state.assert_called_once_with("disconnected")
 
-    def test_exact_parent_no_thread_no_read_and_no_fallback_on_timeout(self):
+    def check_reply(self, chat_type, root, parent, topic=False):
+        event = self.event(chat_type=chat_type, msg_id=parent, root_id=root)
+        self.assertEqual(event["chat_type"], "p2p" if chat_type == 1 else "group")
         client = self.adapter.client = Mock()
+        client.is_thread_chat.return_value = topic
+        self.adapter.builders, self.adapter.ids = Mock(), Mock()
+        self.adapter.builders.decode_put_message_response.return_value = "789"
+        result = self.adapter.send_reply(event["chat_id"], "answer [AI回复]",
+                                         event["root_id"] or parent, event["message_id"])
+        self.assertEqual(result, {"message_id": "789"})
+        client.is_thread_chat.assert_called_once_with("23")
+        request = self.proto.PutMessageRequest.FromString.return_value
+        self.assertEqual((request.rootId, request.parentId), (root or parent, parent))
+        if topic:
+            request.ClearField.assert_called_once_with("isReplyInThread")
+        else:
+            self.assertIs(request.isReplyInThread, True)
+            request.ClearField.assert_not_called()
+        packet = self.adapter.builders.build_send_message_packet.return_value
+        self.assertIs(packet.payload, request.SerializeToString.return_value)
+        client._gateway_post.assert_called_once_with(packet)
+        client.mark_read.assert_not_called()
+
+    def test_regular_group_starts_thread(self):
+        self.check_reply(2, "", "456")
+
+    def test_regular_group_quotes_child_in_existing_thread(self):
+        self.check_reply(2, "123", "456")
+
+    def test_p2p_starts_thread(self):
+        self.check_reply(1, "", "456")
+
+    def test_topic_group_uses_native_reply_without_thread_flag(self):
+        self.check_reply(2, "123", "456", topic=True)
+
+    def test_legacy_topic_group_uses_native_reply(self):
+        self.check_reply(3, "", "456", topic=True)
+
+    def test_exact_parent_no_read_and_no_fallback_on_timeout(self):
+        client = self.adapter.client = Mock()
+        client.is_thread_chat.return_value = False
         self.adapter.builders, self.adapter.ids = Mock(), Mock()
         client._gateway_post.side_effect = TimeoutError()
         with self.assertRaises(TimeoutError):
             self.adapter.send_reply("chat", "answer [AI回复]", "root", "parent")
         request = self.proto.PutMessageRequest.FromString.return_value
         self.assertEqual((request.rootId, request.parentId), ("root", "parent"))
-        request.ClearField.assert_called_once_with("isReplyInThread")
+        self.assertIs(request.isReplyInThread, True)
         client._gateway_post.assert_called_once()
         client.mark_read.assert_not_called()
         client.send_msg.assert_not_called()

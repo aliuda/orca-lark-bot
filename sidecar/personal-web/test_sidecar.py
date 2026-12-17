@@ -362,7 +362,8 @@ class SidecarTests(unittest.TestCase):
         self.assertFalse(bridge.dispatch(dict(request, text="untagged"))["ok"])
         adapter.send_reply.assert_not_called()
         self.assertEqual(bridge.dispatch(dict(request, text="tagged [AI回复]"))["code"], "SEND_UNCERTAIN")
-        adapter.send_reply.assert_called_once()
+        adapter.send_reply.assert_called_once_with("chat", "tagged [AI回复]", root_id="root", parent_id="parent")
+        self.assertEqual(adapter.mark_read_calls, 0)
 
     def test_invalid_session_permissions_and_secret_bearing_exceptions(self):
         bridge, adapter = self.make_sidecar()

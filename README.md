@@ -440,7 +440,7 @@ node scripts/personal-web.mjs logout
 
 - `personalWebEnabled=false` 时不启动 Python、不安装依赖、不读取个人会话。通道独立于官方机器人的认主和连接设置。登录后仅处理该账号**自己实时发出**的文本或富文本。忽略其他人、应用、补发历史、超过 10 分钟的消息、普通聊天和含 AI 标记的消息。无需拉历史，不调用已读接口。
 - 显式 `/<BotName> 问题` 使用现有 `targetBot` / `botRoutes`，忽略大小写。富文本选择自己形成的真实 @ 提及交给默认 Bot，手打的 @名字无效。可在 Orca 插件设置的 `personalWebTriggerPrefix` 填 `/ai` 给默认 Bot 加别名，已有 Bot 同名时优先。
-- Bot 收到一次性的 `pweb_` 请求，请用 `lark_bridge_complete` 一次返回完整的纯文本答案。进度不发到飞书，失败、超时、断开后不补发。禁用话题、按钮、事项卡、提问、主动推送和发图。每条回复末尾固定加 `[AI回复]`。唤醒 Bot 前即写入持久锁，发送超时或结果不明时永久保留锁，可能漏回，绝不重发。
+- Bot 收到一次性的 `pweb_` 请求，请用 `lark_bridge_complete` 一次返回完整的纯文本答案。普通群和私聊默认在触发消息下开启话题，已有话题内的回复沿用原话题并引用触发消息。话题群使用原生回复。进度不发到飞书，失败、超时、断开后不补发。禁用 Bot 主动开话题、按钮、事项卡、提问、主动推送和发图。每条回复末尾固定加 `[AI回复]`。唤醒 Bot 前即写入持久锁，发送超时或结果不明时永久保留锁，可能漏回，绝不重发。
 - 独立目录 `~/.orca-lark-bot-bridge/personal-web/` 权限为 `0700`，`session.json` 是仅本机当前用户可读写的明文文件（`0600`）。退出保留依赖、校验后的上游文件和去重账本。上游 [cv-cat/LarkAgentX](https://github.com/cv-cat/LarkAgentX) 没有开源许可证，本仓库不分发其源码。首次启用按 [upstream.json](sidecar/personal-web/upstream.json) 中固定的提交下载并逐文件核验 SHA-256，再次启动时复核。缺失、篡改或多出的文件会阻止加载。本仓库的 MIT 许可不涵盖该上游项目。
 - 后端 RPC 无需参数。CLI 的 `enable` 先运行 `python3 -I -B sidecar/personal-web/installer.py --prepare` 创建私有环境，然后调用 `personalWeb.enable`。其余命令对应 `personalWeb.login`、`personalWeb.status`、`personalWeb.disable`、`personalWeb.logout`。例如 `orca plugin dev request . personalWeb.status --environment local --json`。只有登录请求向调用方返回一次性二维码，状态和面板均不含凭证。
 
