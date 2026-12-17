@@ -5,7 +5,7 @@ import type { CallbackOutcome } from '../bot/callback-server'
 import type { BotDispatcher } from '../bot/webhook-dispatcher'
 import type { BridgeSettings, PersonalWebLogin, PersonalWebStatus } from '../types'
 import { PersonalDeliveryLedger } from './ledger'
-import { personalRefusal, PersonalRequests, type PersonalCallbacks } from './requests'
+import { personalUnavailable, PersonalRequests, type PersonalCallbacks } from './requests'
 import { SidecarProcess, startPython, type Frame } from './sidecar-process'
 
 export interface SidecarOptions {
@@ -20,15 +20,19 @@ export interface SidecarOptions {
 }
 
 type ErrorCode = NonNullable<PersonalWebStatus['error']>
+const RESTART_DELAYS = [1000, 2000, 5000, 10_000, 30_000]
 
 /** A separate lifetime from the official Feishu transport. Only enable() starts a process. */
 export class SidecarManager implements PersonalCallbacks {
   private current: PersonalWebStatus = { enabled: false, state: 'disabled' }
   private child?: SidecarProcess
   private requests?: PersonalRequests
+  private openingState?: 'connected' | 'reconnecting'
   private starting?: Promise<void>
   private loggingIn?: Promise<PersonalWebLogin>
   private pollTimer?: ReturnType<typeof setTimeout>
+  private restartTimer?: ReturnType<typeof setTimeout>
+  private restartAttempt = 0
   private closing = Promise.resolve()
   private readonly dir: string
 
@@ -47,6 +51,12 @@ export class SidecarManager implements PersonalCallbacks {
 
   enable(): void {
     if (this.current.enabled && this.current.state !== 'error') return
+    clearTimeout(this.restartTimer)
+    this.restartAttempt = 0
+    this.launch()
+  }
+
+  private launch(): void {
     this.current = { enabled: true, state: 'starting' }
     const start = this.current
     this.starting = this.start(start)
@@ -68,14 +78,30 @@ export class SidecarManager implements PersonalCallbacks {
       if (this.current !== start) return
       phase = 'python'
       const spawned = (this.options.spawn ?? startPython)(pluginDir, this.dir)
+      const startedAt = this.options.now()
       child = this.child = new SidecarProcess(spawned, (frame) => {
         if (!child || this.child !== child) return
         if (frame.event === 'message') {
           void this.requests?.accept(frame).catch(() => {})
         }
+        if (frame.event === 'reconnecting' || frame.event === 'connected') {
+          // The socket can change state before the connect response identifies the account.
+          if (!this.requests) this.openingState = frame.event
+          else this.current = { enabled: true, state: frame.event }
+        }
         if (frame.event === 'disconnected' || frame.event === 'error') this.fault(child, 'sidecar')
       }, (reason) => {
-        if (child) this.fault(child, reason)
+        if (!child || this.child !== child) return
+        this.fault(child, reason)
+        // Only unexpected process/pipe failures get a restart. Never replay pending sends.
+        if (reason !== 'sidecar' || !this.current.enabled) return
+        if (this.options.now() - startedAt >= 60_000) this.restartAttempt = 0
+        const delay = RESTART_DELAYS[this.restartAttempt++]
+        if (delay !== undefined) {
+          this.restartTimer = setTimeout(() => {
+            if (this.current.enabled) this.launch()
+          }, delay)
+        }
       })
       phase = 'install'
       const install = await child.request('install', {}, 90_000)
@@ -144,7 +170,8 @@ export class SidecarManager implements PersonalCallbacks {
       const result = await child.request('connect', {}, 60_000)
       if (this.child !== child) return
       const self = result.user_id
-      if (typeof self !== 'string' || !self.trim() || result.connected !== true) throw new Error()
+      if (typeof self !== 'string' || !self.trim() ||
+          (result.connected !== true && result.reconnecting !== true)) throw new Error()
       this.requests = new PersonalRequests({
         ...this.options, self,
         ledger: new PersonalDeliveryLedger(join(this.dir, 'ledger.json')),
@@ -154,7 +181,8 @@ export class SidecarManager implements PersonalCallbacks {
           if (result.sent !== true || typeof result.message_id !== 'string' || !result.message_id.trim()) throw new Error()
         }
       })
-      this.current = { enabled: true, state: 'connected' }
+      const state = this.openingState ?? (result.reconnecting === true ? 'reconnecting' : 'connected')
+      this.current = { enabled: true, state }
     } catch {
       this.fault(child, phase)
     }
@@ -167,7 +195,9 @@ export class SidecarManager implements PersonalCallbacks {
   }
 
   private detach(): void {
+    clearTimeout(this.restartTimer)
     clearTimeout(this.pollTimer)
+    this.openingState = undefined
     this.loggingIn = undefined
     this.requests?.close()
     this.requests = undefined
@@ -198,14 +228,14 @@ export class SidecarManager implements PersonalCallbacks {
   }
 
   progress(id: string): CallbackOutcome {
-    return this.requests?.progress(id) ?? personalRefusal()
+    return this.requests?.progress(id) ?? personalUnavailable()
   }
 
   fail(id: string): CallbackOutcome {
-    return this.requests?.fail(id) ?? personalRefusal()
+    return this.requests?.fail(id) ?? personalUnavailable()
   }
 
   async complete(id: string, answer: string): Promise<CallbackOutcome> {
-    return this.requests?.complete(id, answer) ?? personalRefusal()
+    return this.requests?.complete(id, answer) ?? personalUnavailable()
   }
 }

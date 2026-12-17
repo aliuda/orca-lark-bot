@@ -82,7 +82,7 @@ class Sidecar:
         self.input = input_stream or sys.stdin
         self.output = output_stream or sys.stdout
         self.log_output = log_stream or sys.stderr
-        self.connected = False
+        self.connection_state = "disconnected"
         self.login_state = "logged_out"
         self.user_id: Optional[str] = None
         self.session: Optional[Dict[str, Any]] = None
@@ -226,16 +226,16 @@ class Sidecar:
             sys.dont_write_bytecode = True
             sys.path.insert(0, self.upstream_dir)
             from adapter import LarkXAdapter
-            self.adapter = LarkXAdapter(self.emit_message, self.save_session, self._disconnected)
+            self.adapter = LarkXAdapter(self.emit_message, self.save_session, self._connection_changed)
         return self.adapter
 
-    def _disconnected(self):
-        self.connected = False
-        self.emit("disconnected")
+    def _connection_changed(self, state):
+        self.connection_state = state
+        self.emit(state)
 
     def _disconnect_adapter(self) -> None:
         adapter, self.adapter = self.adapter, None
-        self.connected = False
+        self.connection_state = "disconnected"
         if adapter is not None:
             try:
                 adapter.disconnect()
@@ -248,7 +248,7 @@ class Sidecar:
     def _status(self, params: Mapping[str, Any]) -> Dict[str, Any]:
         return {
             "protocol": PROTOCOL_VERSION,
-            "connected": self.connected,
+            "connected": self.connection_state == "connected",
             "logged_in": self.session is not None or os.path.lexists(self.session_path),
         }
 
@@ -261,7 +261,7 @@ class Sidecar:
         return {"installed": True, "files": result["files"]}
 
     def _login_start(self, params: Mapping[str, Any]) -> Dict[str, Any]:
-        if self.connected or self.session is not None:
+        if self.connection_state != "disconnected" or self.session is not None:
             raise SidecarError("ALREADY_LOGGED_IN", "logout before switching accounts")
         result = self._get_adapter().login_start()
         self.login_state = "waiting"
@@ -276,11 +276,18 @@ class Sidecar:
 
     def _connect(self, params: Mapping[str, Any]) -> Dict[str, Any]:
         session = self.session or self.load_session()
-        if not session or not self.user_id or self.connected:
+        if not session or not self.user_id or self.connection_state != "disconnected":
             raise SidecarError("INVALID_STATE", "a signed-in, disconnected account is required")
-        self._get_adapter().connect(session)
-        self.connected = True
-        return {"connected": True, "user_id": self.user_id}
+        self.connection_state = "connecting"
+        try:
+            self._get_adapter().connect(session)
+        except Exception:
+            self._disconnect_adapter()
+            raise
+        if self.connection_state == "connecting":
+            self.connection_state = "connected"
+        state = self.connection_state
+        return {"connected": state == "connected", "reconnecting": state == "reconnecting", "user_id": self.user_id}
 
     def _disconnect(self, params: Mapping[str, Any]) -> Dict[str, Any]:
         self._disconnect_adapter()
@@ -291,11 +298,13 @@ class Sidecar:
         chat_id = params.get("chat_id")
         text = params.get("text")
         root_id, parent_id = params.get("root_id"), params.get("parent_id")
-        if not self.connected or not all(isinstance(i, str) and i.strip() for i in (chat_id, root_id, parent_id)):
-            raise SidecarError("INVALID_PARAMS", "a connected account and quoted reply target are required")
+        if self.adapter is None or self.session is None or not all(
+            isinstance(i, str) and i.strip() for i in (chat_id, root_id, parent_id)
+        ):
+            raise SidecarError("INVALID_PARAMS", "an authenticated account and quoted reply target are required")
         if not isinstance(text, str) or not text.rstrip().endswith("[AI回复]"):
             raise SidecarError("INVALID_PARAMS", "fixed AI marker is required")
-        result = self._get_adapter().send_reply(chat_id, text, root_id=root_id, parent_id=parent_id)
+        result = self.adapter.send_reply(chat_id, text, root_id=root_id, parent_id=parent_id)
         message_id = result.get("message_id")
         if not isinstance(message_id, str) or not message_id.strip() or message_id.startswith("-"):
             raise SidecarError("SEND_UNCERTAIN", "delivery unconfirmed, do not retry")

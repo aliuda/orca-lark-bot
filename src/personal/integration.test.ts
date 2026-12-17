@@ -152,7 +152,7 @@ test('a newly paired Bot DM cannot receive an outstanding personal reply', async
   const requestId = calls.find(c => c.payload.text.endsWith('official'))!.payload.request_id
   const { code } = await worker.request('bridge.generatePairingCode')
   await officialDm(transport, 'om_pair', '/pair ' + code)
-  assert.equal((await engine.handleBotComplete({ requestId, answer: 'late' })).code, 'forbidden')
+  assert.equal((await engine.handleBotComplete({ requestId, answer: 'late' })).code, 'already_settled')
   await assert.rejects(access(join(dataDir, 'sends')))
 })
 
@@ -182,6 +182,8 @@ test('personal enable, private QR, guarded webhooks, inline-only tools and coord
     engine.handleBotItemCard({conversationKey, card:{}}),
     engine.handleBotNotify({conversationKey, text:'test'}),
     engine.handleBotSendImage({conversationKey, imagePath:'/no/file.png'}),
+    engine.handleBotChatHistory({requestId}),
+    engine.handleBotChatHistory({conversationKey}),
     engine.handleBotComplete({requestId, answer:'bad', replyMode:'thread'})
   ])) assert.equal(refused.code, 'forbidden')
   const card = await engine.acceptCardAction({operatorOpenId:'ou_owner', value:{conversation_key:conversationKey}})
@@ -190,6 +192,7 @@ test('personal enable, private QR, guarded webhooks, inline-only tools and coord
   assert.equal((await engine.handleBotProgress({requestId, text:'working'})).ok, true)
   const results = await Promise.all(['done', 'duplicate'].map(answer => engine.handleBotComplete({requestId, answer})))
   assert.equal(results.filter(r => r.ok).length, 1)
+  assert.equal(results.find(r => !r.ok)?.code, 'already_settled')
   const sends = (await readFile(join(dataDir, 'sends'), 'utf8')).trim().split('\n')
   assert.equal(sends.length, 1)
   const sent = JSON.parse(sends[0])
@@ -212,14 +215,20 @@ test('personal enable, private QR, guarded webhooks, inline-only tools and coord
   assert.equal(engine.getSnapshot().connection.state, 'connected')
 })
 
-test('crash during send keeps the lock across restart, rejects all stale completions and disables cleanly', async () => {
+test('crash during send auto-restarts without replaying the send or accepting stale completions', async () => {
   const first = await mount('uncertain', true)
   await until(() => first.calls.length >= 2)
   const requestId = first.calls[0].payload.request_id
   const input = { requestId, answer:'one attempt' }
-  assert.equal((await first.engine.handleBotComplete(input)).ok, false)
-  assert.equal((await first.engine.handleBotComplete(input)).ok, false)
+  assert.equal((await first.engine.handleBotComplete(input)).code, 'unavailable')
+  assert.deepEqual(await first.engine.handleBotComplete(input), {
+    ok: false, code: 'unavailable', message: 'Personal Web sidecar is not connected.'
+  })
+  await until(async () => first.starts() === 2 && (await first.worker.request('personalWeb.status')).state === 'connected')
+  assert.equal((await first.engine.handleBotComplete(input)).code, 'not_found')
+  assert.equal(first.calls.length, 2)
   await first.worker.deactivate()
+  assert.equal(first.exits(), 2)
   const second = await mount('ok', true, first.dataDir)
   await until(async () => (await second.worker.request('personalWeb.status')).state === 'connected')
   assert.equal((await second.engine.handleBotComplete(input)).ok, false)
@@ -246,17 +255,25 @@ for (const mode of ['missing', 'crash', 'hang']) {
     assert.equal(calls.length, 1)
     assert.equal((await engine.handleBotComplete({requestId:calls[0].payload.request_id, answer:'official reply'})).ok, true)
     assert.ok(transport.cardReplies.length > 0)
+    if (mode === 'crash') {
+      await worker.request('personalWeb.disable')
+      await new Promise(resolve => setTimeout(resolve, 1100))
+      assert.equal(starts(), 1)
+    }
     await worker.deactivate()
     assert.equal(exits(), 1)
     assert.ok(!JSON.stringify(worker.logs).includes('private-fixture-data'))
   })
 }
 
-test('real Python NDJSON and authenticated HTTP complete round trip with an offline adapter', async () => {
+test('persisted opt-in restores the session and MCP completes inline once across a WebSocket drop', async () => {
   const dataDir = await root()
+  const session = JSON.stringify({ user_id: 'owner', cookies: { mock: 'offline' } })
+  await writeFile(join(dataDir, 'session.json'), session, {mode:0o600})
   const calls: BotDispatchPayload[] = []
+  let now = Date.now()
   const offline = `
-import sys, time, threading, pathlib
+import sys, time, threading, pathlib, json
 sys.path.insert(0, 'sidecar/personal-web')
 from sidecar import Sidecar
 class Offline:
@@ -264,21 +281,28 @@ class Offline:
         message = dict(message_id='m', chat_id='c', chat_type='p2p', sender_id='owner',
                        sender_type='user', self_user_id='owner', create_time_ms=int(time.time()*1000),
                        text='/ai test', is_backfill=False, at_self=False)
-        threading.Timer(0.1, bridge.emit_message, (message,)).start()
+        def push():
+            for i in range(5):
+                bridge.emit_message(dict(message, message_id=str(i)))
+            bridge._connection_changed('reconnecting')
+        threading.Timer(0.1, push).start()
     def send_reply(self, chat_id, text, root_id, parent_id):
-        assert (chat_id, root_id, parent_id) == ('c', 'm', 'm')
-        (pathlib.Path(sys.argv[1])/'reply').write_text(text, encoding='utf8')
+        assert chat_id == 'c' and root_id == parent_id
+        with (pathlib.Path(sys.argv[1])/'reply').open('a', encoding='utf8') as out:
+            print(json.dumps([parent_id, text]), file=out)
+        if parent_id == '0':
+            bridge._connection_changed('connected')
         return {'message_id':'42'}
     def disconnect(self):
         pass
 bridge = Sidecar(sys.argv[1], adapter=Offline())
 bridge._install = lambda params: {'installed':True}
-bridge.save_session({'user_id':'owner', 'cookies':{'mock':'offline'}})
 bridge.run()
 `
   main.setWorkerTestOverrides({
     personalWeb: { dataDir, spawn: () => spawn('python3', ['-B', '-u', '-c', offline, dataDir]) },
     runtimeFilePath: null,
+    now: () => now,
     createDispatcher: () => ({
       async dispatch(payload) { calls.push(payload); return { accepted:true } }
     })
@@ -288,17 +312,53 @@ bridge.run()
     personalWebEnabled:true, personalWebTriggerPrefix:'/ai'
   }})
   const worker = await mountWorker(main, { host })
-  await until(() => calls.length === 1)
+  await until(async () => calls.length === 5 && (await worker.request('personalWeb.status')).state === 'reconnecting')
+  assert.ok(calls.every(c => c.request_id.startsWith('pweb_')))
   const server = main.getActiveBridgeController()!.getCallbackServer()!
+  const headers = { Authorization:'Bearer ' + server.getToken(), 'Content-Type':'application/json' }
+  const complete = async (request_id: string, reply_mode?: string) => {
+    const response = await fetch(server.getCallbackUrl() + '/mcp', {
+      method: 'POST', headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'lark_bridge_complete', arguments: { request_id, answer: 'offline answer', reply_mode } }
+      })
+    })
+    assert.equal(response.status, 200)
+    const { result } = await response.json() as { result: { isError: boolean, content: { text: string }[] } }
+    const outcome = JSON.parse(result.content[0].text)
+    assert.equal(result.isError, !outcome.ok)
+    return outcome
+  }
+  assert.equal((await complete(calls[0].request_id, 'thread')).code, 'forbidden')
+  for (const [i, mode] of ['inline', undefined].entries()) {
+    const id = calls[i].request_id
+    assert.deepEqual(await complete(id, mode), { ok: true, reply_mode: 'inline' })
+    assert.deepEqual(await complete(id, mode), {
+      ok: false, code: 'already_settled', message: 'Personal Web request was already answered or cancelled.'
+    })
+    assert.deepEqual(await worker.request('personalWeb.status'), { enabled: true, state: 'connected' })
+  }
   const send = () => fetch(server.getCallbackUrl() + '/callback/complete', {
-    method:'POST',
-    headers:{ Authorization:'Bearer ' + server.getToken(), 'Content-Type':'application/json' },
-    body:JSON.stringify({request_id:calls[0].request_id, answer:'offline answer'})
+    method:'POST', headers,
+    body:JSON.stringify({request_id:calls[2].request_id, answer:'offline answer'})
   })
   assert.equal((await send()).status, 200)
-  assert.equal((await send()).status, 403)
-  assert.equal(await readFile(join(dataDir, 'reply'), 'utf8'), 'offline answer\n\n' + PERSONAL_AI_MARKER)
+  assert.equal((await send()).status, 409)
+  const engine = main.getActiveBridgeController()!.engine
+  assert.ok((await engine.handleBotFail({requestId:calls[3].request_id, error:'cancelled'})).ok)
+  assert.equal((await complete(calls[3].request_id)).code, 'already_settled')
+  now += 86_400_000
+  for (const id of [calls[4].request_id, 'pweb_unknown']) {
+    assert.deepEqual(await complete(id), {
+      ok: false, code: 'not_found', message: 'Personal Web request not found or expired.'
+    })
+  }
+  const replies = (await readFile(join(dataDir, 'reply'), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(replies, ['0', '1', '2'].map(id => [id, 'offline answer\n\n' + PERSONAL_AI_MARKER]))
+  assert.equal(await readFile(join(dataDir, 'session.json'), 'utf8'), session)
   await worker.request('personalWeb.logout')
+  assert.equal((await complete(calls[0].request_id)).code, 'unavailable')
   await assert.rejects(access(join(dataDir, 'session.json')))
 })
 

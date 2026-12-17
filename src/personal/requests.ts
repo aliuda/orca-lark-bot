@@ -16,6 +16,10 @@ export function personalRefusal(): CallbackOutcome {
   return { ok: false, code: 'forbidden', message: 'Personal Web only supports one inline text answer via complete.' }
 }
 
+export function personalUnavailable(): CallbackOutcome {
+  return { ok: false, code: 'unavailable', message: 'Personal Web sidecar is not connected.' }
+}
+
 export interface PersonalCallbacks {
   complete(id: string, answer: string): Promise<CallbackOutcome>
   progress(id: string): CallbackOutcome
@@ -48,6 +52,7 @@ function validId(id: unknown): id is string {
 /** Per authenticated connection. No personal identities, prompts or answers enter BridgeStore. */
 export class PersonalRequests implements PersonalCallbacks {
   private readonly pending = new Map<string, Target>()
+  private readonly settled = new Set<string>()
   private closed = false
 
   constructor(private readonly options: RequestOptions) {}
@@ -56,6 +61,7 @@ export class PersonalRequests implements PersonalCallbacks {
     this.closed = true
     for (const target of this.pending.values()) clearTimeout(target.timer)
     this.pending.clear()
+    this.settled.clear()
   }
 
   async accept(event: Frame): Promise<void> {
@@ -98,7 +104,7 @@ export class PersonalRequests implements PersonalCallbacks {
       key, chat: event.chat_id, parent: event.message_id,
       root: validId(event.root_id) ? event.root_id : event.message_id,
       deadline: now() + ttl,
-      timer: setTimeout(() => this.take(id), ttl)
+      timer: setTimeout(() => this.pending.delete(id), ttl)
     }
     this.pending.set(id, target)
     const chatType: FeishuChatType = event.chat_type
@@ -110,38 +116,46 @@ export class PersonalRequests implements PersonalCallbacks {
         target_bot: route.name, message_id: id, received_at: new Date(now()).toISOString(),
         text: '[Personal Web · 只用 lark_bridge_complete 一次性回复纯文本，原会话内所有人可见]\n' + decision.promptText
       }, { webhookUrl: route.webhookUrl, canAttempt: () => false })
-      if (!result.accepted) this.take(id)
+      if (!result.accepted) this.target(id, 'take')
     } catch {
-      this.take(id)
+      this.target(id, 'take')
     }
   }
 
-  private live(id: string): Target | undefined {
+  private target(id: string, action: 'peek' | 'take'): Target | undefined {
     const target = this.pending.get(id)
-    if (target && this.options.settings().personalWebEnabled && this.options.now() < target.deadline &&
-        target.chat !== this.options.ownerDmChatId()) return target
+    if (!target) return
+    const inTime = this.options.now() < target.deadline
+    const allowed = this.options.settings().personalWebEnabled && target.chat !== this.options.ownerDmChatId()
+    if (action === 'peek' && inTime && allowed) return target
+    clearTimeout(target.timer)
+    this.pending.delete(id)
+    if (!inTime) return
+    // Only remember opaque ids. Eviction changes diagnostics, never the durable send lock.
+    this.settled.add(id)
+    if (this.settled.size > 2000) this.settled.delete(this.settled.values().next().value!)
+    if (allowed) return target
   }
 
-  private take(id: string): Target | undefined {
-    const target = this.live(id)
-    clearTimeout(this.pending.get(id)?.timer)
-    this.pending.delete(id)
-    return target
+  private missing(id: string): CallbackOutcome {
+    return this.settled.has(id)
+      ? { ok: false, code: 'already_settled', message: 'Personal Web request was already answered or cancelled.' }
+      : { ok: false, code: 'not_found', message: 'Personal Web request not found or expired.' }
   }
 
   progress(id: string): CallbackOutcome {
-    return this.live(id) ? { ok: true } : personalRefusal()
+    return this.target(id, 'peek') ? { ok: true } : this.missing(id)
   }
 
   fail(id: string): CallbackOutcome {
-    return this.take(id) ? { ok: true } : personalRefusal()
+    return this.target(id, 'take') ? { ok: true } : this.missing(id)
   }
 
   async complete(id: string, answer: string): Promise<CallbackOutcome> {
     if (!answer.trim()) return { ok: false, code: 'invalid_params' }
     // Take synchronously, before any await. Never put the target back, even on transport errors.
-    const target = this.take(id)
-    if (!target) return personalRefusal()
+    const target = this.target(id, 'take')
+    if (!target) return this.missing(id)
     try {
       await this.options.send({
         chat_id: target.chat, root_id: target.root, parent_id: target.parent,
