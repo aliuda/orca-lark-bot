@@ -36,6 +36,7 @@ import {
 import type { LarkTransport, LarkTransportStatus } from './lark/types'
 import { currentModuleUrl, resolvePluginDir, UNRESOLVED_PLUGIN_DIR, type PluginDirInfo } from './plugin-dir'
 import { SidecarManager, type SidecarOptions } from './personal/sidecar-manager'
+import { OfficialYield } from './personal/official-yield'
 import type { RouteEditResult, ScopeHelper, SettingsPatch } from './protocol'
 import {
   appendAllowedChatId,
@@ -81,6 +82,7 @@ const EVENT_SNAPSHOT_COALESCE_MS = 2_000
 
 export interface WorkerTestOverrides {
   personalWeb?: Pick<SidecarOptions, 'dataDir' | 'spawn'>
+  yieldWindowMs?: number
   createTransport?: (settings: BridgeSettings, appSecret: string) => Promise<LarkTransport>
   createDispatcher?: (getSettings: () => BridgeSettings) => BotDispatcher
   runtimeFilePath?: string | null
@@ -256,8 +258,14 @@ export class BridgeWorkerController {
         log: (msg) => this.orca.log(msg)
       })
 
+    const officialYield = new OfficialYield(
+      () => !this.stopped && this.transportStatus.state === 'connected',
+      () => this.nowMs(),
+      overrides?.yieldWindowMs
+    )
     this.personal = new SidecarManager({
       ...overrides?.personalWeb,
+      officialYield,
       pluginDir: () => this.pluginDirInfo.pluginDir,
       settings: () => this.settings,
       ownerDmChatId: () => this.store.getOwnerState().ownerDmChatId,
@@ -269,6 +277,7 @@ export class BridgeWorkerController {
     })
     this.engine = new BridgeEngine({
       personal: this.personal,
+      officialYield,
       store: this.store,
       getSettings: () => this.settings,
       hasAppSecret: () => Boolean(this.appSecret && this.appSecret.trim().length > 0),

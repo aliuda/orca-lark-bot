@@ -5,6 +5,7 @@ import { findBotRouteByName, isHttpWebhookUrl, isValidBotName, resolveBotRoutes 
 import type { BridgeSettings, FeishuChatType } from '../types'
 import { evaluatePersonalIncoming, formatPersonalAiReply } from './guard'
 import type { PersonalDeliveryLedger } from './ledger'
+import type { OfficialYield } from './official-yield'
 import type { Frame } from './sidecar-process'
 
 const PREFIX = 'pweb_'
@@ -27,6 +28,7 @@ export interface PersonalCallbacks {
 }
 
 interface RequestOptions {
+  officialYield: OfficialYield
   settings: () => BridgeSettings
   ownerDmChatId: () => string | undefined
   dispatcher: BotDispatcher
@@ -59,21 +61,25 @@ export class PersonalRequests implements PersonalCallbacks {
 
   close(): void {
     this.closed = true
+    this.options.officialYield.cancelWaits()
     for (const target of this.pending.values()) clearTimeout(target.timer)
     this.pending.clear()
     this.settled.clear()
   }
 
-  async accept(event: Frame): Promise<void> {
-    const { self, ledger, dispatcher, now } = this.options
+  private pairedDm(chat: string): boolean {
+    return this.options.officialYield.connected() && chat === this.options.ownerDmChatId()
+  }
+
+  private evaluate(event: Frame) {
+    const { self, now } = this.options
     const settings = this.options.settings()
     if (this.closed || !validId(event.message_id) || !validId(event.chat_id) ||
         event.self_user_id !== self || event.sender_type !== 'user' || event.is_backfill !== false ||
         !validId(event.sender_id) || typeof event.text !== 'string' ||
         typeof event.create_time_ms !== 'number' || !Number.isSafeInteger(event.create_time_ms) ||
         (event.chat_type !== 'group' && event.chat_type !== 'p2p')) return
-    // Only the official channel handles the paired DM. Pairing can change mid-connection.
-    if (event.chat_id === this.options.ownerDmChatId()) return
+    if (this.pairedDm(event.chat_id)) return
 
     const { defaultRoute, routes } = resolveBotRoutes(settings)
     const prefix = settings.personalWebTriggerPrefix
@@ -92,30 +98,50 @@ export class PersonalRequests implements PersonalCallbacks {
     if (!decision.accepted) return
     const route = findBotRouteByName(routes, decision.targetBot)
     if (!route || !isHttpWebhookUrl(route.webhookUrl) || this.pending.size >= 128) return
+    const chatType: FeishuChatType = event.chat_type
+    return {
+      chatType, chat: event.chat_id, parent: event.message_id, createTimeMs: event.create_time_ms,
+      promptText: decision.promptText, targetBot: route.name, webhookUrl: route.webhookUrl,
+      ttl: settings.requestTimeoutSec * 1000
+    }
+  }
+
+  async accept(event: Frame): Promise<void> {
+    const { self, ledger, dispatcher, now, officialYield } = this.options
+    let candidate = this.evaluate(event)
+    if (!candidate) return
+    const key = createHash('sha256').update(JSON.stringify([self, candidate.parent])).digest('hex')
+    if (ledger.isLocked(key)) return
+    const yieldResult = officialYield.shouldYield(key, candidate)
+    if (yieldResult === true) return
+    if (yieldResult !== false) {
+      if (await yieldResult) return
+      // Pairing, opt-in, prefix, webhook and available slots can all change while waiting.
+      candidate = this.evaluate(event)
+      if (!candidate) return
+    }
 
     // Persist the delivery reservation even before waking the Bot. A crash at any later step
     // loses this reply rather than admitting a duplicate trigger or an uncertain retry.
-    const key = createHash('sha256').update(JSON.stringify([self, event.message_id])).digest('hex')
     if (!ledger.acquireSendLock(key)) return
 
     const id = PREFIX + randomUUID()
-    const ttl = settings.requestTimeoutSec * 1000
+    const { ttl, chat, chatType, parent, promptText, targetBot, webhookUrl } = candidate
     const target: Target = {
-      key, chat: event.chat_id, parent: event.message_id,
-      root: validId(event.root_id) ? event.root_id : event.message_id,
+      key, chat, parent,
+      root: validId(event.root_id) ? event.root_id : parent,
       deadline: now() + ttl,
       timer: setTimeout(() => this.pending.delete(id), ttl)
     }
     this.pending.set(id, target)
-    const chatType: FeishuChatType = event.chat_type
     try {
       const result = await dispatcher.dispatch({
         request_id: id, conversation_key: PREFIX + randomUUID(),
         source: 'message', chat_type: chatType, chat_name: 'Personal Web',
         sender_role: 'owner', sender_name: 'Owner', is_owner: true,
-        target_bot: route.name, message_id: id, received_at: new Date(now()).toISOString(),
-        text: '[Personal Web · 只用 lark_bridge_complete 一次性回复纯文本，原会话内所有人可见]\n' + decision.promptText
-      }, { webhookUrl: route.webhookUrl, canAttempt: () => false })
+        target_bot: targetBot, message_id: id, received_at: new Date(now()).toISOString(),
+        text: '[Personal Web · 只用 lark_bridge_complete 一次性回复纯文本，原会话内所有人可见]\n' + promptText
+      }, { webhookUrl, canAttempt: () => false })
       if (!result.accepted) this.target(id, 'take')
     } catch {
       this.target(id, 'take')
@@ -126,7 +152,7 @@ export class PersonalRequests implements PersonalCallbacks {
     const target = this.pending.get(id)
     if (!target) return
     const inTime = this.options.now() < target.deadline
-    const allowed = this.options.settings().personalWebEnabled && target.chat !== this.options.ownerDmChatId()
+    const allowed = this.options.settings().personalWebEnabled && !this.pairedDm(target.chat)
     if (action === 'peek' && inTime && allowed) return target
     clearTimeout(target.timer)
     this.pending.delete(id)

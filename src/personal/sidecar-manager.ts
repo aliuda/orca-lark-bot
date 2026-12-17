@@ -5,10 +5,12 @@ import type { CallbackOutcome } from '../bot/callback-server'
 import type { BotDispatcher } from '../bot/webhook-dispatcher'
 import type { BridgeSettings, PersonalWebLogin, PersonalWebStatus } from '../types'
 import { PersonalDeliveryLedger } from './ledger'
+import type { OfficialYield } from './official-yield'
 import { personalUnavailable, PersonalRequests, type PersonalCallbacks } from './requests'
 import { SidecarProcess, startPython, type Frame } from './sidecar-process'
 
 export interface SidecarOptions {
+  officialYield: OfficialYield
   pluginDir: () => string | null
   settings: () => BridgeSettings
   ownerDmChatId: () => string | undefined
