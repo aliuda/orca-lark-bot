@@ -13,7 +13,8 @@ def live_message(raw: Mapping[str, Any], owner: str, since_ms: int, proto: Any) 
     """Only the live callback calls this. Never forward another user's content over the pipe."""
     if not owner or raw.get("from_id") != owner or raw.get("sender_type", "user") != "user":
         return None
-    if raw.get("msg_type_name") not in ("TEXT", "POST") or raw.get("chat_type") not in (1, 2):
+    # New topic groups use GROUP with a thread chatMode, older groups use TOPIC_GROUP (3).
+    if raw.get("msg_type_name") not in ("TEXT", "POST") or raw.get("chat_type") not in (1, 2, 3):
         return None
     if raw.get("is_backfill") or raw.get("backfill") or raw.get("is_history"):
         return None
@@ -195,13 +196,17 @@ class LarkXAdapter:
         return {"state": "connected" if opened.is_set() else "reconnecting"}
 
     def send_reply(self, chat_id, text, root_id, parent_id):
-        # send_msg(root_id=...) can open a thread. Reuse the verified text builder, with an
-        # explicit quoted parent and no thread flag. Exactly one call, no fallback on ambiguity.
+        # Match LarkClient.send_msg for all chats, but quote the actual trigger even
+        # when it is a child of an existing root. Never retry with a different mode.
+        topic_group = self.client.is_thread_chat(chat_id)
         packet = self.builders.build_send_message_packet(text, chat_id, self.ids.generate_long_request_id())
         request = self.proto.PutMessageRequest.FromString(packet.payload)
         request.rootId = root_id
         request.parentId = parent_id
-        request.ClearField("isReplyInThread")
+        if topic_group:
+            request.ClearField("isReplyInThread")
+        else:
+            request.isReplyInThread = True
         packet.payload = request.SerializeToString()
         response = self.client._gateway_post(packet)
         message_id = self.builders.decode_put_message_response(response)

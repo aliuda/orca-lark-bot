@@ -55,6 +55,24 @@ const fixture = `
         is_backfill:false,chat_id:'personal-chat',chat_type:'group',create_time_ms:Date.now(),
         message_id:'original',text:'/rOtTa confidential request', ...data
       })
+      if (mode === 'yield' || mode === 'fallback') {
+        if (mode === 'yield') {
+          const dm = {chat_type:'p2p',chat_id:'7450001'}
+          message({...dm,message_id:'71001',text:'/ANNA hi'})
+          message({...dm,message_id:'71002',text:'plain DM'})
+          message({...dm,message_id:'71003',text:'/anna'})
+          message({...dm,message_id:'71007',text:'/ai alias'})
+          message({...dm,message_id:'71008',text:'@Owner review',at_self:true,self_tags:['@Owner']})
+          message({chat_id:'7450002',message_id:'71004',text:' /anna：测试   一下 '})
+          message({chat_id:'7450003',message_id:'71005',text:'/anna unlisted'})
+          message({chat_id:'7450003',message_id:'71005',text:'/anna unlisted'})
+        } else {
+          message({chat_id:'7450004',message_id:'71006',root_id:'0',text:'/anna fallback'})
+        }
+        // Ordered wire marker, so tests know accept() has started for every frame.
+        frame({event:'reconnecting'})
+        return
+      }
       if (mode === 'paired') {
         const dm = {chat_type:'p2p',chat_id:'oc_dm'}
         message({...dm,message_id:'prefix',text:'/anna official'})
@@ -70,7 +88,7 @@ const fixture = `
       message({message_id:'echo',text:'/anna loop [AI回复]'})
       message({message_id:'typed',text:'@self plain'})
       message({message_id:'old',create_time_ms:Date.now()-601000})
-      message({}); message({})
+      message({root_id:'existing-root'}); message({root_id:'existing-root'})
       message({message_id:'mention',at_self:true,self_tags:['@_user_1'],text:'@_user_1 review'})
     } else if (cmd === 'send_reply') {
       fs.appendFileSync('sends', JSON.stringify(params)+'\\n')
@@ -80,12 +98,13 @@ const fixture = `
   })
 `
 
-async function mount(mode = 'ok', enabled = false, dir?: string) {
+async function mount(mode = 'ok', enabled = false, dir?: string, yieldWindowMs?: number) {
   const dataDir = dir ?? join(await root(), 'data')
   const calls: { payload: BotDispatchPayload; url?: string }[] = []
   const transport = new MockLarkTransport({ botOpenId: 'ou_bot' })
   let starts = 0, exits = 0
   main.setWorkerTestOverrides({
+    yieldWindowMs,
     personalWeb: { dataDir, spawn: () => {
       starts++
       const child = mode === 'missing'
@@ -106,6 +125,10 @@ async function mount(mode = 'ok', enabled = false, dir?: string) {
   const host = mockHost({
     settings: {
       appId: 'cli_app', autoConnect: true, targetBot: 'anna', webhookUrl: 'https://bot.test/default',
+      ...(mode === 'yield' ? {
+        allowedChatIds: 'oc_allow', allowGroupPrefixWithoutMention: true, allowOwnerInUnlistedGroups: true,
+        personalWebTriggerPrefix: '/ai'
+      } : {}),
       botRoutes: 'Rotta=https://bot.test/extra', ...(enabled ? { personalWebEnabled: true } : {})
     },
     secrets: { [main.SECRET_APP_SECRET]: 'official-credential' }
@@ -129,6 +152,93 @@ function officialDm(transport: MockLarkTransport, messageId: string, text: strin
   return transport.simulateIncoming({
     messageId, chatId: 'oc_dm', chatType: 'p2p', senderOpenId: 'ou_owner', senderType: 'user',
     messageType: 'text', text, mentions: [], createTimeMs: Date.now(), rawContent: JSON.stringify({ text })
+  })
+}
+
+for (const first of ['official', 'personal']) {
+  test(first + ' first: only official dispatches Owner DM, allowed and unlisted groups across ID spaces', async () => {
+    const { worker, transport, calls, dataDir } = await mount('yield')
+    const { code } = await worker.request('bridge.generatePairingCode')
+    await officialDm(transport, 'om_pair', '/pair ' + code)
+    async function official() {
+      await officialDm(transport, 'om_dm', '/anna hi')
+      await officialDm(transport, 'om_plain', 'plain DM')
+      await officialDm(transport, 'om_empty', '/anna')
+      await officialDm(transport, 'om_alias', '/ai alias')
+      await transport.simulateIncoming({
+        messageId: 'om_self', chatId: 'oc_dm', chatType: 'p2p', senderOpenId: 'ou_owner',
+        senderType: 'user', messageType: 'text', text: '@_user_1 review', createTimeMs: Date.now(),
+        mentions: [{ key: '@_user_1', openId: 'ou_owner' }], rawContent: '{}'
+      })
+      for (const [chatId, text] of [['oc_allow', '/anna 测试\n一下'], ['oc_unl', '/anna unlisted']]) {
+        await transport.simulateIncoming({
+          messageId: 'om_' + chatId, chatId, chatType: 'group', senderOpenId: 'ou_owner',
+          senderType: 'user', rawSenderType: 'user', messageType: 'text', text, mentions: [],
+          createTimeMs: Math.floor(Date.now() / 1000), rawContent: JSON.stringify({ text })
+        })
+      }
+    }
+    if (first === 'official') await official()
+    await worker.request('personalWeb.enable')
+    await until(async () => (await worker.request('personalWeb.status')).state === 'reconnecting')
+    if (first === 'personal') {
+      await new Promise(resolve => setTimeout(resolve, 200))
+      assert.equal(calls.length, 0)
+      await assert.rejects(access(join(dataDir, 'ledger.json')))
+      await official()
+    }
+    await new Promise(resolve => setTimeout(resolve, 700))
+    assert.deepEqual(calls.map(c => c.payload.message_id),
+      ['om_dm', 'om_plain', 'om_alias', 'om_self', 'om_oc_allow', 'om_oc_unl'])
+    assert.ok(calls.every(c => c.payload.target_bot === 'anna' && !c.payload.request_id.startsWith('pweb_')))
+    assert.equal(calls[0].payload.text, 'hi')
+    assert.equal(calls[1].payload.text, 'plain DM')
+    await assert.rejects(access(join(dataDir, 'ledger.json')))
+    await assert.rejects(access(join(dataDir, 'sends')))
+  })
+}
+
+for (const state of ['connected', 'offline'] as const) {
+  test('personal fallback completes once with official ' + state, async () => {
+    const { worker, transport, calls, dataDir, engine } = await mount('fallback', false, undefined,
+      state === 'offline' ? 60_000 : 350)
+    const { code } = await worker.request('bridge.generatePairingCode')
+    await officialDm(transport, 'om_pair', '/pair ' + code)
+    // Mere receipt (bare prefix disallowed) must not suppress a matching trigger.
+    await transport.simulateIncoming({
+      messageId: 'om_ignored', chatId: 'oc_ignored', chatType: 'group', senderOpenId: 'ou_owner',
+      senderType: 'user', rawSenderType: 'user', messageType: 'text', text: '/anna fallback',
+      mentions: [], createTimeMs: Date.now(), rawContent: '{}'
+    })
+    transport.simulateStatus(state)
+    await worker.request('personalWeb.enable')
+    await until(async () => (await worker.request('personalWeb.status')).state === 'reconnecting')
+    const ledger = join(dataDir, 'ledger.json')
+    if (state === 'connected') {
+      assert.equal(calls.length, 0)
+      await assert.rejects(access(ledger))
+      await until(() => calls.length > 0)
+    }
+    assert.equal(calls.length, 1)
+    const requestId = calls[0].payload.request_id
+    assert.ok(requestId.startsWith('pweb_'))
+    assert.equal((await engine.handleBotComplete({ requestId, answer: 'answer' })).ok, true)
+    assert.equal((await engine.handleBotComplete({ requestId, answer: 'duplicate' })).ok, false)
+    assert.deepEqual(JSON.parse(await readFile(ledger, 'utf8')).entries.map((e: {status: string}) => e.status), ['sent'])
+    const sent = JSON.parse(await readFile(join(dataDir, 'sends'), 'utf8'))
+    assert.deepEqual([sent.chat_id, sent.root_id, sent.parent_id], ['7450004', '71006', '71006'])
+  })
+}
+
+for (const action of ['disable', 'logout', 'unload']) {
+  test(action + ' cancels personal coordination before the delivery lock', async () => {
+    const { worker, calls, dataDir } = await mount('fallback', true, undefined, 350)
+    await until(async () => (await worker.request('personalWeb.status')).state === 'reconnecting')
+    if (action === 'unload') await worker.deactivate()
+    else await worker.request('personalWeb.' + action)
+    await new Promise(resolve => setTimeout(resolve, 400))
+    assert.equal(calls.length, 0)
+    await assert.rejects(access(join(dataDir, 'ledger.json')))
   })
 }
 
@@ -197,6 +307,7 @@ test('personal enable, private QR, guarded webhooks, inline-only tools and coord
   assert.equal(sends.length, 1)
   const sent = JSON.parse(sends[0])
   assert.equal(sent.chat_id, 'personal-chat')
+  assert.equal(sent.root_id, 'existing-root')
   assert.equal(sent.parent_id, 'original')
   assert.ok(sent.text.includes(PERSONAL_AI_MARKER))
   assert.equal(transport.cardReplies.length, 0)

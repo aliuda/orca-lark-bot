@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { CallbackOutcome } from './bot/callback-server'
+import { officialPrompt, type OfficialYield } from './personal/official-yield'
 import { isPersonalKey, personalRefusal, personalUnavailable, type PersonalCallbacks } from './personal/requests'
 import type { BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
 import {
@@ -220,6 +221,7 @@ const IDLE_REGISTRATION: AppRegistrationSnapshot = { state: 'idle' }
 const UNRESOLVED_SETUP: SetupSnapshot = { pluginDir: null, mcpBridgePath: null, pluginDirSource: 'unresolved' }
 
 export interface BridgeEngineOptions {
+  officialYield?: OfficialYield
   personal?: PersonalCallbacks
   store: BridgeStore
   getSettings: () => BridgeSettings
@@ -528,6 +530,7 @@ export class BridgeEngine {
   private readonly getTransport: () => LarkTransport | null
   private readonly getDispatcher: () => BotDispatcher
   private readonly personal?: PersonalCallbacks
+  private readonly officialYield?: OfficialYield
   private readonly getConnectionSnapshot: () => ConnectionSnapshot
   private readonly getRegistrationSnapshot: () => AppRegistrationSnapshot
   private readonly getSetupSnapshot: () => SetupSnapshot
@@ -601,6 +604,7 @@ export class BridgeEngine {
     this.getTransport = options.getTransport
     this.getDispatcher = options.getDispatcher
     this.personal = options.personal
+    this.officialYield = options.officialYield
     this.getConnectionSnapshot = options.getConnectionSnapshot
     this.getRegistrationSnapshot = options.getRegistrationSnapshot ?? (() => IDLE_REGISTRATION)
     this.getSetupSnapshot = options.getSetupSnapshot ?? (() => UNRESOLVED_SETUP)
@@ -1393,6 +1397,14 @@ export class BridgeEngine {
       // Revoked during acceptance (see above): no reaction, no context reads, no dispatch.
       this.preparingRequestIds.delete(requestId)
       return done({ handled: true, reason: 'already_settled', requestId })
+    }
+    // Signal durable Owner acceptance before Phase 2 can block on Feishu I/O.
+    if (this.officialYield && decision.senderRole === 'owner' && isHttpWebhookUrl(decision.webhookUrl) &&
+        (!origin || origin.live())) {
+      this.officialYield.record({
+        chatType: msg.chatType, createTimeMs: msg.createTimeMs,
+        targetBot, promptText: officialPrompt(msg, decision.promptText, settings.personalWebTriggerPrefix)
+      })
     }
     // Group-member (`mem_`) and unlisted-group (`unl_`) requests keep a per-message key with no
     // binding: nothing can address them later.
