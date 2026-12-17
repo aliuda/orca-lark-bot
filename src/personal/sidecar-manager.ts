@@ -1,7 +1,7 @@
 import { chmod, lstat, mkdir, readdir, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import type { CallbackOutcome } from '../bot/callback-server'
+import type { CallbackOutcome, ChatHistoryInput } from '../bot/callback-server'
 import type { BotDispatcher } from '../bot/webhook-dispatcher'
 import type { BridgeSettings, PersonalWebLogin, PersonalWebStatus } from '../types'
 import { PersonalDeliveryLedger } from './ledger'
@@ -14,6 +14,7 @@ export interface SidecarOptions {
   pluginDir: () => string | null
   settings: () => BridgeSettings
   ownerDmChatId: () => string | undefined
+  historyRedactor: () => (text: string) => string
   now: () => number
   dispatcher: BotDispatcher
   ensureCallbacks: () => Promise<void>
@@ -177,6 +178,10 @@ export class SidecarManager implements PersonalCallbacks {
       this.requests = new PersonalRequests({
         ...this.options, self,
         ledger: new PersonalDeliveryLedger(join(this.dir, 'ledger.json')),
+        read: async (params) => {
+          if (this.child !== child) throw new Error()
+          return child.request('chat_history', params, params.light ? 2500 : 21_000)
+        },
         send: async (params: Frame) => {
           if (this.child !== child) throw new Error()
           const result = await child.request('send_reply', params, 20_000)
@@ -227,6 +232,10 @@ export class SidecarManager implements PersonalCallbacks {
         this.current = { enabled: false, state: 'error', error: 'logout' }
       }
     }
+  }
+
+  async history(input: ChatHistoryInput): Promise<CallbackOutcome> {
+    return this.requests?.history(input) ?? personalUnavailable()
   }
 
   progress(id: string): CallbackOutcome {

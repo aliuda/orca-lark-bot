@@ -252,6 +252,33 @@ class SidecarTests(unittest.TestCase):
     def lines(self, stream):
         return [json.loads(line) for line in stream.getvalue().splitlines() if line.strip()]
 
+    def test_read_only_history_requires_session_and_survives_reconnect(self):
+        sidecar, adapter = self.make_sidecar()
+        page = dict(messages=[{"content": "private history"}], has_more=False,
+                    next_before_position=None, scanned_positions=5)
+        adapter.chat_history = mock.Mock(return_value=page)
+        request = dict(cmd="chat_history", chat_id="23", before_position=6, max_position=8, limit=5)
+        self.assertFalse(sidecar.dispatch(request)["ok"])
+        sidecar.save_session({"user_id": "123", "cookies": {"session": self.SECRET_COOKIE}})
+        self.assertFalse(sidecar.dispatch(request)["ok"])
+        self.assertTrue(sidecar.dispatch({"cmd": "connect"})["ok"])
+        sidecar._connection_changed("reconnecting")
+        for bad in (0, -2, True, "7", 1.1):
+            self.assertEqual(sidecar.dispatch(dict(request, before_position=bad))["code"], "INVALID_PARAMS")
+        result = sidecar.dispatch(request)
+        self.assertEqual(result["result"], page)
+        self.assertNotIn("messages", result)  # Keep the bounded NDJSON frame to a single copy.
+        adapter.chat_history.assert_called_once_with("23", before_position=6, max_position=8,
+                                                     limit=5, light=False, parent_id=None)
+        adapter.chat_history.side_effect = TimeoutError("private history")
+        error = sidecar.dispatch(request)
+        self.assertFalse(error["ok"])
+        self.assertNotIn("private history", str(error) + self.errors.getvalue() + self.output.getvalue())
+        self.assertTrue(sidecar.dispatch({"cmd": "ping"})["ok"])
+        sidecar.dispatch({"cmd": "logout"})
+        self.assertFalse(sidecar.dispatch(request)["ok"])
+        self.assertEqual(adapter.mark_read_calls, 0)
+
     def test_session_0600_redaction_and_atomic_logout_wipe(self):
         sidecar, adapter = self.make_sidecar()
         sidecar.save_session(

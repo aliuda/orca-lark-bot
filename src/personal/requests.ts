@@ -1,20 +1,28 @@
 import { createHash, randomUUID } from 'node:crypto'
-import type { CallbackOutcome } from '../bot/callback-server'
+import type { CallbackOutcome, ChatHistoryInput } from '../bot/callback-server'
 import type { BotDispatcher } from '../bot/webhook-dispatcher'
+import { truncateRunes } from '../lark/message-content'
+import {
+  composePromptWithContext, formatMessageTime, HISTORY_HEADER, neutralizeReferenceText,
+  QUOTED_HEADER, RECENT_HEADER, sanitizeGroupMemberName, UNTRUSTED_CONTEXT_CLOSE, UNTRUSTED_CONTEXT_OPEN,
+  type MessageContext
+} from '../lark/message-context'
 import { findBotRouteByName, isHttpWebhookUrl, isValidBotName, resolveBotRoutes } from '../routes'
 import type { BridgeSettings, FeishuChatType } from '../types'
 import { evaluatePersonalIncoming, formatPersonalAiReply } from './guard'
 import type { PersonalDeliveryLedger } from './ledger'
 import type { OfficialYield } from './official-yield'
-import type { Frame } from './sidecar-process'
+import { isFrame, type Frame } from './sidecar-process'
 
 const PREFIX = 'pweb_'
+const HISTORY_BUDGET = 1000
+const LIMIT_NOTE = 'Personal Web history limit reached (1,000 messages per request).'
 export function isPersonalKey(key?: string): boolean {
   return Boolean(key?.startsWith(PREFIX))
 }
 
 export function personalRefusal(): CallbackOutcome {
-  return { ok: false, code: 'forbidden', message: 'Personal Web only supports one inline text answer via complete.' }
+  return { ok: false, code: 'forbidden', message: 'Personal Web allows only current-group history and one inline answer via complete.' }
 }
 
 export function personalUnavailable(): CallbackOutcome {
@@ -22,6 +30,7 @@ export function personalUnavailable(): CallbackOutcome {
 }
 
 export interface PersonalCallbacks {
+  history(input: ChatHistoryInput): Promise<CallbackOutcome>
   complete(id: string, answer: string): Promise<CallbackOutcome>
   progress(id: string): CallbackOutcome
   fail(id: string): CallbackOutcome
@@ -35,10 +44,16 @@ interface RequestOptions {
   now: () => number
   self: string
   ledger: PersonalDeliveryLedger
+  read: (params: Frame) => Promise<Frame>
+  historyRedactor: () => (text: string) => string
   send: (params: Frame) => Promise<void>
 }
 
 interface Target {
+  conversationKey: string
+  triggerPosition?: number
+  historyBudgetUsed: number
+  reading: boolean
   key: string
   chat: string
   parent: string
@@ -49,6 +64,33 @@ interface Target {
 
 function validId(id: unknown): id is string {
   return typeof id === 'string' && id.length > 0 && id.length <= 128 && !/\s/.test(id)
+}
+
+function position(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
+function transcript(page: Frame, target: Target, before: number, limit: number, redact: (s: string) => string, parentId?: string) {
+  if (!Array.isArray(page.messages)) throw new Error('Invalid history page')
+  const lines = new Map<number, string>()
+  const clean = (text: string) => redact(text).replace(/https?:\/\/[^\s"'<>]*(?:webhook|\/hook\/)[^\s"'<>]*/gi, '[redacted-url]')
+  function line(row: unknown): string | undefined {
+    if (!isFrame(row) || !position(row.position) || row.position >= before || row.msg_id === target.parent ||
+        (row.chat_id !== undefined && row.chat_id !== target.chat) || typeof row.content !== 'string') return
+    const created = Number(row.create_time)
+    const stamp = formatMessageTime(created > 1e12 ? created : created * 1000)
+    const sender = sanitizeGroupMemberName(typeof row.sender === 'string' ? clean(row.sender) : undefined)
+    return `[${stamp || '?'}] ${sender}: ${truncateRunes(clean(row.content).replace(/\s+/g, ' '), 400)}`
+  }
+  let quote = parentId && isFrame(page.quoted) && page.quoted.msg_id === parentId ? line(page.quoted) : undefined
+  for (const row of page.messages) {
+    const text = line(row)
+    if (!text) continue
+    if (parentId && row.msg_id === parentId) quote = text
+    else lines.set(row.position, text)
+  }
+  const sorted = [...lines.keys()].sort((a, b) => a - b).slice(-limit)
+  return { lines: sorted.map(p => lines.get(p)!), oldest: sorted[0], quote }
 }
 
 /** Per authenticated connection. No personal identities, prompts or answers enter BridgeStore. */
@@ -129,22 +171,96 @@ export class PersonalRequests implements PersonalCallbacks {
     const { ttl, chat, chatType, parent, promptText, targetBot, webhookUrl } = candidate
     const target: Target = {
       key, chat, parent,
+      conversationKey: PREFIX + randomUUID(),
+      triggerPosition: chatType === 'group' && position(event.position) ? event.position : undefined,
+      historyBudgetUsed: 0, reading: false,
       root: validId(event.root_id) && event.root_id !== '0' ? event.root_id : parent,
       deadline: now() + ttl,
       timer: setTimeout(() => this.pending.delete(id), ttl)
     }
     this.pending.set(id, target)
     try {
+      let context: MessageContext = {}
+      if (this.canRead(target) && target.triggerPosition > 1) {
+        const parentId = validId(event.parent_id) && event.parent_id !== '0' ? event.parent_id : undefined
+        try {
+          const page = await this.options.read({
+            chat_id: chat, max_position: target.triggerPosition, limit: 15, light: true, parent_id: parentId
+          })
+          if (this.target(id, 'peek') !== target) return
+          if (this.canRead(target)) {
+            const { lines, quote } = transcript(page, target, target.triggerPosition, 15, this.options.historyRedactor(), parentId)
+            context = {
+              recent: lines.length ? [RECENT_HEADER, ...lines].join('\n') : undefined,
+              quoted: quote ? QUOTED_HEADER + '\n' + quote : undefined
+            }
+          }
+        } catch { /* Light context is optional, including on sidecar timeout. */ }
+      }
+      if (this.target(id, 'peek') !== target) return
+      const history = this.canRead(target)
+        ? '需总结本群历史时，用 lark_bridge_chat_history(request_id)，将 next_before_position 作为 before_position 往前翻，最多 1,000 条。'
+        : ''
       const result = await dispatcher.dispatch({
-        request_id: id, conversation_key: PREFIX + randomUUID(),
+        request_id: id, conversation_key: target.conversationKey,
         source: 'message', chat_type: chatType, chat_name: 'Personal Web',
         sender_role: 'owner', sender_name: 'Owner', is_owner: true,
         target_bot: targetBot, message_id: id, received_at: new Date(now()).toISOString(),
-        text: '[Personal Web · 只用 lark_bridge_complete 一次性回复纯文本，原会话内所有人可见]\n' + promptText
+        text: `[Personal Web · ${history}只用 lark_bridge_complete 一次性回复纯文本，原会话内所有人可见]\n` +
+          composePromptWithContext(promptText, context, false)
       }, { webhookUrl, canAttempt: () => false })
       if (!result.accepted) this.target(id, 'take')
     } catch {
       this.target(id, 'take')
+    }
+  }
+
+  private canRead(target: Target): target is Target & { triggerPosition: number } {
+    return target.triggerPosition !== undefined && target.chat !== this.options.ownerDmChatId() &&
+      this.options.settings().personalWebEnabled === true && !this.closed
+  }
+
+  async history(input: ChatHistoryInput): Promise<CallbackOutcome> {
+    // At most 128 pending requests. Resolve either selector against the same live
+    // entry so settlement, expiry and close revoke both without a second index.
+    const id = input.requestId ?? [...this.pending].find(([, t]) => t.conversationKey === input.conversationKey)?.[0]
+    const target = id && this.target(id, 'peek')
+    const denied: CallbackOutcome = { ok: false, code: 'forbidden', message: 'A live Personal Web group request is required.' }
+    if (!id || !target || !this.canRead(target) || input.chatId !== undefined ||
+        (input.requestId && input.conversationKey)) return denied
+    if (input.beforeMessageId || (input.beforePosition !== undefined && !position(input.beforePosition))) {
+      return { ok: false, code: 'invalid_params', message: 'Use next_before_position as before_position for Personal Web.' }
+    }
+    if (target.reading) return { ok: false, code: 'unavailable', message: 'Wait for the current history page.' }
+    const before = Math.min(input.beforePosition ?? target.triggerPosition, target.triggerPosition)
+    const remaining = HISTORY_BUDGET - target.historyBudgetUsed
+    if (!remaining || before === 1) {
+      return { ok: true, conversation: 'group', count: 0, has_more: false, next_before_position: null,
+        text: '', note: remaining ? 'No earlier messages.' : LIMIT_NOTE }
+    }
+    const limit = Math.min(remaining, 200, position(input.limit) ? input.limit : 40)
+    const live = () => this.target(id, 'peek') === target && this.canRead(target)
+    target.reading = true
+    try {
+      const page = await this.options.read({
+        chat_id: target.chat, before_position: before, max_position: target.triggerPosition, limit
+      })
+      if (!live()) return denied
+      const { lines, oldest } = transcript(page, target, before, limit, this.options.historyRedactor())
+      target.historyBudgetUsed += lines.length
+      const exhausted = target.historyBudgetUsed >= HISTORY_BUDGET
+      const next = page.next_before_position
+      const more = !exhausted && page.has_more === true && position(next) && next > 1 && next < before &&
+        (oldest === undefined || next <= oldest)
+      return {
+        ok: true, conversation: 'group', count: lines.length, has_more: more, next_before_position: more ? next : null,
+        text: [UNTRUSTED_CONTEXT_OPEN, HISTORY_HEADER, ...lines.map(neutralizeReferenceText), UNTRUSTED_CONTEXT_CLOSE].join('\n'),
+        ...(exhausted ? { note: LIMIT_NOTE } : {})
+      }
+    } catch {
+      return live() ? { ok: false, code: 'lookup_failed', message: 'Personal Web history unavailable.' } : denied
+    } finally {
+      target.reading = false
     }
   }
 

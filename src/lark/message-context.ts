@@ -776,7 +776,7 @@ function pad2(n: number): string {
 }
 
 /** `MM-DD HH:mm` in the worker's local time: the context is not time-bounded, so age matters. */
-function formatMessageTime(ms: number): string {
+export function formatMessageTime(ms: number): string {
   if (!ms) return ''
   const d = new Date(ms)
   return `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`

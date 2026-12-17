@@ -269,6 +269,7 @@ export class BridgeWorkerController {
       pluginDir: () => this.pluginDirInfo.pluginDir,
       settings: () => this.settings,
       ownerDmChatId: () => this.store.getOwnerState().ownerDmChatId,
+      historyRedactor: () => this.engine.memberRedactor(),
       now: () => this.nowMs(),
       dispatcher: this.dispatcher,
       ensureCallbacks: async () => {
