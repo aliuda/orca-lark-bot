@@ -1,6 +1,6 @@
 import { chmod, lstat, mkdir, readdir, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import type { CallbackOutcome } from '../bot/callback-server'
 import type { BotDispatcher } from '../bot/webhook-dispatcher'
 import type { BridgeSettings, PersonalWebLogin, PersonalWebStatus } from '../types'
@@ -39,6 +39,11 @@ export class SidecarManager implements PersonalCallbacks {
     return { ...this.current }
   }
 
+  private async checkParent(): Promise<void> {
+    const parent = dirname(this.dir)
+    if (!(await lstat(parent)).isDirectory()) throw new Error('Unsafe personal runtime parent')
+  }
+
   enable(): void {
     if (this.current.enabled && this.current.state !== 'error') return
     this.current = { enabled: true, state: 'starting' }
@@ -54,6 +59,8 @@ export class SidecarManager implements PersonalCallbacks {
       if (this.current !== start) return
       const pluginDir = this.options.pluginDir()
       if (!pluginDir) throw new Error()
+      await mkdir(dirname(this.dir), { recursive: true, mode: 0o700 })
+      await this.checkParent()
       await mkdir(this.dir, { recursive: true, mode: 0o700 })
       if (!(await lstat(this.dir)).isDirectory()) throw new Error()
       await chmod(this.dir, 0o700)
@@ -70,8 +77,10 @@ export class SidecarManager implements PersonalCallbacks {
         if (child) this.fault(child, reason)
       })
       phase = 'install'
-      await child.request('install', {}, 90_000)
+      const install = await child.request('install', {}, 90_000)
+      if (install.installed !== true) throw new Error()
       const status = await child.request('status')
+      if (typeof status.logged_in !== 'boolean') throw new Error()
       if (this.child !== child) return
       if (status.logged_in === true) await this.connect(child)
       else this.current = { enabled: true, state: 'signed_out' }
@@ -172,6 +181,7 @@ export class SidecarManager implements PersonalCallbacks {
     if (!logout) return
     // The writer has exited. This works even with missing Python or a broken installation.
     try {
+      await this.checkParent()
       if (!(await lstat(this.dir)).isDirectory()) throw new Error()
       for (const name of await readdir(this.dir)) {
         // The process might have been interrupted between staging and replacing the session.

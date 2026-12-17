@@ -158,6 +158,7 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
     modeRaw === 'direct' || modeRaw === 'node-sdk' ? modeRaw : 'auto'
   return {
     personalWebEnabled: readBoolean(raw, 'personalWebEnabled', false),
+    personalWebTriggerPrefix: readString(raw, 'personalWebTriggerPrefix', '').trim(),
     appId: readString(raw, 'appId', '').trim(),
     domain: readString(raw, 'domain', 'https://open.feishu.cn').trim() || 'https://open.feishu.cn',
     targetBot: readString(raw, 'targetBot', 'MyBot').trim() || 'MyBot',
@@ -471,6 +472,13 @@ export class BridgeWorkerController {
 
     this.disposables.push(
       this.orca.settings.onDidChange(({ key }) => {
+        if (key === 'personalWebTriggerPrefix') {
+          void this.withRouteLock(async () => {
+            const prefix = await this.orca.settings.get(key)
+            this.settings.personalWebTriggerPrefix = typeof prefix === 'string' ? prefix.trim() : ''
+          }).catch(() => { this.settings.personalWebTriggerPrefix = '' })
+          return
+        }
         if (key === 'personalWebEnabled') {
           void this.withRouteLock(async () => {
             const enabled = await this.orca.settings.get(key) === true

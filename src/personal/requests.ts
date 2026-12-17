@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { CallbackOutcome } from '../bot/callback-server'
 import type { BotDispatcher } from '../bot/webhook-dispatcher'
-import { findBotRouteByName, isHttpWebhookUrl, resolveBotRoutes } from '../routes'
+import { findBotRouteByName, isHttpWebhookUrl, isValidBotName, resolveBotRoutes } from '../routes'
 import type { BridgeSettings, FeishuChatType } from '../types'
 import { evaluatePersonalIncoming, formatPersonalAiReply } from './guard'
 import type { PersonalDeliveryLedger } from './ledger'
@@ -67,12 +67,17 @@ export class PersonalRequests implements PersonalCallbacks {
         (event.chat_type !== 'group' && event.chat_type !== 'p2p')) return
 
     const { defaultRoute, routes } = resolveBotRoutes(settings)
+    const prefix = settings.personalWebTriggerPrefix
+    const selfTags = Array.isArray(event.self_tags)
+      ? event.self_tags.filter((tag): tag is string => typeof tag === 'string' && !!tag)
+      : []
     const decision = evaluatePersonalIncoming({
       senderId: event.sender_id, senderType: 'user',
       text: event.text, createTimeMs: event.create_time_ms,
-      isBackfill: false, atSelf: event.at_self === true
+      isBackfill: false, atSelf: event.at_self === true && selfTags.length > 0, selfTags
     }, {
       enabled: settings.personalWebEnabled === true, selfUserId: self, nowMs: now(),
+      triggerPrefix: prefix?.startsWith('/') && isValidBotName(prefix.slice(1)) ? prefix : undefined,
       routes, defaultBot: defaultRoute.name
     })
     if (!decision.accepted) return

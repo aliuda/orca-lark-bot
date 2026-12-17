@@ -145,6 +145,7 @@ export type ConnectionState =
 export interface BridgeSettings {
   /** Independent of autoConnect and the official app's credentials. */
   personalWebEnabled?: boolean
+  personalWebTriggerPrefix?: string
   appId: string
   domain: string
   targetBot: string

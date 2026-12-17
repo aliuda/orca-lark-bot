@@ -2,6 +2,8 @@
 
 将飞书 / Lark 企业自建应用机器人通过**官方 WebSocket 长连接（免公网域名）**桥接到你本机的 **Orca Bot**。
 
+> 可选的[个人账号 Web 通道](#personal-web)默认关闭。它使用非官方协议，有账号受限和消息外发风险，使用前请先阅读第 6 节。
+
 > 群里怎么用（快答还是开话题建事项、话题里能做什么、怎么新加一个群）：见使用指南 [docs/group-workbench.md](docs/group-workbench.md)。
 
 | 连接状态与 Owner 认主配对 | 基础配置与最近飞书请求流 |
@@ -406,6 +408,40 @@ webhook 负载字段一览（推荐自动化的 `pick=` 只取其中 12 个，�
 
 需要飞书权限 `im:message.group_msg`（才能收到没有 @ 机器人的群消息）。面板里的「@Owner 旁路」卡片显示收到、匹配、写入、丢弃和跳过的计数。Broker 的安装、Keychain 和 Seatbelt 配置见 [`tools/lark-triage-broker/README.md`](tools/lark-triage-broker/README.md)。
 
+<a id="personal-web"></a>
+
+## 6. 个人账号 Web 通道（实验性，默认关闭）
+
+**风险提示**　此功能使用非官方飞书 Web 协议，可能因协议变化失效，触发账号风控、限制或封禁，也可能与组织政策冲突。扫码会在本机建立权限较大的个人 Web 会话。只使用本人有权接入的账号和可信设备，不要共享二维码、终端录屏或运行目录。你发出的触发消息会交给配置的 Orca Bot 和它的自动化处理。**回复以你的个人账号发回原会话，群内所有人都能看到**，即使该群不在官方机器人白名单里，或官方通道设为 `owner-dm`。敏感内容请勿在群里触发。
+
+### 一分钟扫码
+
+在 macOS 本机按第 2 节方式 B 审批并加载这个开发目录，在第 3 节配好目标 Bot 的 Webhook 和 MCP 回传工具。Orca 的 `plugin dev request` 只支持已批准的开发加载。请只运行一个桥接实例，两种通道共用本机 MCP 回调。需要 Node、Python 3.9+（含 venv 和 pip），首次安装需访问 PyPI 和 GitHub，下载耗时取决于网络。
+
+在插件目录的私人终端运行前两条，用飞书手机端扫码并确认。看到 `connected` 后，在自己的会话里试发 `/anna 你好`（把 `anna` 换成已配置的 Bot 名）。
+
+```sh
+node scripts/personal-web.mjs enable
+node scripts/personal-web.mjs login
+node scripts/personal-web.mjs status
+```
+
+退出时执行一条命令。它关闭开关、停止进程并删除本地登录凭证。若还需撤销远端会话，请到飞书的设备管理中操作。
+
+```sh
+node scripts/personal-web.mjs logout
+```
+
+仅暂停且保留本地登录时用 `node scripts/personal-web.mjs disable`。重新 `enable` 会尝试恢复会话。扫码过期、连接中断或账号切换时先 `logout`，再执行上面的启用和登录命令。状态为 `error` 时，`python` 表示需要检查本机 Python 环境，`install` 表示下载或文件校验失败，`callback` 表示本地 MCP 回调启动失败。
+
+### 触发与交付
+
+- `personalWebEnabled=false` 时不启动 Python、不安装依赖、不读取个人会话。通道独立于官方机器人的认主和连接设置。登录后仅处理该账号**自己实时发出**的文本或富文本。忽略其他人、应用、补发历史、超过 10 分钟的消息、普通聊天和含 AI 标记的消息。无需拉历史，不调用已读接口。
+- 显式 `/<BotName> 问题` 使用现有 `targetBot` / `botRoutes`，忽略大小写。富文本选择自己形成的真实 @ 提及交给默认 Bot，手打的 @名字无效。可在 Orca 插件设置的 `personalWebTriggerPrefix` 填 `/ai` 给默认 Bot 加别名，已有 Bot 同名时优先。
+- Bot 收到一次性的 `pweb_` 请求，请用 `lark_bridge_complete` 一次返回完整的纯文本答案。进度不发到飞书，失败、超时、断开后不补发。禁用话题、按钮、事项卡、提问、主动推送和发图。每条回复末尾固定加 `[AI回复]`。唤醒 Bot 前即写入持久锁，发送超时或结果不明时永久保留锁，可能漏回，绝不重发。
+- 独立目录 `~/.orca-lark-bot-bridge/personal-web/` 权限为 `0700`，`session.json` 是仅本机当前用户可读写的明文文件（`0600`）。退出保留依赖、校验后的上游文件和去重账本。上游 [cv-cat/LarkAgentX](https://github.com/cv-cat/LarkAgentX) 没有开源许可证，本仓库不分发其源码。首次启用按 [upstream.json](sidecar/personal-web/upstream.json) 中固定的提交下载并逐文件核验 SHA-256，再次启动时复核。缺失、篡改或多出的文件会阻止加载。本仓库的 MIT 许可不涵盖该上游项目。
+- 后端 RPC 无需参数。CLI 的 `enable` 先运行 `python3 -I -B sidecar/personal-web/installer.py --prepare` 创建私有环境，然后调用 `personalWeb.enable`。其余命令对应 `personalWeb.login`、`personalWeb.status`、`personalWeb.disable`、`personalWeb.logout`。例如 `orca plugin dev request . personalWeb.status --environment local --json`。只有登录请求向调用方返回一次性二维码，状态和面板均不含凭证。
+
 ## 开发与校验
 
 ```sh
@@ -414,6 +450,7 @@ orca plugin check . --json
 orca plugin test . --json
 orca plugin inspect . --json
 npx -y --package=typescript@5.9.3 tsc -p .
+python3 -m unittest discover -s sidecar/personal-web -v
 ```
 
 ## License

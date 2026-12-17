@@ -44,7 +44,7 @@ const fixture = `
     if (cmd === 'install') {
       if (mode === 'crash') process.exit(1)
       if (mode === 'hang') return
-      ok({})
+      ok({installed:true})
     } else if (cmd === 'status') ok({logged_in:mode !== 'login', cookie:'private-fixture-data'})
     else if (cmd === 'login_start') ok({ascii_qr:'██ ▀', qr_url:'private-fixture-data'})
     else if (cmd === 'login_poll') ok({poll_state:'done'})
@@ -64,7 +64,7 @@ const fixture = `
       message({message_id:'typed',text:'@self plain'})
       message({message_id:'old',create_time_ms:Date.now()-601000})
       message({}); message({})
-      message({message_id:'mention',at_self:true,text:'@_user_1 review'})
+      message({message_id:'mention',at_self:true,self_tags:['@_user_1'],text:'@_user_1 review'})
     } else if (cmd === 'send_reply') {
       fs.appendFileSync('sends', JSON.stringify(params)+'\\n')
       if (mode === 'uncertain') process.exit(2)
@@ -146,6 +146,9 @@ test('personal enable, private QR, guarded webhooks, inline-only tools and coord
     engine.handleBotSendImage({conversationKey, imagePath:'/no/file.png'}),
     engine.handleBotComplete({requestId, answer:'bad', replyMode:'thread'})
   ])) assert.equal(refused.code, 'forbidden')
+  const card = await engine.acceptCardAction({operatorOpenId:'ou_owner', value:{conversation_key:conversationKey}})
+  assert.equal(card.response.toast?.type, 'error')
+  assert.equal(card.completion, undefined)
   assert.equal((await engine.handleBotProgress({requestId, text:'working'})).ok, true)
   const results = await Promise.all(['done', 'duplicate'].map(answer => engine.handleBotComplete({requestId, answer})))
   assert.equal(results.filter(r => r.ok).length, 1)
@@ -161,7 +164,9 @@ test('personal enable, private QR, guarded webhooks, inline-only tools and coord
   assert.ok(!/private-fixture-data|confidential request|personal-owner|██/.test(
     JSON.stringify([worker.logs, worker.posts, host.data(), status, engine.getSnapshot()])))
   await writeFile(join(dataDir, 'session.json'), 'private-fixture-data', {mode:0o600})
+  await writeFile(join(dataDir, '.session-test.tmp'), 'partial', {mode:0o600})
   await worker.request('personalWeb.logout')
+  await assert.rejects(access(join(dataDir, '.session-test.tmp')))
   assert.equal(exits(), 1)
   assert.equal(host.data().settings.personalWebEnabled, false)
   await assert.rejects(access(join(dataDir, 'session.json')))
@@ -209,8 +214,65 @@ for (const mode of ['missing', 'crash', 'hang']) {
   })
 }
 
+test('real Python NDJSON and authenticated HTTP complete round trip with an offline adapter', async () => {
+  const dataDir = await root()
+  const calls: BotDispatchPayload[] = []
+  const offline = `
+import sys, time, threading, pathlib
+sys.path.insert(0, 'sidecar/personal-web')
+from sidecar import Sidecar
+class Offline:
+    def connect(self, session):
+        message = dict(message_id='m', chat_id='c', chat_type='p2p', sender_id='owner',
+                       sender_type='user', self_user_id='owner', create_time_ms=int(time.time()*1000),
+                       text='/ai test', is_backfill=False, at_self=False)
+        threading.Timer(0.1, bridge.emit_message, (message,)).start()
+    def send_reply(self, chat_id, text, root_id, parent_id):
+        assert (chat_id, root_id, parent_id) == ('c', 'm', 'm')
+        (pathlib.Path(sys.argv[1])/'reply').write_text(text, encoding='utf8')
+        return {'message_id':'42'}
+    def disconnect(self):
+        pass
+bridge = Sidecar(sys.argv[1], adapter=Offline())
+bridge._install = lambda params: {'installed':True}
+bridge.save_session({'user_id':'owner', 'cookies':{'mock':'offline'}})
+bridge.run()
+`
+  main.setWorkerTestOverrides({
+    personalWeb: { dataDir, spawn: () => spawn('python3', ['-B', '-u', '-c', offline, dataDir]) },
+    runtimeFilePath: null,
+    createDispatcher: () => ({
+      async dispatch(payload) { calls.push(payload); return { accepted:true } }
+    })
+  })
+  const host = mockHost({settings: {
+    autoConnect:false, targetBot:'anna', webhookUrl:'https://bot.test/default',
+    personalWebEnabled:true, personalWebTriggerPrefix:'/ai'
+  }})
+  const worker = await mountWorker(main, { host })
+  await until(() => calls.length === 1)
+  const server = main.getActiveBridgeController()!.getCallbackServer()!
+  const send = () => fetch(server.getCallbackUrl() + '/callback/complete', {
+    method:'POST',
+    headers:{ Authorization:'Bearer ' + server.getToken(), 'Content-Type':'application/json' },
+    body:JSON.stringify({request_id:calls[0].request_id, answer:'offline answer'})
+  })
+  assert.equal((await send()).status, 200)
+  assert.equal((await send()).status, 403)
+  assert.equal(await readFile(join(dataDir, 'reply'), 'utf8'), 'offline answer\n\n' + PERSONAL_AI_MARKER)
+  await worker.request('personalWeb.logout')
+  await assert.rejects(access(join(dataDir, 'session.json')))
+})
+
 test('unanswered send command times out once and never writes a second command', async () => {
-  const child = spawn('node', ['-e', 'process.stdin.on("data",()=>{})'])
+  const directory = await root()
+  const child = spawn('node', ['-e', `
+    process.stdin.on("data", data => require("node:fs").appendFileSync("calls", data))
+  `], {cwd: directory})
   const pipe = new SidecarProcess(child, () => {}, () => {})
-  try { await assert.rejects(pipe.request('send_reply', {}, 15)) } finally { await pipe.stop() }
+  try {
+    await assert.rejects(pipe.request('send_reply', {}, 350))
+    await until(() => access(join(directory, 'calls')).then(() => true, () => false))
+  } finally { await pipe.stop() }
+  assert.equal((await readFile(join(directory, 'calls'), 'utf8')).trim().split('\n').length, 1)
 })

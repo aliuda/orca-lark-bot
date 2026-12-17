@@ -128,6 +128,20 @@ class InstallerTests(unittest.TestCase):
             installer.verify_installed(self.manifest_path, self.target)
         self.assertEqual(caught.exception.code, "UNEXPECTED_FILE")
 
+    def test_missing_file_or_world_readable_source_blocks_reactivation(self):
+        self.write_manifest()
+        installer.install_upstream(self.manifest_path, self.target, fetcher=self.fetcher())
+        victim = self.target / "larkx/__init__.py"
+        victim.chmod(0o644)
+        with self.assertRaises(installer.InstallError):
+            installer.verify_installed(self.manifest_path, self.target)
+        victim.unlink()
+        bridge = sidecar_module.Sidecar(self.runtime, self.manifest_path)
+        with mock.patch.object(sidecar_module, "install_upstream") as fetch:
+            self.assertFalse(bridge.dispatch({"id": "check", "cmd": "install"})["ok"])
+            self.assertFalse(bridge.dispatch({"id": "login", "cmd": "login_start"})["ok"])
+            fetch.assert_not_called()
+
     def test_wrong_download_digest_leaves_no_active_or_staging_files(self):
         self.write_manifest(digest_overrides={"larkx/__init__.py": "0" * 64})
         with self.assertRaises(installer.InstallError) as caught:
@@ -200,7 +214,7 @@ class InstallerTests(unittest.TestCase):
             self.assertRegex(entry["sha256"], r"^[0-9a-f]{64}$")
             self.assertFalse(entry["path"].startswith("/"))
             self.assertNotIn("..", entry["path"].split("/"))
-        self.assertIn("websockets==15.0.1", manifest["pythonDeps"])
+        self.assertIn("websockets==15.0.1", (HERE / manifest["requirements"]).read_text())
 
 
 class SidecarTests(unittest.TestCase):
@@ -276,7 +290,7 @@ class SidecarTests(unittest.TestCase):
                 chat_id="oc_test",
                 root_id="om_root",
                 parent_id="om_parent",
-                text="hello offline",
+                text="hello offline [AI回复]",
             ),
             "this is not json " + self.SECRET_COOKIE,
             self.command("ping", "p2"),
@@ -307,7 +321,7 @@ class SidecarTests(unittest.TestCase):
             [
                 {
                     "chat_id": "oc_test",
-                    "text": "hello offline",
+                    "text": "hello offline [AI回复]",
                     "root_id": "om_root",
                     "parent_id": "om_parent",
                 }
@@ -321,35 +335,36 @@ class SidecarTests(unittest.TestCase):
         self.assertNotIn(self.SECRET_CSRF, combined)
         self.assertFalse((self.data_dir / "session.json").exists())
 
+    def test_unmarked_send_rejected_and_missing_receipt_never_retried(self):
+        bridge, adapter = self.make_sidecar()
+        adapter.send_reply = mock.Mock(return_value={"message_id": None})
+        bridge.connected = True
+        request = dict(id="send", cmd="send_reply", chat_id="chat", parent_id="parent", root_id="root")
+        self.assertFalse(bridge.dispatch(dict(request, text="untagged"))["ok"])
+        adapter.send_reply.assert_not_called()
+        self.assertEqual(bridge.dispatch(dict(request, text="tagged [AI回复]"))["code"], "SEND_UNCERTAIN")
+        adapter.send_reply.assert_called_once()
+
+    def test_invalid_session_permissions_and_secret_bearing_exceptions(self):
+        bridge, adapter = self.make_sidecar()
+        bridge.save_session({"cookies": {"session": self.SECRET_COOKIE}, "user_id": "owner"})
+        Path(bridge.session_path).chmod(0o644)
+        with self.assertRaises(sidecar_module.SidecarError):
+            bridge.load_session()
+        adapter.connect = mock.Mock(side_effect=ValueError(self.SECRET_COOKIE))
+        reply = bridge.dispatch({"cmd": "connect", "id": "connect"})
+        self.assertFalse(reply["ok"])
+        self.assertNotIn(self.SECRET_COOKIE, json.dumps(reply) + self.errors.getvalue())
+
     def test_message_event_has_required_normalized_fields(self):
         sidecar, _ = self.make_sidecar()
         sidecar.user_id = "ou_self"
-        sidecar.emit_message(
-            {
-                "id": "om_1",
-                "chat": "oc_1",
-                "chat_type": 1,
-                "sender": "ou_sender",
-                "create_time": 1700000000,
-                "text": "@bot hello",
-                "mentions": [{"id": "ou_self"}],
-                "root": "om_root",
-                "parent": "om_parent",
-                "topic_id": "th_1",
-            }
-        )
-        messages = self.lines(self.output)
-        event = messages[0]
-        self.assertEqual(event["type"], "message")
-        self.assertEqual(event["message_id"], "om_1")
-        self.assertEqual(event["chat_id"], "oc_1")
-        self.assertEqual(event["sender_id"], "ou_sender")
-        self.assertEqual(event["create_time_ms"], 1700000000000)
-        self.assertTrue(event["at_self"])
-        self.assertFalse(event["is_backfill"])
-        self.assertEqual(event["root_id"], "om_root")
-        self.assertEqual(event["parent_id"], "om_parent")
-        self.assertEqual(event["thread_id"], "th_1")
+        event = dict(message_id="om_1", chat_id="oc_1", chat_type="p2p", sender_id="ou_self",
+                     self_user_id="ou_self", sender_type="user", create_time_ms=1700000000000,
+                     text="@Owner hello", at_self=True, is_backfill=False, root_id="om_root")
+        sidecar.emit_message(dict(event, sender_id="ou_other"))
+        sidecar.emit_message(event)
+        self.assertEqual(self.lines(self.output), [dict(event, type="message", event="message")])
 
     def test_subprocess_entrypoint_survives_malformed_line(self):
         data_dir = self.base / "subprocess-data"

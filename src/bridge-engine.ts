@@ -3185,6 +3185,10 @@ export class BridgeEngine {
    * continues in `completion` (as if the Owner had replied in that conversation).
    */
   async acceptCardAction(action: LarkCardAction): Promise<{ response: LarkCardActionResponse; completion?: Promise<unknown> }> {
+    if ([action.value.conversation_key, action.value.request_id, action.value.conversationKey, action.value.requestId]
+        .some(key => typeof key === 'string' && isPersonalKey(key))) {
+      return { response: toastOnly('error', '个人 Web 通道不支持卡片操作') }
+    }
     await this.store.load()
     this.signals.cardActionSeenAt = this.now()
     const ours = action.value[CARD_VALUE_MARK] === 1 || action.name === ASK_SUBMIT_NAME

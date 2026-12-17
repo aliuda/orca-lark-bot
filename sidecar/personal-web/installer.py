@@ -10,7 +10,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
-import inspect
+import io
+import re
+import tarfile
 import json
 import os
 import shutil
@@ -23,8 +25,8 @@ import venv
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-DEFAULT_FETCH_TIMEOUT = 120
-MISSING = object()
+DEFAULT_FETCH_TIMEOUT = 45
+MAX_BYTES = 64 * 1024 * 1024
 
 
 class InstallError(Exception):
@@ -103,9 +105,8 @@ def load_manifest(manifest_path: os.PathLike) -> Dict[str, Any]:
         _fail("MANIFEST_INVALID", "manifest root must be an object")
     # Validate eagerly so every public entry point fails closed consistently.
     _entries(manifest)
-    deps = manifest.get("pythonDeps", [])
-    if not isinstance(deps, list) or any(not isinstance(dep, str) or not dep for dep in deps):
-        _fail("MANIFEST_INVALID", "pythonDeps must be a list of non-empty strings")
+    if not re.fullmatch("[0-9a-f]{40}", manifest.get("commit", "")):
+        _fail("MANIFEST_INVALID", "a full commit SHA is required")
     return manifest
 
 
@@ -158,8 +159,8 @@ def _verify_tree(manifest: Dict[str, Any], target_dir: os.PathLike) -> Dict[str,
                     if relative not in expected:
                         _fail("UNEXPECTED_FILE", "unexpected file in install tree", relative)
                     mode = stat.S_IMODE(child.stat(follow_symlinks=False).st_mode)
-                    if mode not in (0o600, 0o644):
-                        _fail("UNSAFE_FILE_PERMISSIONS", "installed files must be mode 0600 or 0644", relative)
+                    if mode != 0o600:
+                        _fail("UNSAFE_FILE_PERMISSIONS", "installed files must be mode 0600", relative)
                     actual_files.add(relative)
                 else:
                     _fail("UNSUPPORTED_ENTRY", "only regular files and directories are allowed", relative)
@@ -200,56 +201,39 @@ def verify_installed(manifest_path: os.PathLike, target_dir: os.PathLike) -> Dic
     return _verify_tree(manifest, target_dir)
 
 
-def _default_fetcher(url: str) -> bytes:
-    request = urllib.request.Request(url, headers={"User-Agent": "orca-personal-web-installer"})
+def _archive(manifest: Dict[str, Any]) -> Dict[str, bytes]:
+    """One bounded download. Never extract an archive path to disk."""
+    revision = manifest["commit"]
+    url = "https://codeload.github.com/cv-cat/LarkAgentX/tar.gz/" + revision
+    if manifest.get("archive") != url:
+        _fail("MANIFEST_INVALID", "archive must match the pinned repository and commit")
+    wanted = dict(_entries(manifest))
+    prefix = "LarkAgentX-" + revision + "/"
+    files = {}
     try:
-        with urllib.request.urlopen(request, timeout=DEFAULT_FETCH_TIMEOUT) as response:
-            body = response.read()
-    except Exception:
-        _fail("FETCH_FAILED", "pinned upstream file could not be downloaded")
-    if not isinstance(body, bytes):
-        _fail("FETCH_FAILED", "downloader returned non-byte content")
-    return body
-
-
-def _call_fetcher(fetcher: Callable[..., bytes], url: str, relative: str) -> bytes:
-    """Support the documented fetcher(url), plus path-oriented test doubles."""
-
-    try:
-        signature = inspect.signature(fetcher)
-        parameters = list(signature.parameters.values())
-        positional = [p for p in parameters if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
-        variadic = any(p.kind == p.VAR_POSITIONAL for p in parameters)
-        if variadic or len(positional) >= 2:
-            result = fetcher(url, relative)
-        elif positional and positional[0].name.lower() in ("path", "rel", "rel_path", "filename", "file"):
-            result = fetcher(relative)
-        else:
-            result = fetcher(url)
+        with urllib.request.urlopen(url, timeout=DEFAULT_FETCH_TIMEOUT) as stream:
+            body = stream.read(MAX_BYTES + 1)
+        if len(body) > MAX_BYTES:
+            _fail("ARCHIVE_TOO_LARGE", "upstream archive too large")
+        with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as archive:
+            size = 0
+            for member in archive:
+                size += member.size
+                if size > MAX_BYTES:
+                    _fail("ARCHIVE_TOO_LARGE", "uncompressed archive too large")
+                relative = member.name.removeprefix(prefix)
+                if relative not in wanted:
+                    continue
+                if not member.name.startswith(prefix) or not member.isfile() or relative in files:
+                    _fail("INVALID_ARCHIVE", "invalid upstream archive member")
+                files[relative] = archive.extractfile(member).read()
     except InstallError:
         raise
-    except KeyError as exc:
-        # A path-keyed mapping frequently names its one argument ``p``.
-        if exc.args and exc.args[0] == url:
-            try:
-                result = fetcher(relative)
-            except Exception:
-                _fail("FETCH_FAILED", "injected fetcher failed", relative)
-        else:
-            _fail("FETCH_FAILED", "injected fetcher failed", relative)
     except Exception:
-        _fail("FETCH_FAILED", "injected fetcher failed", relative)
-    if not isinstance(result, (bytes, bytearray)):
-        _fail("FETCH_INVALID", "fetcher must return bytes", relative)
-    return bytes(result)
-
-
-def _remote_url(manifest: Dict[str, Any], relative: str) -> str:
-    base = manifest.get("rawBaseUrl")
-    commit = manifest.get("commit")
-    if not isinstance(base, str) or not base or not isinstance(commit, str) or not commit:
-        _fail("MANIFEST_INVALID", "rawBaseUrl and commit are required for downloads")
-    return base.rstrip("/") + "/" + commit + "/" + relative
+        _fail("FETCH_FAILED", "pinned upstream archive could not be downloaded")
+    if files.keys() != wanted.keys():
+        _fail("MISSING_FILE", "archive is incomplete")
+    return files
 
 
 def _check_target(target: str) -> None:
@@ -300,15 +284,7 @@ def install_upstream(
     target_dir: os.PathLike,
     fetcher: Optional[Callable[..., bytes]] = None,
 ) -> Dict[str, Any]:
-    """Download, hash, stage, verify, and atomically activate pinned files.
-
-    ``fetcher`` is deterministic-injection point.  The normal one-argument form
-    receives the absolute raw-file URL; a parameter named ``path``/``rel`` (or
-    a path-keyed mapping) can receive the manifest-relative path instead.
-
-    On failure the previous active tree is left untouched.  A first installation
-    leaves no partially populated target behind.
-    """
+    """Fetch by relative path (injected tests) or pinned archive, verify and activate."""
 
     manifest = load_manifest(manifest_path)
     target = os.path.abspath(os.fspath(target_dir))
@@ -324,11 +300,13 @@ def install_upstream(
     stage = tempfile.mkdtemp(prefix="." + (os.path.basename(target) or "upstream") + ".staging-", dir=parent)
     os.chmod(stage, 0o700)
     backup: Optional[str] = None
-    activated = False
     try:
+        fetch = fetcher or _archive(manifest).__getitem__
         for relative, expected_digest in _entries(manifest):
-            url = _remote_url(manifest, relative)
-            body = _call_fetcher(fetcher or _default_fetcher, url, relative)
+            try:
+                body = fetch(relative)
+            except Exception:
+                _fail("FETCH_FAILED", "missing upstream file", relative)
             actual_digest = hashlib.sha256(body).hexdigest()
             if not hmac.compare_digest(actual_digest, expected_digest):
                 _fail("DIGEST_MISMATCH", "downloaded file SHA-256 does not match the manifest", relative)
@@ -347,7 +325,6 @@ def install_upstream(
             if backup is not None and not os.path.lexists(target):
                 os.replace(backup, target)
             raise
-        activated = True
         try:
             dir_fd = os.open(parent, os.O_RDONLY)
             try:
@@ -362,10 +339,7 @@ def install_upstream(
     except OSError:
         _fail("INSTALL_IO_ERROR", "upstream installation could not be completed")
     finally:
-        if os.path.isdir(stage) and not activated:
-            shutil.rmtree(stage, ignore_errors=True)
-        elif os.path.isdir(stage) and activated:
-            # os.replace normally makes this path absent.
+        if os.path.isdir(stage):
             shutil.rmtree(stage, ignore_errors=True)
         if backup is not None and os.path.isdir(backup):
             shutil.rmtree(backup, ignore_errors=True)
@@ -403,46 +377,34 @@ def ensure_venv(data_dir: os.PathLike) -> Dict[str, str]:
     return {"path": target, "python": python}
 
 
-def install_dependencies(manifest_path: os.PathLike, data_dir: os.PathLike, timeout: int = 300) -> Dict[str, Any]:
-    """Install the manifest's exact dependency pins into the private virtualenv.
-
-    This performs network access only when explicitly invoked; unit tests never
-    call it.  Dependency hashes are not invented when the upstream lock omits
-    them; versions remain exactly pinned in upstream.json.
-    """
-
-    manifest = load_manifest(manifest_path)
+def install_dependencies(data_dir: os.PathLike) -> None:
+    """One isolated, hash-checked install. No pip subprocess runs inside the plugin worker."""
     env = ensure_venv(data_dir)
-    deps = manifest.get("pythonDeps", [])
-    if not deps:
-        return {"ok": True, "changed": False, "python": env["python"], "count": 0}
-    command = [env["python"], "-m", "pip", "install", "--disable-pip-version-check"] + list(deps)
-    try:
-        completed = subprocess.run(command, timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        _fail("DEPENDENCY_INSTALL_FAILED", "dependency installation could not run or timed out")
-    if completed.returncode != 0:
-        _fail("DEPENDENCY_INSTALL_FAILED", "dependency installer exited nonzero")
-    return {"ok": True, "changed": True, "python": env["python"], "count": len(deps)}
+    requirements = Path(__file__).with_name("requirements.txt")
+    digest = hashlib.sha256(requirements.read_bytes()).hexdigest()
+    stamp = Path(env["path"]) / ".requirements-sha256"
+    if stamp.is_file() and stamp.read_text() == digest:
+        return
+    subprocess.run([
+        env["python"], "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
+        "install", "--no-input", "--index-url", "https://pypi.org/simple",
+        "--require-hashes", "-r", str(requirements)
+    ], timeout=180, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    stamp.write_text(digest)
 
 
-def main(argv: Optional[List[str]] = None) -> int:
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--manifest", required=True)
-    parser.add_argument("--target", required=True)
-    parser.add_argument("--create-venv", action="store_true")
-    parser.add_argument("--install-deps", action="store_true")
-    args = parser.parse_args(argv)
+    parser.add_argument("--prepare", required=True, action="store_true")
+    parser.parse_args()
+    os.umask(0o077)
+    root = Path.home() / ".orca-lark-bot-bridge"
     try:
-        result = install_upstream(args.manifest, args.target)
-        if args.install_deps:
-            result["dependencies"] = install_dependencies(args.manifest, os.path.dirname(os.path.abspath(args.target)))
-        elif args.create_venv:
-            result["venv"] = ensure_venv(os.path.dirname(os.path.abspath(args.target)))
-        print(json.dumps(result, sort_keys=True))
+        if root.is_symlink():
+            return 1
+        install_dependencies(root / "personal-web")
         return 0
-    except InstallError as error:
-        print(json.dumps({"ok": False, "error": error.as_dict()}, sort_keys=True), file=sys.stderr)
+    except Exception:
         return 1
 
 

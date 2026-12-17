@@ -67,7 +67,6 @@ export class SidecarProcess {
         if (typeof frame.event === 'string') {
           // Preserve wire order across a connect response and messages in the same read.
           queueMicrotask(() => { if (!this.stopped) this.event(frame) })
-          if (this.stopped) return
           continue
         }
         if (typeof frame.id !== 'string') continue

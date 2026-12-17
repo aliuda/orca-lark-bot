@@ -88,13 +88,13 @@ test('personal guard accepts custom /ai and verified rich-text @self only', () =
     triggerKind: 'prefix'
   })
   assert.deepEqual(
-    accepted(event({ text: '@_user_1 please review', atSelf: true }), { triggerPrefix: '/ai' }),
+    accepted(event({ text: '@_user_1 please review', atSelf: true, selfTags: ['@_user_1'] }), { triggerPrefix: '/ai' }),
     { accepted: true, targetBot: 'anna', promptText: 'please review', triggerKind: 'at_self' }
   )
-  assert.equal(accepted(event({ text: '@Bot hello', atSelf: true })).promptText, 'hello')
+  assert.equal(accepted(event({ text: '@Bot hello', atSelf: true, selfTags: ['@Bot'] })).promptText, 'hello')
   assert.equal(
-    accepted(event({ text: 'first @_user_2 then @_user_1 done', atSelf: true })).promptText,
-    'first then done'
+    accepted(event({ text: 'first @_user_2 then @_user_1 done', atSelf: true, selfTags: ['@_user_1'] })).promptText,
+    'first @_user_2 then done'
   )
 })
 
@@ -121,6 +121,8 @@ test('personal guard blocks AI echoes, plain @name text and ordinary self chat',
   rejected(event({ text: 'answer [ AI  回复 ]' }), 'ai_echo')
   rejected(event({ text: 'answer [AI]' }), 'ai_echo')
   rejected(event({ text: '@self please do this', atSelf: false }), 'no_trigger')
+  rejected(event({ text: '@self please do this', atSelf: true }), 'no_trigger')
+  rejected(event({ text: '@self please do this', atSelf: true, selfTags: ['@other'] }), 'no_trigger')
   rejected(event({ text: '@anna /anna hi' }), 'no_trigger')
   rejected(event({ text: 'ordinary self chat' }), 'no_trigger')
   rejected(event({ text: '/unknown hi' }), 'no_trigger')
@@ -131,7 +133,7 @@ test('personal guard blocks AI echoes, plain @name text and ordinary self chat',
 test('personal guard rejects empty prefix and mention prompts and missing default route', () => {
   rejected(event({ text: '/anna' }), 'empty_prompt')
   rejected(event({ text: '/ayuta:   ' }), 'empty_prompt')
-  rejected(event({ text: '@_user_1', atSelf: true }), 'empty_prompt')
+  rejected(event({ text: '@_user_1', atSelf: true, selfTags: ['@_user_1'] }), 'empty_prompt')
   rejected(event({ text: '/ai   ' }), 'empty_prompt', { triggerPrefix: '/ai' })
   rejected(event({ text: '/ai hello' }), 'route_missing', {
     triggerPrefix: '/ai',

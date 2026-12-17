@@ -13,6 +13,7 @@ export interface PersonalIncomingEvent {
   text: string
   /** Verified by the adapter against a structured rich-text mention and the authenticated account. */
   atSelf?: boolean
+  selfTags?: readonly string[]
 }
 
 export interface PersonalGuardConfig {
@@ -83,12 +84,15 @@ export function evaluatePersonalIncoming(event: PersonalIncomingEvent, config: P
   const routes = alias ? [...config.routes, aliasRoute] : config.routes
   const parsed = extractBotRouteCommand(event.text, routes, { stripMentions: false })
   const triggerKind = parsed.matched ? 'prefix' : 'at_self'
-  if (!parsed.matched && event.atSelf !== true) return { accepted: false, reason: 'no_trigger' }
+  const tags = event.atSelf === true ? event.selfTags?.filter(tag => tag && event.text.includes(tag)) : undefined
+  if (!parsed.matched && !tags?.length) return { accepted: false, reason: 'no_trigger' }
   const targetBot = parsed.matched && parsed.route !== aliasRoute ? parsed.route.name : config.defaultBot
   if (!targetBot) return { accepted: false, reason: 'route_missing' }
-  const promptText = event.atSelf === true
-    ? parsed.prompt.replace(/@_user_\d+/g, ' ').replace(/^@[^\s]+(?:\s+|$)/, '').replace(/[ \t]{2,}/g, ' ').trim()
-    : parsed.prompt
+  let promptText = parsed.prompt
+  if (tags?.length) {
+    for (const tag of tags) promptText = promptText.replace(tag, ' ')
+    promptText = promptText.replace(/[ \t]{2,}/g, ' ').trim()
+  }
   if (!promptText) return { accepted: false, reason: 'empty_prompt' }
   return { accepted: true, targetBot, promptText, triggerKind }
 }

@@ -58,6 +58,13 @@
         "default": false
       },
       {
+        "key": "personalWebTriggerPrefix",
+        "title": "Personal Web optional default Bot prefix",
+        "description": "An additional /name such as /ai. Leave blank for only configured Bot names and a real @self mention. A configured Bot name always wins.",
+        "type": "string",
+        "default": ""
+      },
+      {
         "key": "appId",
         "title": "Feishu App ID",
         "description": "Self-built app ID from Feishu/Lark Open Platform (e.g. cli_xxxx).",

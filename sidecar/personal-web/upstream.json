@@ -28,15 +28,5 @@
     {"path": "larkx/storage/__init__.py", "sha256": "e117a44bbc60b4ce4017fbfc2c6f1fb25c690d7d7d14dc98f85f950d32a32cd0"},
     {"path": "larkx/storage/models.py", "sha256": "755624644e3cc0ae0d9eab34dc3357562557e8d7ac880a37122d1a578b12f57a"}
   ],
-  "pythonDeps": [
-    "loguru==0.7.3",
-    "requests==2.31.0",
-    "websockets==15.0.1",
-    "protobuf==5.29.3",
-    "protobuf3-to-dict==0.1.5",
-    "SQLAlchemy==2.0.30",
-    "qrcode[pil]==8.2",
-    "python-dotenv==1.1.0",
-    "questionary==2.1.0"
-  ]
+  "requirements": "requirements.txt"
 }
