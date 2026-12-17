@@ -53,10 +53,12 @@ import {
   DEFAULT_CONTEXT_IMAGES,
   DEFAULT_GROUP_RECENT_CONTEXT_MESSAGES,
   DEFAULT_REQUEST_TIMEOUT_SEC,
+  GROUP_CHAT_ID_PATTERN,
   isCardReadingMode,
   isGroupReplyMode,
   MAX_CONTEXT_IMAGES,
   MAX_GROUP_RECENT_CONTEXT_MESSAGES,
+  parseGroupMemberChatIds,
   parseRecentContextOverrides,
   validateContextImages,
   validateGroupRecentContextMessages,
@@ -180,7 +182,9 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
     contextImages: Math.min(MAX_CONTEXT_IMAGES, Math.max(0, Math.round(readNumber(raw, 'contextImages', DEFAULT_CONTEXT_IMAGES)))),
     watchChatIds: readString(raw, 'watchChatIds', ''),
     watchTextMode: isWatchTextMode(raw.watchTextMode) ? raw.watchTextMode : 'full',
-    watchInboxDir: readString(raw, 'watchInboxDir', '').trim()
+    watchInboxDir: readString(raw, 'watchInboxDir', '').trim(),
+    // Default '' = every group stays Owner-only.
+    groupMemberChatIds: readString(raw, 'groupMemberChatIds', '')
   }
 }
 
@@ -455,6 +459,7 @@ export class BridgeWorkerController {
           const previous = this.settings
           const previousSecret = this.appSecret
           if (!(await this.reloadConfig())) return
+          await this.engine.closeRevokedMemberRequests()
           const change = this.configChange(previous, previousSecret)
           if (change.readingOnly) return this.engine.emitSnapshot()
           if (this.hasAnyWebhookConfigured() && !this.callbackServer) {
@@ -916,6 +921,13 @@ export class BridgeWorkerController {
       if (!checked.ok) throw new Error(checked.error)
       contextImages = checked.value
     }
+    if (patch.groupMemberChatIds !== undefined) {
+      const raw = patch.groupMemberChatIds
+      const tokens = typeof raw === 'string' ? raw.split(/[\s,;]+/).filter(Boolean) : null
+      if (!tokens || tokens.some((t) => !GROUP_CHAT_ID_PATTERN.test(t))) {
+        throw new Error('groupMemberChatIds must list Feishu group chat_ids (oc_...), one per line')
+      }
+    }
     if (patch.groupRecentContextOverrides !== undefined) {
       if (typeof patch.groupRecentContextOverrides !== 'string') {
         throw new Error('groupRecentContextOverrides must be a string')
@@ -953,10 +965,25 @@ export class BridgeWorkerController {
       if (contextImages !== undefined) {
         await this.orca.settings.set('contextImages', contextImages)
       }
+      // Group-member opt-ins are pruned against the FINAL allowlist of this patch (after every other
+      // field), so a group dropped from `allowedChatIds` never keeps access, even when the same patch
+      // also lists it in `groupMemberChatIds`, and allowlisting it again later starts Owner-only.
+      // (Reads intersect with the allowlist anyway: fail closed.)
+      const finalAllowed = new Set(
+        parseAllowedGroups(typeof patch.allowedChatIds === 'string' ? patch.allowedChatIds : this.settings.allowedChatIds)
+          .map((g) => g.chatId)
+      )
+      const requestedMembers = parseGroupMemberChatIds(patch.groupMemberChatIds ?? this.settings.groupMemberChatIds)
+      const keptMembers = requestedMembers.filter((id) => finalAllowed.has(id))
+      if (patch.groupMemberChatIds !== undefined || keptMembers.length !== requestedMembers.length) {
+        await this.orca.settings.set('groupMemberChatIds', keptMembers.join('\n'))
+      }
     } finally {
       this.updatingSettingsFromPanel = false
     }
     await this.reloadConfig()
+    // Revoked group-member requests are closed now, so a later re-enable can never replay them.
+    await this.engine.closeRevokedMemberRequests()
   }
 
   /** Stores the App Secret in `secrets:own` only. Returns whether it changed. */
@@ -987,7 +1014,9 @@ export class BridgeWorkerController {
     void this.engine.refreshAllowedGroupNames().catch(() => undefined)
     const snap = this.engine.getSnapshot()
     this.engine.emitSnapshot()
-    if (this.shouldAutoReconnect(credentialsChanged)) {
+    // `autoConnect: false` keeps an offline worker offline on ordinary settings saves (allowlist,
+    // group-member access, ...); only new credentials still trigger the connect as before.
+    if ((this.settings.autoConnect || credentialsChanged) && this.shouldAutoReconnect(credentialsChanged)) {
       this.triggerAutoReconnect()
     }
     return snap
@@ -1328,8 +1357,49 @@ export class BridgeWorkerController {
         this.applyRouteEdit((settings) => planSetDefaultRoute(settings, input?.botName))
       ),
 
-      this.orca.panels.handle('bridge.probeDm', async () => this.engine.sendSelfCheck())
+      this.orca.panels.handle('bridge.probeDm', async () => this.engine.sendSelfCheck()),
+
+      this.orca.panels.handle('bridge.setGroupMemberAccess', async (input) =>
+        this.withRouteLock(() => this.setGroupMemberAccess(input))
+      )
     )
+  }
+
+  /**
+   * Opts one allowlisted group in to (or out of) read-only non-Owner `@bot` requests. Enabling
+   * requires the group to be in `allowedChatIds` already; only `groupMemberChatIds` is written
+   * (every other setting, `allowedChatIds` included, is left untouched) and the change applies at
+   * once without connecting or reconnecting Feishu. Disabling always works, also for a group no longer allowlisted.
+   */
+  private async setGroupMemberAccess(input: { chatId?: unknown; enabled?: unknown } | undefined): Promise<BridgeSnapshot> {
+    const chatId = typeof input?.chatId === 'string' ? input.chatId.trim() : ''
+    if (!GROUP_CHAT_ID_PATTERN.test(chatId)) {
+      throw Object.assign(new Error('chatId must be a Feishu group chat_id (oc_...)'), { code: 'invalid_params' })
+    }
+    if (typeof input?.enabled !== 'boolean') {
+      throw Object.assign(new Error('enabled must be a boolean'), { code: 'invalid_params' })
+    }
+    // Decide against freshly read settings, so an edit made in Orca Settings meanwhile is kept.
+    await this.reloadConfig()
+    const current = parseGroupMemberChatIds(this.settings.groupMemberChatIds)
+    let next: string[]
+    if (input.enabled) {
+      if (!parseAllowedGroups(this.settings.allowedChatIds).some((g) => g.chatId === chatId)) {
+        throw Object.assign(
+          new Error('This group is not in allowedChatIds; allowlist it first, then enable group-member access.'),
+          { code: 'invalid_params' }
+        )
+      }
+      next = current.includes(chatId) ? current : [...current, chatId]
+    } else {
+      next = current.filter((id) => id !== chatId)
+    }
+    await this.writeSettingsPatch({ groupMemberChatIds: next.join('\n') })
+    this.orca.log(`group-member access ${input.enabled ? 'enabled' : 'disabled'} for one allowlisted group`)
+    // Only the snapshot changes: no transport (re)connect and no callback server start, whatever
+    // the connection state or `autoConnect`.
+    this.engine.emitSnapshot()
+    return this.engine.getSnapshot()
   }
 
   /** Launcher link + manual console steps for the group-item scopes and the card callback. */

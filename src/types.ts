@@ -172,6 +172,28 @@ export interface BridgeSettings {
   watchTextMode?: WatchTextMode
   /** Root of `staging/` + `inbox/` (empty = `~/Library/Application Support/orca-lark-events`). */
   watchInboxDir?: string
+  /**
+   * Per-group opt-in (one `oc_xxx` per line, default empty = every group Owner-only): in these
+   * groups other people's explicit `@bot` questions reach the default entry Bot as read-only
+   * group-member requests. Only ids that are ALSO in `allowedChatIds` count (fail closed).
+   */
+  groupMemberChatIds?: string
+}
+
+/** Who a dispatched request came from: the paired Owner, or a non-Owner member of an opted-in group. */
+export type SenderRole = 'owner' | 'group_member'
+
+/** Valid Feishu group chat_id accepted by `bridge.setGroupMemberAccess`. */
+export const GROUP_CHAT_ID_PATTERN = /^oc_[A-Za-z0-9_-]+$/
+
+/** Stored opt-in ids (`groupMemberChatIds`): one per line (commas / spaces also split), invalid entries dropped. */
+export function parseGroupMemberChatIds(raw: string | undefined): string[] {
+  const ids: string[] = []
+  for (const token of (raw ?? '').split(/[\s,;]+/)) {
+    const id = token.trim()
+    if (id && GROUP_CHAT_ID_PATTERN.test(id) && !ids.includes(id)) ids.push(id)
+  }
+  return ids
 }
 
 export type WatchTextMode = 'full' | 'metadata_only'
@@ -294,6 +316,17 @@ export interface BridgeRequestRecord {
   conversationKey: string
   senderOpenId: string
   senderName?: string
+  /**
+   * `group_member`: a non-Owner's explicit `@bot` in an opted-in group (read-only: answered inline
+   * by the default entry Bot only; no thread, item card, decision card or proactive push). Absent = Owner.
+   */
+  senderRole?: SenderRole
+  /**
+   * Set (and never cleared) once a group-member request lost its access: opt-out, allowlist
+   * removal, `owner-dm`, or an Owner pairing change. Every later operation on it is refused, also
+   * after a re-enable or a restart.
+   */
+  memberRevoked?: boolean
   rawText: string
   promptText: string
   targetBot: string
@@ -639,6 +672,8 @@ export interface AllowedGroupSummary {
   verifiedAt?: string
   /** The group's own URL is set but is not an HTTP(S) address (dispatch will fail). */
   webhookInvalid?: boolean
+  /** Non-Owner members may `@bot` the default entry Bot here (read-only; `groupMemberChatIds`). */
+  allowGroupMembers?: boolean
 }
 
 export interface ThreadSummary {
@@ -698,6 +733,11 @@ export interface BridgeSnapshot {
   /** Latest Owner-DM self-check card of this worker run. */
   selfCheck?: SelfCheckSnapshot
   allowedChatIds: string[]
+  /**
+   * Allowlisted groups where non-Owner members' explicit `@bot` is accepted (read-only). Only ids
+   * also in `allowedChatIds`: a stored id whose group left the allowlist is not listed (and not honored).
+   */
+  groupMemberChatIds?: string[]
   requestTimeoutSec: number
   allowGroupPrefixWithoutMention: boolean
   groupReplyMode: GroupReplyMode

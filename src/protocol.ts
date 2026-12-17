@@ -28,6 +28,7 @@ export type SettingsPatch = Partial<
     | 'groupRecentContextMessages'
     | 'groupRecentContextOverrides'
     | 'contextImages'
+    | 'groupMemberChatIds'
   >
 >
 
@@ -142,6 +143,16 @@ declare module 'orca' {
      */
     'bridge.probeDm': {
       output: { ok: true; selfCheck: SelfCheckSnapshot } | { ok: false; error: string; selfCheck?: SelfCheckSnapshot }
+    }
+    /**
+     * Per-group opt-in of read-only non-Owner `@bot` requests (`groupMemberChatIds`, default empty =
+     * all groups Owner-only). `chatId` must match `oc_...`; `enabled: true` requires the group to be
+     * in `allowedChatIds` already (else `invalid_params`). Hot-applied without reconnecting Feishu;
+     * removing the group from `allowedChatIds` revokes it as well. Returns the new snapshot.
+     */
+    'bridge.setGroupMemberAccess': {
+      input: { chatId: string; enabled: boolean }
+      output: BridgeSnapshot
     }
   }
 

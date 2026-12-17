@@ -1,4 +1,4 @@
-import type { CardActionKind, FeishuChatType } from '../types'
+import type { CardActionKind, FeishuChatType, SenderRole } from '../types'
 
 /**
  * Payload sent to the Orca Bot's `webhook.call` automation.
@@ -14,6 +14,14 @@ export interface BotDispatchPayload {
   message_id: string
   thread_id?: string
   sender_name: string
+  /**
+   * `owner`: the paired Owner (DM, group `@bot`, card buttons). `group_member`: a non-Owner's
+   * explicit `@bot` in a group opted in via `groupMemberChatIds`; read-only, `text` then starts with
+   * `[Group member request (NON-OWNER, READ-ONLY): <name>]` and never carries `[Owner request]`.
+   */
+  sender_role: SenderRole
+  /** `true` only for the paired Owner (mirrors `sender_role`). */
+  is_owner: boolean
   target_bot: string
   text: string
   received_at: string
@@ -31,6 +39,11 @@ export interface BotDispatchPayload {
 
 export interface BotDispatchOptions {
   webhookUrl?: string
+  /**
+   * Checked before every retry (not the first attempt): `false` stops retrying at once, e.g. a
+   * group-member request whose access was revoked meanwhile. The result is then not accepted.
+   */
+  canAttempt?: () => boolean
 }
 
 export interface BotDispatchResult {
@@ -188,6 +201,10 @@ export class OrcaWebhookDispatcher implements BotDispatcher {
       const delayMs = this.retryDelaysMs[index] ?? 0
       if (index > 0 && delayMs > 0) {
         await this.sleepImpl(delayMs)
+      }
+      if (index > 0 && options?.canAttempt && !options.canAttempt()) {
+        this.log(`webhook dispatch retry cancelled (bot=${payload.target_bot}, request_id=${payload.request_id}, attempt=${attempt}/${totalAttempts})`)
+        return { accepted: false, statusCode: lastStatusCode, attempts: index, error: 'Dispatch cancelled: access was revoked before the retry.' }
       }
 
       const controller = new AbortController()
