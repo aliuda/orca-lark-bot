@@ -51,6 +51,13 @@
     ],
     "settings": [
       {
+        "key": "personalWebEnabled",
+        "title": "Personal Web sidecar (unofficial, account risk)",
+        "description": "Opt in to a separate Python client for your personal account. Downloads pinned third-party code. Your own /BotName and real @self requests may post AI-tagged replies in any chat. See README before enabling.",
+        "type": "boolean",
+        "default": false
+      },
+      {
         "key": "appId",
         "title": "Feishu App ID",
         "description": "Self-built app ID from Feishu/Lark Open Platform (e.g. cli_xxxx).",

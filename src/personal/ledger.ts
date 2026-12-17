@@ -1,6 +1,6 @@
 import * as nodeFs from 'node:fs'
 import { dirname, join, basename } from 'node:path'
-import { redactPersonalLog } from './guard'
+import { PERSONAL_MESSAGE_MAX_AGE_MS, PERSONAL_MAX_FUTURE_SKEW_MS, redactPersonalLog } from './guard'
 
 // Orca's default ambient Node types expose only a subset of node:fs. Resolve the synchronous
 // primitives used by this file through one narrow adapter rather than changing global declarations.
@@ -9,6 +9,7 @@ const {
   chmodSync,
   existsSync,
   fsyncSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -20,6 +21,7 @@ const {
   chmodSync(path: string, mode: number): void
   existsSync(path: string): boolean
   fsyncSync(fd: number): void
+  lstatSync(path: string): { isFile(): boolean; size: number; nlink: number }
   mkdirSync(path: string, options?: { recursive?: boolean; mode?: number }): unknown
   openSync(path: string, flags: string, mode?: number): number
   readFileSync(path: string, encoding: 'utf8'): string
@@ -77,7 +79,13 @@ export class JsonPersonalLedgerStore implements PersonalLedgerStore {
   }
 
   load(): PersonalLedgerSnapshot | undefined {
-    if (!existsSync(this.filePath)) return undefined
+    try {
+      const info = lstatSync(this.filePath)
+      if (!info.isFile() || info.nlink !== 1 || info.size > 4 * 1024 * 1024) throw new Error('Unsafe personal ledger')
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') return undefined
+      throw error
+    }
     chmodSync(this.filePath, 0o600)
     const raw = readFileSync(this.filePath, 'utf8')
     if (!raw.trim()) throw new Error('Personal delivery ledger is empty; refusing to reset send locks')
@@ -100,13 +108,14 @@ export class JsonPersonalLedgerStore implements PersonalLedgerStore {
     let fd: number | undefined
     try {
       fd = openSync(temporary, 'wx', 0o600)
-      writeFileSync(fd, `${JSON.stringify(snapshot, null, 2)}\n`, 'utf8')
+      writeFileSync(fd, `${JSON.stringify(snapshot)}\n`, 'utf8')
       fsyncSync(fd)
       closeSync(fd)
       fd = undefined
       chmodSync(temporary, 0o600)
       renameSync(temporary, this.filePath)
-      chmodSync(this.filePath, 0o600)
+      const parent = openSync(directory, 'r', 0)
+      try { fsyncSync(parent) } finally { closeSync(parent) }
     } finally {
       if (fd !== undefined) {
         try { closeSync(fd) } catch { /* best effort */ }
@@ -117,12 +126,11 @@ export class JsonPersonalLedgerStore implements PersonalLedgerStore {
 }
 
 function normalizeSnapshot(value: unknown): PersonalLedgerSnapshot {
-  const rawEntries = Array.isArray(value)
-    ? value
-    : value && typeof value === 'object' && Array.isArray((value as { entries?: unknown }).entries)
-      ? (value as { entries: unknown[] }).entries
-      : undefined
-  if (!rawEntries) throw new Error('Personal delivery ledger has an unsupported format')
+  if (!value || typeof value !== 'object' || (value as { version?: unknown }).version !== 1) {
+    throw new Error('Personal delivery ledger has an unsupported version')
+  }
+  const rawEntries = (value as { entries?: unknown }).entries
+  if (!Array.isArray(rawEntries)) throw new Error('Personal delivery ledger has an unsupported format')
 
   const seen = new Set<string>()
   const entries: PersonalDeliveryRecord[] = []
@@ -163,7 +171,7 @@ function normalizeSnapshot(value: unknown): PersonalLedgerSnapshot {
  * live pending/uncertain lock, a new message is refused rather than deleting that protection.
  */
 export class PersonalDeliveryLedger {
-  private readonly records = new Map<string, PersonalDeliveryRecord>()
+  private records = new Map<string, PersonalDeliveryRecord>()
   private readonly store?: PersonalLedgerStore
   private readonly maxEntries: number
   private readonly now: () => number
@@ -217,7 +225,8 @@ export class PersonalDeliveryLedger {
     } else {
       while (next.size >= this.maxEntries) {
         const oldestEvictable = [...next.values()].find(
-          (record) => record.status === 'sent' || record.status === 'failed_before_send'
+          (record) => record.status === 'failed_before_send' ||
+            (record.status === 'sent' && timestamp - record.createdAt > PERSONAL_MESSAGE_MAX_AGE_MS + PERSONAL_MAX_FUTURE_SKEW_MS)
         )
         if (!oldestEvictable) return false
         next.delete(oldestEvictable.messageId)
@@ -287,25 +296,18 @@ export class PersonalDeliveryLedger {
   }
 
   private clone(): Map<string, PersonalDeliveryRecord> {
-    return new Map([...this.records].map(([id, record]) => [id, { ...record }]))
+    return new Map(this.records)
   }
 
   private commit(next: Map<string, PersonalDeliveryRecord>): void {
-    const previous = this.records
-    this.records.clear()
-    for (const [id, record] of next) this.records.set(id, record)
-    try {
-      this.persist()
-    } catch (error) {
-      this.records.clear()
-      for (const [id, record] of previous) this.records.set(id, record)
-      throw error
-    }
+    // Never mutate the live cache before durable commit. A failed write must preserve *all* locks.
+    this.persist(next)
+    this.records = next
   }
 
-  private persist(): void {
+  private persist(records = this.records): void {
     if (!this.store) return
-    const entries = [...this.records.values()].map((record) => ({ ...record }))
+    const entries = [...records.values()].map((record) => ({ ...record }))
     this.store.save({ version: 1, entries })
   }
 }

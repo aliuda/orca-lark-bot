@@ -151,16 +151,19 @@ declare module 'node:path' {
 
 declare module 'node:child_process' {
   export interface ChildProcessWithoutNullStreams {
-    stdin: { write(chunk: string): boolean; end(): void }
+    stdin: { write(chunk: string): boolean; end(): void; on(event: 'error', listener: () => void): void }
     stdout: {
+      on(event: 'error', listener: () => void): void
       setEncoding(enc: 'utf8'): void
       on(event: 'data', listener: (chunk: string) => void): void
     }
     stderr: {
+      on(event: 'error', listener: () => void): void
       setEncoding(enc: 'utf8'): void
       on(event: 'data', listener: (chunk: string) => void): void
     }
     on(event: 'exit', listener: (code: number | null, signal: string | null) => void): void
+    on(event: 'close', listener: () => void): void
     on(event: 'error', listener: (err: Error) => void): void
     kill(signal?: string): boolean
   }

@@ -12,7 +12,6 @@ const { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } 
   writeFileSync(path: string, data: string, options?: { mode?: number }): void
 }
 import {
-  AI_REPLY_MARKER,
   evaluatePersonalIncoming,
   formatPersonalAiReply,
   hasPersonalAiMarker,
@@ -25,14 +24,15 @@ import { JsonPersonalLedgerStore, PersonalDeliveryLedger } from './ledger'
 
 const NOW = 1_760_000_000_000
 const routes = [
-  { name: 'anna', isDefault: true },
-  { name: 'ayuta' },
-  { name: 'Rotta' }
+  { name: 'anna', isDefault: true, webhookUrl: '' },
+  { name: 'ayuta', isDefault: false, webhookUrl: '' },
+  { name: 'Rotta', isDefault: false, webhookUrl: '' }
 ]
 
 function event(patch: Partial<PersonalIncomingEvent> = {}): PersonalIncomingEvent {
   return {
-    messageId: 'om_1',
+    isBackfill: false,
+    senderType: 'user',
     senderId: 'ou_self',
     createTimeMs: NOW,
     text: '/anna hi',
@@ -136,9 +136,7 @@ test('personal guard rejects empty prefix and mention prompts and missing defaul
   rejected(event({ text: '/ai hello' }), 'route_missing', {
     triggerPrefix: '/ai',
     routes: [],
-    defaultBot: undefined,
-    defaultRoute: undefined,
-    defaultBotName: undefined
+    defaultBot: undefined
   })
 })
 
@@ -147,7 +145,7 @@ test('AI tagging is idempotent and detection survives whitespace normalization',
   assert.ok(tagged.includes(PERSONAL_AI_MARKER))
   assert.equal(formatPersonalAiReply(tagged), tagged)
   assert.equal(formatPersonalAiReply(`${tagged}\n`), tagged)
-  assert.equal(AI_REPLY_MARKER, PERSONAL_AI_MARKER)
+  assert.ok(formatPersonalAiReply('quote [AI]').endsWith(PERSONAL_AI_MARKER))
   assert.equal(hasPersonalAiMarker('done\n[ A I 回 复 ]\n'), true)
   assert.equal(hasPersonalAiMarker('done [AI]'), true)
   assert.equal(hasPersonalAiMarker('ordinary answer'), false)
@@ -227,11 +225,14 @@ test('only a never-attempted pending claim can be released and retried', () => {
 })
 
 test('capacity evicts oldest sent/failed entries but preserves every recent lock', () => {
-  const ledger = new PersonalDeliveryLedger({ maxEntries: 3, now: () => NOW })
+  let now = NOW
+  const ledger = new PersonalDeliveryLedger({ maxEntries: 3, now: () => now })
   for (const id of ['om_0', 'om_1', 'om_2']) {
     assert.equal(ledger.acquireSendLock(id), true)
     ledger.markSent(id)
   }
+  assert.equal(ledger.acquireSendLock('om_3'), false, 'all three are still replayable')
+  now += 11 * 60_000
   assert.equal(ledger.acquireSendLock('om_3'), true)
   assert.equal(ledger.size, 3)
   assert.equal(ledger.status('om_0'), undefined)
@@ -277,4 +278,21 @@ test('file persistence is owner-only and corrupt state fails closed', () => {
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
+})
+
+
+test('a failed durable write refuses the new message and preserves all pending locks', () => {
+  let writable = true
+  const ledger = new PersonalDeliveryLedger({
+    store: {
+      load() { return undefined },
+      save() { if (!writable) throw new Error('disk full') }
+    }
+  })
+  assert.equal(ledger.acquireSendLock('first'), true)
+  writable = false
+  assert.equal(ledger.acquireSendLock('second'), false)
+  writable = true
+  assert.equal(ledger.acquireSendLock('first'), false)
+  assert.equal(ledger.acquireSendLock('second'), true)
 })

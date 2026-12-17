@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { CallbackOutcome } from './bot/callback-server'
+import { isPersonalKey, personalRefusal, type PersonalCallbacks } from './personal/requests'
 import type { BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
 import {
   buildAppScope,
@@ -219,6 +220,7 @@ const IDLE_REGISTRATION: AppRegistrationSnapshot = { state: 'idle' }
 const UNRESOLVED_SETUP: SetupSnapshot = { pluginDir: null, mcpBridgePath: null, pluginDirSource: 'unresolved' }
 
 export interface BridgeEngineOptions {
+  personal?: PersonalCallbacks
   store: BridgeStore
   getSettings: () => BridgeSettings
   hasAppSecret: () => boolean
@@ -525,6 +527,7 @@ export class BridgeEngine {
   private readonly getAppSecret: () => string | null | undefined
   private readonly getTransport: () => LarkTransport | null
   private readonly getDispatcher: () => BotDispatcher
+  private readonly personal?: PersonalCallbacks
   private readonly getConnectionSnapshot: () => ConnectionSnapshot
   private readonly getRegistrationSnapshot: () => AppRegistrationSnapshot
   private readonly getSetupSnapshot: () => SetupSnapshot
@@ -597,6 +600,7 @@ export class BridgeEngine {
     this.getAppSecret = options.getAppSecret ?? (() => undefined)
     this.getTransport = options.getTransport
     this.getDispatcher = options.getDispatcher
+    this.personal = options.personal
     this.getConnectionSnapshot = options.getConnectionSnapshot
     this.getRegistrationSnapshot = options.getRegistrationSnapshot ?? (() => IDLE_REGISTRATION)
     this.getSetupSnapshot = options.getSetupSnapshot ?? (() => UNRESOLVED_SETUP)
@@ -2349,6 +2353,7 @@ export class BridgeEngine {
     text: string
     stage?: string
   }): Promise<CallbackOutcome> {
+    if (isPersonalKey(input.requestId)) return this.personal?.progress(input.requestId) ?? personalRefusal()
     await this.store.load()
     const result = await this.withRequestLock(input.requestId, async (): Promise<CallbackOutcome> => {
       const existing = this.store.getRequest(input.requestId)
@@ -2422,6 +2427,10 @@ export class BridgeEngine {
    * requests `replyMode` picks an inline reply in the group or an answer inside a thread.
    */
   async handleBotComplete(input: { requestId: string; answer: string; replyMode?: ReplyMode }): Promise<CallbackOutcome> {
+    if (isPersonalKey(input.requestId)) {
+      if (input.replyMode === 'thread') return personalRefusal()
+      return this.personal?.complete(input.requestId, redactSecrets(input.answer, this.secretsToRedact())) ?? personalRefusal()
+    }
     await this.store.load()
     return this.transitionTerminal(input.requestId, 'completed', (existing) => ({
       finalAnswer: input.answer,
@@ -2435,6 +2444,7 @@ export class BridgeEngine {
 
   /** Receives explicit failure callback from Bot MCP scoped strictly by `requestId`. */
   async handleBotFail(input: { requestId: string; error: string }): Promise<CallbackOutcome> {
+    if (isPersonalKey(input.requestId)) return this.personal?.fail(input.requestId) ?? personalRefusal()
     await this.store.load()
     return this.transitionTerminal(input.requestId, 'failed', () => ({ errorMessage: input.error }))
   }
@@ -2915,6 +2925,7 @@ export class BridgeEngine {
     introMarkdown: string
     itemCard?: unknown
   }): Promise<CallbackOutcome> {
+    if (isPersonalKey(input.requestId)) return personalRefusal()
     await this.store.load()
     let spec: ItemCardSpec | undefined
     if (input.itemCard !== undefined) {
@@ -4584,8 +4595,9 @@ export class BridgeEngine {
   }
 }
 
-/** Proactive / structural tools are refused for a group-member (`mem_`) or unlisted-group (`unl_`) request key. */
+/** Single-shot keys never become proactive or structural tool targets. */
 function scopedKeyRefusal(conversationKey: string | undefined): CallbackOutcome | undefined {
+  if (isPersonalKey(conversationKey)) return personalRefusal()
   if (conversationKey?.startsWith(MEMBER_REQUEST_PREFIX)) {
     return { ok: false, code: 'forbidden', message: MEMBER_ESCALATION_MESSAGE }
   }

@@ -35,6 +35,7 @@ import {
 } from './lark/owner-watch'
 import type { LarkTransport, LarkTransportStatus } from './lark/types'
 import { currentModuleUrl, resolvePluginDir, UNRESOLVED_PLUGIN_DIR, type PluginDirInfo } from './plugin-dir'
+import { SidecarManager, type SidecarOptions } from './personal/sidecar-manager'
 import type { RouteEditResult, ScopeHelper, SettingsPatch } from './protocol'
 import {
   appendAllowedChatId,
@@ -79,6 +80,7 @@ const STATUS_BAR_ID = 'lark-bridge-status'
 const EVENT_SNAPSHOT_COALESCE_MS = 2_000
 
 export interface WorkerTestOverrides {
+  personalWeb?: Pick<SidecarOptions, 'dataDir' | 'spawn'>
   createTransport?: (settings: BridgeSettings, appSecret: string) => Promise<LarkTransport>
   createDispatcher?: (getSettings: () => BridgeSettings) => BotDispatcher
   runtimeFilePath?: string | null
@@ -155,6 +157,7 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
   const transportMode: TransportMode =
     modeRaw === 'direct' || modeRaw === 'node-sdk' ? modeRaw : 'auto'
   return {
+    personalWebEnabled: readBoolean(raw, 'personalWebEnabled', false),
     appId: readString(raw, 'appId', '').trim(),
     domain: readString(raw, 'domain', 'https://open.feishu.cn').trim() || 'https://open.feishu.cn',
     targetBot: readString(raw, 'targetBot', 'MyBot').trim() || 'MyBot',
@@ -193,6 +196,7 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
 export class BridgeWorkerController {
   readonly store: BridgeStore
   readonly engine: BridgeEngine
+  private readonly personal: SidecarManager
   private readonly orca: OrcaWorkerApi
   private readonly overrides: WorkerTestOverrides | null
   private readonly disposables: Disposable[] = []
@@ -251,7 +255,18 @@ export class BridgeWorkerController {
         log: (msg) => this.orca.log(msg)
       })
 
+    this.personal = new SidecarManager({
+      ...overrides?.personalWeb,
+      pluginDir: () => this.pluginDirInfo.pluginDir,
+      settings: () => this.settings,
+      now: () => this.nowMs(),
+      dispatcher: this.dispatcher,
+      ensureCallbacks: async () => {
+        if (this.hasAnyWebhookConfigured() && !this.callbackServer) await this.ensureCallbackServer()
+      }
+    })
     this.engine = new BridgeEngine({
+      personal: this.personal,
       store: this.store,
       getSettings: () => this.settings,
       hasAppSecret: () => Boolean(this.appSecret && this.appSecret.trim().length > 0),
@@ -455,7 +470,18 @@ export class BridgeWorkerController {
     this.registerCommands()
 
     this.disposables.push(
-      this.orca.settings.onDidChange(() => {
+      this.orca.settings.onDidChange(({ key }) => {
+        if (key === 'personalWebEnabled') {
+          void this.withRouteLock(async () => {
+            const enabled = await this.orca.settings.get(key) === true
+            if (this.stopped) return
+            this.settings.personalWebEnabled = enabled
+            if (enabled === this.personal.status().enabled) return
+            if (enabled) void this.personal.enable()
+            else await this.personal.stop()
+          }).catch(() => this.personal.stop())
+          return
+        }
         if (this.updatingSettingsFromPanel) return
         void this.withRouteLock(async () => {
           const previous = this.settings
@@ -495,10 +521,12 @@ export class BridgeWorkerController {
       }
       this.engine.emitSnapshot()
     }
+    if (!this.stopped && this.settings.personalWebEnabled) void this.personal.enable()
   }
 
   async stop(): Promise<void> {
     this.stopped = true
+    const personalStopped = this.personal.stop()
     this.reconnectQueued = false
     if (this.registrationAbort) {
       this.registrationAbort.abort()
@@ -526,6 +554,7 @@ export class BridgeWorkerController {
       await this.callbackServer.stop().catch(() => undefined)
       this.callbackServer = null
     }
+    await personalStopped
   }
 
   /**
@@ -1260,6 +1289,11 @@ export class BridgeWorkerController {
 
   private registerHandlers(): void {
     this.disposables.push(
+      this.orca.panels.handle('personalWeb.status', () => this.personal.status()),
+      this.orca.panels.handle('personalWeb.enable', () => this.setPersonalWeb(true)),
+      this.orca.panels.handle('personalWeb.login', () => this.personal.login()),
+      this.orca.panels.handle('personalWeb.disable', () => this.setPersonalWeb(false)),
+      this.orca.panels.handle('personalWeb.logout', () => this.setPersonalWeb(false, true)),
       this.orca.panels.handle('bridge.getSnapshot', async () => {
         // Readers wait for queued settings edits without superseding their reloads.
         await this.routeEditChain
@@ -1375,6 +1409,18 @@ export class BridgeWorkerController {
         this.withRouteLock(() => this.setOwnerUnlistedGroupAccess(input))
       )
     )
+  }
+
+  private async setPersonalWeb(enabled: boolean, logout = false) {
+    // Serialize just the setting + transition. Downloads and QR polling never hold the Bot lock.
+    await this.withRouteLock(async () => {
+      if (this.stopped) return
+      if (!enabled) await this.personal.stop(logout)
+      await this.orca.settings.set('personalWebEnabled', enabled)
+      this.settings.personalWebEnabled = enabled
+      if (enabled && !this.stopped) void this.personal.enable()
+    })
+    return this.personal.status()
   }
 
   /**
