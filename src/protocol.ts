@@ -29,6 +29,7 @@ export type SettingsPatch = Partial<
     | 'groupRecentContextOverrides'
     | 'contextImages'
     | 'groupMemberChatIds'
+    | 'allowOwnerInUnlistedGroups'
   >
 >
 
@@ -152,6 +153,16 @@ declare module 'orca' {
      */
     'bridge.setGroupMemberAccess': {
       input: { chatId: string; enabled: boolean }
+      output: BridgeSnapshot
+    }
+    /**
+     * Turns `allowOwnerInUnlistedGroups` on or off (default off): the paired Owner's own explicit
+     * `@bot` in a group outside `allowedChatIds` becomes a single-shot Owner request. `enabled` must
+     * be a boolean (else `invalid_params`). Writes only that setting, hot-applied without connecting
+     * or reconnecting Feishu; turning it off revokes unlisted-group requests in flight for good.
+     */
+    'bridge.setOwnerUnlistedGroupAccess': {
+      input: { enabled: boolean }
       output: BridgeSnapshot
     }
   }

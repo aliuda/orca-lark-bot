@@ -154,6 +154,11 @@ export class ResourceHandleRegistry {
     return ref
   }
 
+  /** Whether `handle` was issued under `scope`. */
+  inScope(handle: string, scope: string): boolean {
+    return this.scopes.get(scope)?.has(handle) ?? false
+  }
+
   /** Live handles of `kind` shown under `scope`, newest message first (at most `limit`). */
   latest(scope: string, kind: ResourceKind, limit: number, include: (ref: ResourceRef) => boolean = () => true): string[] {
     const set = this.scopes.get(scope)

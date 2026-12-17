@@ -178,6 +178,13 @@ export interface BridgeSettings {
    * group-member requests. Only ids that are ALSO in `allowedChatIds` count (fail closed).
    */
   groupMemberChatIds?: string
+  /**
+   * Default false. When true, the paired Owner's own explicit `@bot` (or, with
+   * `allowGroupPrefixWithoutMention`, `/<BotName>`) in a group that is NOT in `allowedChatIds` is
+   * accepted as a single-shot Owner request: answered in place (or privately in `owner-dm` mode),
+   * never auto-allowlisted, never a notify / thread / card target.
+   */
+  allowOwnerInUnlistedGroups?: boolean
 }
 
 /** Who a dispatched request came from: the paired Owner, or a non-Owner member of an opted-in group. */
@@ -327,6 +334,16 @@ export interface BridgeRequestRecord {
    * after a re-enable or a restart.
    */
   memberRevoked?: boolean
+  /**
+   * The paired Owner's request from a group outside `allowedChatIds` (`allowOwnerInUnlistedGroups`):
+   * a per-message `unl_` key that is never bound, answered inline (or in the Owner DM) only.
+   */
+  unlistedGroup?: boolean
+  /**
+   * Set (and never cleared) once an unlisted-group request lost its access (toggle off, Owner
+   * unpaired or replaced). Every later operation on it is refused, also after a re-enable or a restart.
+   */
+  unlistedRevoked?: boolean
   rawText: string
   promptText: string
   targetBot: string
@@ -738,6 +755,11 @@ export interface BridgeSnapshot {
    * also in `allowedChatIds`: a stored id whose group left the allowlist is not listed (and not honored).
    */
   groupMemberChatIds?: string[]
+  /**
+   * The paired Owner's explicit `@bot` is accepted in groups outside `allowedChatIds` (single-shot).
+   * Always set by the engine (optional only for older snapshot fixtures).
+   */
+  allowOwnerInUnlistedGroups?: boolean
   requestTimeoutSec: number
   allowGroupPrefixWithoutMention: boolean
   groupReplyMode: GroupReplyMode

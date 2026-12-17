@@ -128,3 +128,13 @@
 - **被插件拒绝的工具。** 这类请求的 `conversation_key` 以 `mem_` 开头，只对应这一条消息。用它（或这个 `request_id`）调用 `lark_bridge_open_thread`、`lark_bridge_item_card`、`lark_bridge_ask`、`lark_bridge_notify`、`lark_bridge_send_image` 都返回 `forbidden`。`lark_bridge_chat_history` 和看图要用 `request_id`。按 `chat_id` 主动发群消息与这个请求无关，群成员的请求不能当作主人的授权。
 - **路由固定。** 群成员写 `/<BotName>` 不会切换 Bot，在主人的话题里 @ 也不会进入那个话题的 Bot，原话原样保留在 `text` 里。按钮只认主人。
 - **随时撤销。** 主人关闭该群的开关、把群移出白名单或切到 `owner-dm` 后，进行中的请求不再向飞书投递，回调返回 `forbidden`。
+
+## 14. 非白名单群里主人的单次请求（conversation_key 以 unl_ 开头）
+
+设置 `allowOwnerInUnlistedGroups`（默认 `false`）打开后，已配对的主人本人在**不在 `allowedChatIds` 里的群**中明确 @机器人，会作为一次普通的主人请求送达（`sender_role=owner`、`is_owner=true`），路由和白名单群一样：`@机器人 /<BotName> ...` 交给那个 Bot，`@机器人 <需求>` 交给默认 Bot。开头单独的 `/ai`（`@机器人 /ai ...` 或 `/ai @机器人 ...`）会被去掉，`/air`、`/ai-tool` 原样保留。不 @机器人 时只有打开了 `allowGroupPrefixWithoutMention` 的 `/<BotName> ...` 会触发。其他人（含机器人）在这类群里的消息一律静默忽略，这个群也不会被加入白名单。
+
+- **只在原地答复这一条。** 用 `lark_bridge_complete` / `lark_bridge_report_progress` / `lark_bridge_fail` 按 `request_id` 收尾（插件总是按 `inline` 投递；`owner-dm` 模式下照旧只发到主人私聊）。`lark_bridge_chat_history`、`lark_bridge_get_image(s)`、`lark_bridge_read_file` 只能用这个 `request_id` 读。
+- **被插件拒绝的工具。** 用这个 `unl_` key（或 `request_id`）调用 `lark_bridge_open_thread`、`lark_bridge_item_card`、`lark_bridge_ask`、`lark_bridge_notify`、`lark_bridge_send_image` 都返回 `forbidden`；按 `chat_id`（notify、group_targets）访问这个群返回 `forbidden`，这个群也没有可用的 `group_<...>` key（返回 `not_found`）。
+- **随时撤销。** 关闭开关、撤销或更换主人后，进行中的请求不再向飞书投递，读取和回调返回 `forbidden`；之后即使重启或重新打开开关，这些请求也不会恢复。
+
+插件侧：处理器 `bridge.setOwnerUnlistedGroupAccess({ enabled: boolean })` 只改这一项设置（`enabled` 不是布尔值时返回 `invalid_params`），立即生效，不重连飞书，`autoConnect: false` 时也不会连接；返回的 `BridgeSnapshot` 带 `allowOwnerInUnlistedGroups`。

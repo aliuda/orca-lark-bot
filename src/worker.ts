@@ -184,7 +184,9 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
     watchTextMode: isWatchTextMode(raw.watchTextMode) ? raw.watchTextMode : 'full',
     watchInboxDir: readString(raw, 'watchInboxDir', '').trim(),
     // Default '' = every group stays Owner-only.
-    groupMemberChatIds: readString(raw, 'groupMemberChatIds', '')
+    groupMemberChatIds: readString(raw, 'groupMemberChatIds', ''),
+    // Default false: groups outside `allowedChatIds` stay silent for everyone, the Owner included.
+    allowOwnerInUnlistedGroups: readBoolean(raw, 'allowOwnerInUnlistedGroups', false)
   }
 }
 
@@ -459,7 +461,7 @@ export class BridgeWorkerController {
           const previous = this.settings
           const previousSecret = this.appSecret
           if (!(await this.reloadConfig())) return
-          await this.engine.closeRevokedMemberRequests()
+          await this.engine.closeRevokedScopedRequests()
           const change = this.configChange(previous, previousSecret)
           if (change.readingOnly) return this.engine.emitSnapshot()
           if (this.hasAnyWebhookConfigured() && !this.callbackServer) {
@@ -909,6 +911,9 @@ export class BridgeWorkerController {
     ) {
       throw new Error('allowGroupPrefixWithoutMention must be a boolean')
     }
+    if (patch.allowOwnerInUnlistedGroups !== undefined && typeof patch.allowOwnerInUnlistedGroups !== 'boolean') {
+      throw new Error('allowOwnerInUnlistedGroups must be a boolean')
+    }
     let groupRecentContextMessages: number | undefined
     if (patch.groupRecentContextMessages !== undefined) {
       const checked = validateGroupRecentContextMessages(patch.groupRecentContextMessages)
@@ -956,6 +961,9 @@ export class BridgeWorkerController {
       if (patch.allowGroupPrefixWithoutMention !== undefined) {
         await this.orca.settings.set('allowGroupPrefixWithoutMention', patch.allowGroupPrefixWithoutMention)
       }
+      if (patch.allowOwnerInUnlistedGroups !== undefined) {
+        await this.orca.settings.set('allowOwnerInUnlistedGroups', patch.allowOwnerInUnlistedGroups)
+      }
       if (groupRecentContextMessages !== undefined) {
         await this.orca.settings.set('groupRecentContextMessages', groupRecentContextMessages)
       }
@@ -982,8 +990,8 @@ export class BridgeWorkerController {
       this.updatingSettingsFromPanel = false
     }
     await this.reloadConfig()
-    // Revoked group-member requests are closed now, so a later re-enable can never replay them.
-    await this.engine.closeRevokedMemberRequests()
+    // Revoked group-member / unlisted-group requests are closed now, so a re-enable never replays them.
+    await this.engine.closeRevokedScopedRequests()
   }
 
   /** Stores the App Secret in `secrets:own` only. Returns whether it changed. */
@@ -1361,8 +1369,28 @@ export class BridgeWorkerController {
 
       this.orca.panels.handle('bridge.setGroupMemberAccess', async (input) =>
         this.withRouteLock(() => this.setGroupMemberAccess(input))
+      ),
+
+      this.orca.panels.handle('bridge.setOwnerUnlistedGroupAccess', async (input) =>
+        this.withRouteLock(() => this.setOwnerUnlistedGroupAccess(input))
       )
     )
+  }
+
+  /**
+   * Turns the paired Owner's single-shot `@bot` in groups outside `allowedChatIds` on or off. Only
+   * `allowOwnerInUnlistedGroups` is written (`allowedChatIds` / `groupMemberChatIds` untouched);
+   * like `setGroupMemberAccess` it never connects or reconnects Feishu. Turning it off closes the
+   * unlisted-group requests in flight for good (inside `writeSettingsPatch`).
+   */
+  private async setOwnerUnlistedGroupAccess(input: { enabled?: unknown } | undefined): Promise<BridgeSnapshot> {
+    if (typeof input?.enabled !== 'boolean') {
+      throw Object.assign(new Error('enabled must be a boolean'), { code: 'invalid_params' })
+    }
+    await this.writeSettingsPatch({ allowOwnerInUnlistedGroups: input.enabled })
+    this.orca.log(`owner @bot in non-allowlisted groups ${input.enabled ? 'enabled' : 'disabled'}`)
+    this.engine.emitSnapshot()
+    return this.engine.getSnapshot()
   }
 
   /**
