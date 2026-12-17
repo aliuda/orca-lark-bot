@@ -39,6 +39,11 @@ export interface BotDispatchPayload {
 
 export interface BotDispatchOptions {
   webhookUrl?: string
+  /**
+   * Checked before every retry (not the first attempt): `false` stops retrying at once, e.g. a
+   * group-member request whose access was revoked meanwhile. The result is then not accepted.
+   */
+  canAttempt?: () => boolean
 }
 
 export interface BotDispatchResult {
@@ -196,6 +201,10 @@ export class OrcaWebhookDispatcher implements BotDispatcher {
       const delayMs = this.retryDelaysMs[index] ?? 0
       if (index > 0 && delayMs > 0) {
         await this.sleepImpl(delayMs)
+      }
+      if (index > 0 && options?.canAttempt && !options.canAttempt()) {
+        this.log(`webhook dispatch retry cancelled (bot=${payload.target_bot}, request_id=${payload.request_id}, attempt=${attempt}/${totalAttempts})`)
+        return { accepted: false, statusCode: lastStatusCode, attempts: index, error: 'Dispatch cancelled: access was revoked before the retry.' }
       }
 
       const controller = new AbortController()

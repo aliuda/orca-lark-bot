@@ -285,7 +285,7 @@ export interface GuardContext {
    * in `allowedChatIds`; absent / empty keeps every group Owner-only.
    */
   groupMemberChatIds?: readonly string[]
-  /** `owner-dm` refuses every non-Owner request (no public reply, nothing leaks into the Owner DM). */
+  /** Only an explicit `in-place` admits non-Owner requests; `owner-dm` or a missing mode refuses them. */
   groupReplyMode?: GroupReplyMode
   now: number
 }
@@ -306,7 +306,7 @@ export function groupMemberGate(msg: LarkIncomingMessage, ctx: GuardContext): bo
   if (msg.chatId === ownerState.ownerDmChatId) return false
   if (!ctx.allowedChatIds.includes(msg.chatId)) return false
   if (!(ctx.groupMemberChatIds ?? []).includes(msg.chatId)) return false
-  return ctx.groupReplyMode !== 'owner-dm'
+  return ctx.groupReplyMode === 'in-place'
 }
 
 /**

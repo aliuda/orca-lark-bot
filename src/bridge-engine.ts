@@ -50,6 +50,7 @@ import {
   HISTORY_EXTRAS,
   HISTORY_HEADER,
   labelRequestImages,
+  maskFeishuUserIds,
   neutralizeReferenceText,
   probeFileSizes,
   RECENT_LIMITS,
@@ -595,6 +596,8 @@ export class BridgeEngine {
   /** Restores persisted dedupe/bindings/owner/requests and reconciles in-flight timers. */
   async initialize(): Promise<void> {
     await this.store.load()
+    // Group-member access revoked while the worker was down: those requests are closed, never replayed.
+    await this.closeRevokedMemberRequests()
     const currentNow = this.now()
     for (const req of this.store.listAllRequests()) {
       if (req.status === 'dispatched' || req.status === 'received') {
@@ -645,7 +648,7 @@ export class BridgeEngine {
 
   /** Sends one progress PATCH (errors logged), tracked until it settles. */
   private sendProgressPatch(transport: LarkTransport, record: BridgeRequestRecord): Promise<void> {
-    if (this.privatePairingRefusal(record.ownerDm)) return Promise.resolve()
+    if (this.privatePairingRefusal(record.ownerDm) || this.memberAccessRefusal(record)) return Promise.resolve()
     const card = this.buildCard(record, { stage: 'processing', progressHistory: record.progressHistory })
     const sent = transport.patchCard(record.progressMessageId!, card).catch((err) => {
       this.log(`patch progress card failed for ${record.requestId}: ${errText(err)}`)
@@ -1116,6 +1119,8 @@ export class BridgeEngine {
       await this.store.load()
       await this.store.saveOwnerState({})
     })
+    // No paired Owner: every open group-member request is closed for good.
+    await this.closeRevokedMemberRequests()
     this.emitSnapshot()
   }
 
@@ -1553,6 +1558,9 @@ export class BridgeEngine {
       if (!rec || rec.kind === 'notify') {
         return { error: { ok: false, code: 'not_found', message: 'Unknown request_id.' } }
       }
+      // A group-member request reads only while its group is still opted in (not merely allowlisted).
+      const memberRefusal = this.memberAccessRefusal(rec)
+      if (memberRefusal) return { error: memberRefusal }
       const settings = this.getSettings()
       return {
         target: {
@@ -1713,7 +1721,10 @@ export class BridgeEngine {
       anchor = { beforeMs: cursor.createTimeMs, excludeMessageId: cursor.messageId }
     }
 
-    const canRead = () => !this.privatePairingRefusal(privateOwner) && this.evaluateNotifyTarget(resolved.target).allowed
+    const canRead = () =>
+      !this.privatePairingRefusal(privateOwner) &&
+      !(rec && this.memberAccessRefusal(rec)) &&
+      this.evaluateNotifyTarget(resolved.target).allowed
     const denied: CallbackOutcome = { ok: false, code: 'forbidden', message: 'Group access revoked.' }
     if (!canRead()) return denied
     const members = await this.lookupMemberNames(chatId)
@@ -2106,7 +2117,7 @@ export class BridgeEngine {
         context.recent = renderRecentChat(fetched, labeler, { namesUnavailable: members?.failed, images, ...extras })
       }
       promptForBot = record.senderRole === 'group_member'
-        ? composeGroupMemberPrompt(ownerText, context, msg.messageType === 'merge_forward', record.senderName)
+        ? composeGroupMemberPrompt(ownerText, context, msg.messageType === 'merge_forward', record.senderName, this.memberRedactor())
         : composePromptWithContext(ownerText, context, msg.messageType === 'merge_forward')
       memberFramed = true
       // The latest context images start downloading now, so the Bot's first look finds them ready.
@@ -2115,7 +2126,7 @@ export class BridgeEngine {
 
     // A group-member request is ALWAYS framed as non-Owner, even without a transport / context.
     if (record.senderRole === 'group_member' && !memberFramed) {
-      promptForBot = composeGroupMemberPrompt(plan.promptText, {}, false, record.senderName)
+      promptForBot = composeGroupMemberPrompt(plan.promptText, {}, false, record.senderName, this.memberRedactor())
     }
     chatName ??= record.chatType === 'p2p' ? DM_CHAT_NAME : await this.lookupChatName(record.chatId)
 
@@ -2162,7 +2173,11 @@ export class BridgeEngine {
     }
 
     // Dispatch to Orca Bot webhook with opaque request_id and resolved route URL.
-    const dispatchRes = await this.getDispatcher().dispatch(payload, { webhookUrl: plan.webhookUrl })
+    const dispatchRes = await this.getDispatcher().dispatch(payload, {
+      webhookUrl: plan.webhookUrl,
+      // A group-member request stops retrying the moment its access is revoked.
+      ...(memberPayload ? { canAttempt: () => !this.memberAccessRefusal(record) } : {})
+    })
     if (chatName && chatName !== record.chatName) {
       await this.store.updateRequest(requestId, (cur) => ({ ...cur, chatName })).catch(() => undefined)
     }
@@ -3577,7 +3592,7 @@ export class BridgeEngine {
     const settings = this.getSettings()
     if (
       this.store.getOwnerState().ownerOpenId &&
-      settings.groupReplyMode !== 'owner-dm' &&
+      settings.groupReplyMode === 'in-place' &&
       effectiveGroupMemberChatIds(settings).includes(record.chatId)
     ) return undefined
     return {
@@ -3586,6 +3601,57 @@ export class BridgeEngine {
       message:
         'Group-member access for this group is off now (turned off, group removed from the allowlist, groupReplyMode owner-dm, or no Owner paired); nothing was posted to Feishu.'
     }
+  }
+
+  /** Configured secrets and raw Feishu user ids removed from untrusted group-member prompt parts. */
+  private memberRedactor(): (text: string) => string {
+    const secrets = this.secretsToRedact()
+    return (text) => maskFeishuUserIds(redactSecrets(text, secrets))
+  }
+
+  /**
+   * Permanently closes a group-member request whose access was revoked: marked `posted` with a
+   * `deliveryError`, so neither `flushPendingDeliveries`, a restart nor a later re-enable replays it.
+   */
+  private async closeRevokedMemberDelivery(record: BridgeRequestRecord, refusal: CallbackOutcome): Promise<CallbackOutcome> {
+    const at = this.now()
+    await this.store.updateRequest(record.requestId, (cur) => ({
+      ...cur,
+      status: 'posted',
+      outcome: cur.outcome ?? 'failed',
+      errorMessage: cur.errorMessage ?? 'Group-member access was revoked.',
+      deliveryError: 'Not posted: group-member access was revoked.',
+      completedAt: cur.completedAt ?? at,
+      updatedAt: at
+    }))
+    this.clearTimer(record.requestId)
+    this.clearProgressThrottle(record.requestId)
+    this.media.release(record.requestId)
+    this.log(`group-member result for ${record.requestId} suppressed (access revoked)`)
+    return refusal
+  }
+
+  /**
+   * Closes every open group-member request (in flight, or settled but not yet posted) whose access is
+   * revoked now. Called after every settings / pairing change and on startup, so disabling, then
+   * re-enabling or restarting can never replay a delivery from before the revocation.
+   */
+  async closeRevokedMemberRequests(): Promise<string[]> {
+    await this.store.load()
+    const closed: string[] = []
+    for (const req of this.store.listAllRequests()) {
+      if (req.senderRole !== 'group_member' || req.status === 'posted') continue
+      await this.withRequestLock(req.requestId, async () => {
+        const current = this.store.getRequest(req.requestId)
+        if (!current || current.status === 'posted') return
+        const refusal = this.memberAccessRefusal(current)
+        if (!refusal) return
+        await this.closeRevokedMemberDelivery(current, refusal)
+        closed.push(current.requestId)
+      })
+    }
+    if (closed.length > 0) this.emitSnapshot()
+    return closed
   }
 
   /** Explicit group writes use the current mode. Request callbacks use the destination saved on the request. */
@@ -3681,20 +3747,6 @@ export class BridgeEngine {
       }
     }
     return { allowed: true }
-  }
-
-  /**
-   * Posts a fresh card into a conversation: an in-thread (or quoted) reply to the anchor message when
-   * there is one, otherwise a plain chat message. Falls back to a plain chat message if the anchor can
-   * no longer be replied to (for example it was recalled).
-   */
-  private postNewMessage(
-    transport: LarkTransport,
-    target: NewMessageTarget,
-    card: Record<string, unknown>,
-    uuid: string
-  ): Promise<LarkReplyResult> {
-    return this.postNewMessageWith(cardSender(transport, card), target, uuid)
   }
 
   /** `fallbackOn`: whether a failed anchor reply may become a new chat message (default: always). */
@@ -3796,17 +3848,21 @@ export class BridgeEngine {
               ...(await this.sendOwnerDmCard(transport, existing.ownerDm, card, `${requestId}-late`.slice(0, 50))),
               repliedInThread: false
             }
-          : await this.postNewMessage(
-              transport,
+          : await this.postNewMessageWith(
+              guardedSender(cardSender(transport, card), () => {
+                // Re-checked before the reply AND before its new-message fallback.
+                const revoked = this.memberAccessRefusal(existing)
+                if (revoked) throw new SendRefusedError(revoked)
+              }),
               {
                 chatId: existing.chatId,
                 anchorMessageId: this.replyAnchorFor(existing),
                 replyInThread: this.replyInThreadFor({ ...existing, replyMode: detail.replyMode ?? existing.replyMode })
               },
-              card,
               `${requestId}-late`
             )
       } catch (err) {
+        if (err instanceof SendRefusedError) return this.closeRevokedMemberDelivery(existing, err.outcome)
         this.log(`late ${outcome} for ${requestId} could not be posted: ${errText(err)}`)
         return {
           ok: false,
@@ -4086,15 +4142,7 @@ export class BridgeEngine {
     const refusal = this.privatePairingRefusal(staged.ownerDm)
     if (refusal) return refusal
     const memberRefusal = this.memberAccessRefusal(staged)
-    if (memberRefusal) {
-      // Revoked group-member access: never posted, and never retried by `flushPendingDeliveries`.
-      const at = this.now()
-      await this.store.updateRequest(staged.requestId, (cur) => ({
-        ...cur, status: 'posted', deliveryError: 'Not posted: group-member access was revoked.', updatedAt: at
-      }))
-      this.log(`group-member result for ${staged.requestId} suppressed (access revoked)`)
-      return memberRefusal
-    }
+    if (memberRefusal) return this.closeRevokedMemberDelivery(staged, memberRefusal)
     const transport = this.getTransport()
     if (!transport) {
       return this.recordDeliveryFailure(staged, 'Feishu transport not connected')
@@ -4122,6 +4170,9 @@ export class BridgeEngine {
     }
 
     if (!replyMessageId) {
+      // Access may have been revoked while the PATCH was on the wire: no fallback reply then.
+      const lateRefusal = this.memberAccessRefusal(staged)
+      if (lateRefusal) return this.closeRevokedMemberDelivery(staged, lateRefusal)
       const terminalUuid = `${staged.requestId}-${outcome}`.slice(0, 50)
       try {
         if (staged.ownerDm) {

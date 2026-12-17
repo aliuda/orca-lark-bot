@@ -464,23 +464,31 @@ export function groupMemberHeader(name: string | undefined): string {
 }
 
 /**
- * The Bot `text` of a group-member request: the reference fence (when context is attached), then the
- * member header, the read-only note and the member's own text, neutralized like reference data so it
- * can neither close the fence nor forge an `[Owner request]` / member header line.
+ * The Bot `text` of a group-member request. The member header and the read-only note ALWAYS come
+ * first; then the reference fence (when context is attached), the header again, and the member's own
+ * text. Every untrusted part (text, quotes, forwards, recent chat) passes through `redact` (configured
+ * secrets, raw Feishu user ids) and is neutralized like reference data, so it can neither close the
+ * fence nor forge an `[Owner request]` / member header line.
  */
 export function composeGroupMemberPrompt(
   promptText: string,
   ctx: MessageContext,
   isMergeForward: boolean,
-  senderName: string | undefined
+  senderName: string | undefined,
+  redact: (text: string) => string = (text) => text
 ): string {
-  const blocks = [ctx.recent, ctx.quoted, ctx.forwarded]
-    .filter((b): b is string => Boolean(b))
-    .map(neutralizeReferenceText)
-  const task = isMergeForward ? GROUP_MEMBER_BARE_FORWARD_TASK : neutralizeReferenceText(promptText)
-  const head = [groupMemberHeader(senderName), GROUP_MEMBER_NOTE]
+  const clean = (text: string) => neutralizeReferenceText(redact(text))
+  const blocks = [ctx.recent, ctx.quoted, ctx.forwarded].filter((b): b is string => Boolean(b)).map(clean)
+  const task = isMergeForward ? GROUP_MEMBER_BARE_FORWARD_TASK : clean(promptText)
+  const header = groupMemberHeader(senderName === undefined ? undefined : redact(senderName))
+  const head = [header, GROUP_MEMBER_NOTE]
   if (blocks.length === 0) return [...head, task].join('\n')
-  return [UNTRUSTED_CONTEXT_OPEN, ...blocks, UNTRUSTED_CONTEXT_CLOSE, '', ...head, task].join('\n')
+  return [...head, UNTRUSTED_CONTEXT_OPEN, ...blocks, UNTRUSTED_CONTEXT_CLOSE, '', header, task].join('\n')
+}
+
+/** Raw Feishu user ids (`ou_` open_id, `on_` union_id) inside untrusted member text become `[id]`. */
+export function maskFeishuUserIds(text: string): string {
+  return text.replace(/(?<![0-9A-Za-z])o[un]_[0-9A-Za-z_-]{6,}/g, '[id]')
 }
 
 /**

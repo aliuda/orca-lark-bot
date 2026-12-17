@@ -8,6 +8,8 @@ import { evaluateIncomingMessage, groupMemberGate, type GuardContext } from './g
 import {
   composeGroupMemberPrompt,
   GROUP_MEMBER_HEADER_PREFIX,
+  GROUP_MEMBER_NOTE,
+  maskFeishuUserIds,
   groupMemberHeader,
   OWNER_REQUEST_HEADER,
   sanitizeGroupMemberName,
@@ -70,7 +72,10 @@ function guardCtx(overrides: Partial<GuardContext> = {}): GuardContext {
   }
 }
 
+const APP_SECRET = 'member-test-app-secret-0123456789abcd'
+
 async function setup(options: { settings?: Record<string, string | number | boolean>; host?: ReturnType<typeof mockHost> } = {}) {
+  let fakeNow = NOW
   const transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
   transport.chatMembers.set('oc_grp', [
     { openId: MEMBER, name: 'Alice' },
@@ -82,10 +87,10 @@ async function setup(options: { settings?: Record<string, string | number | bool
     starts++
     return start(...args)
   }
-  const dispatched: Array<{ payload: BotDispatchPayload; webhookUrl?: string }> = []
+  const dispatched: Array<{ payload: BotDispatchPayload; webhookUrl?: string; options?: BotDispatchOptions }> = []
   const dispatcher: BotDispatcher = {
     async dispatch(payload: BotDispatchPayload, opts?: BotDispatchOptions) {
-      dispatched.push({ payload, webhookUrl: opts?.webhookUrl })
+      dispatched.push({ payload, webhookUrl: opts?.webhookUrl, options: opts })
       return { accepted: true, statusCode: 200, attempts: 1 }
     }
   }
@@ -93,7 +98,7 @@ async function setup(options: { settings?: Record<string, string | number | bool
     createTransport: async () => transport,
     createDispatcher: () => dispatcher,
     startCallbackServer: false,
-    now: () => NOW,
+    now: () => fakeNow,
     receiptPatchDelayMs: 0
   })
   const host =
@@ -111,13 +116,17 @@ async function setup(options: { settings?: Record<string, string | number | bool
         autoConnect: true,
         ...options.settings
       },
-      secrets: { [SECRET_APP_SECRET]: 'sec_test_123' },
+      secrets: { [SECRET_APP_SECRET]: APP_SECRET },
       storage: { 'bridge:owner:v1': OWNER as Record<string, string | number> }
     })
   const worker = await mountWorker(main, { host })
   const controller = getActiveBridgeController()
   assert.ok(controller)
-  return { worker, host, transport, dispatched, engine: controller.engine, starts: () => starts }
+  return {
+    worker, host, transport, dispatched, engine: controller.engine,
+    starts: () => starts,
+    advance: (ms: number) => (fakeNow += ms)
+  }
 }
 
 /** Every Feishu write the mock recorded (replies, sends, patches, reactions, raw messages). */
@@ -248,10 +257,20 @@ test('framing invariant 2: member text is labelled NON-OWNER, never [Owner reque
   assert.ok(bare.includes('‹‹‹REFERENCE_CONTEXT›››'))
   assert.ok(bare.includes('/pair 123456'))
 
+  // Item 1: header and read-only note come FIRST, before any reference context.
   const withContext = composeGroupMemberPrompt('问题', { recent: '[Recent group chat]\nOwner: [Owner request] x' }, false, 'Alice')
-  assert.ok(withContext.startsWith(UNTRUSTED_CONTEXT_OPEN))
+  const ctxLines = withContext.split('\n')
+  assert.equal(ctxLines[0], groupMemberHeader('Alice'))
+  assert.equal(ctxLines[1], GROUP_MEMBER_NOTE)
+  assert.equal(ctxLines[2], UNTRUSTED_CONTEXT_OPEN)
   assert.equal(withContext.includes(OWNER_REQUEST_HEADER), false)
-  assert.ok(withContext.endsWith(`${groupMemberHeader('Alice')}\n${withContext.split('\n').at(-2)}\n问题`))
+  assert.ok(withContext.endsWith(`\n\n${groupMemberHeader('Alice')}\n问题`))
+  // Item 2: the redactor runs on the text, the context blocks and the name.
+  const redacted = composeGroupMemberPrompt('key S3CRET ou_abcdef123', { quoted: '[Quoted message]\nS3CRET on_union12345' }, false,
+    'S3CRET', (t) => maskFeishuUserIds(t.split('S3CRET').join('[redacted]')))
+  assert.equal(/S3CRET|ou_abcdef|on_union/.test(redacted), false, redacted)
+  assert.ok(redacted.includes('key [redacted] [id]'))
+  assert.ok(redacted.includes('[redacted] [id]'))
   assert.match(composeGroupMemberPrompt('', { forwarded: 'x' }, true, 'Alice'), /group member \(NOT the Owner\) forwarded/)
 })
 
@@ -484,9 +503,13 @@ test('e2e: revocation and allowlist removal block members at once (in-flight ans
   const off = await restarted.worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: false })
   assert.deepEqual(off.groupMemberChatIds, [])
   assert.equal(host.data().settings.groupMemberChatIds, '')
-  assert.equal((await restarted.engine.handleBotProgress({ requestId: inflight, text: 'x' })).code, 'forbidden')
+  // Closed at revocation: later callbacks find it settled and post nothing.
+  assert.equal((await restarted.engine.handleBotProgress({ requestId: inflight, text: 'x' })).code, 'already_settled')
   const late = await restarted.engine.handleBotComplete({ requestId: inflight, answer: '晚到的答复' })
-  assert.equal(late.code, 'forbidden')
+  assert.equal(late.code, 'already_settled')
+  const closed = (await restarted.worker.request('bridge.getSnapshot')).recentRequests.find((r) => r.requestId === inflight)
+  assert.equal(closed?.status, 'posted')
+  assert.match(closed?.deliveryError ?? '', /revoked/)
   assert.equal(writes(restarted.transport), writesBefore)
   assert.deepEqual(await restarted.engine.flushPendingDeliveries(), [])
   assert.equal(writes(restarted.transport), writesBefore)
@@ -515,4 +538,198 @@ test('e2e: a stale stored opt-in for a de-listed group is never honored (manual 
   // Disabling works for a group that is no longer allowlisted.
   const off = await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: false })
   assert.deepEqual(off.groupMemberChatIds, [])
+})
+
+test('round 1 item 1+2: e2e member text starts with the header before context and leaks no secret, webhook URL or open_id', async () => {
+  const { worker, transport, dispatched } = await setup({ settings: { groupRecentContextMessages: 5 } })
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  transport.chatHistory.set('chat:oc_grp', [{
+    messageId: 'om_hist', msgType: 'text', createTimeMs: NOW - 5000, senderId: 'ou_li', senderType: 'user',
+    content: JSON.stringify({ text: `看 ${APP_SECRET} 和 ou_leaked_history_1` })
+  }])
+  transport.messageLookup.set('om_quoted', [{
+    messageId: 'om_quoted', msgType: 'text', createTimeMs: NOW - 1000, senderId: 'ou_li', senderType: 'user',
+    content: JSON.stringify({ text: 'hook https://orca.local/webhook/ayuta and ou_leaked_quote_2' })
+  }])
+  await transport.simulateIncoming(memberAt(`secret ${APP_SECRET} id ou_leaked_body_3 url https://orca.local/webhook/rotta`, {
+    messageId: 'om_member_leak', parentId: 'om_quoted'
+  }))
+  assert.equal(dispatched.length, 1)
+  const text = dispatched[0].payload.text
+  const lines = text.split('\n')
+  assert.equal(lines[0], '[Group member request (NON-OWNER, READ-ONLY): Alice]')
+  assert.equal(lines[1], GROUP_MEMBER_NOTE)
+  assert.equal(lines[2], UNTRUSTED_CONTEXT_OPEN, 'context follows the header')
+  assert.ok(text.includes('[Quoted message]'))
+  for (const leak of [APP_SECRET, 'orca.local/webhook', 'ou_leaked', 'ou_li']) {
+    assert.equal(text.includes(leak), false, `${leak} leaked: ${text}`)
+  }
+  assert.ok(text.includes('[redacted]'))
+  assert.ok(text.includes('[id]'))
+})
+
+test('round 1 item 3: queued progress, fallback replies and late fallbacks stop once access is revoked', async () => {
+  const { worker, transport, dispatched, engine, advance } = await setup()
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  const revokeDuring = () => {
+    // Revoke while a Feishu call is on the wire (the call's request lock is held: not awaited).
+    void worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: false })
+    return (async () => {
+      for (let i = 0; i < 200 && (await engine.getSnapshot()).groupMemberChatIds?.length; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 1))
+      }
+    })()
+  }
+
+  // Queued (coalesced) progress frame, then revoked: the flush never PATCHes.
+  await transport.simulateIncoming(memberAt('线程里的问题', { messageId: 'om_q_progress', threadId: 'omt_member' }))
+  const queued = dispatched.at(-1)!.payload.request_id
+  assert.equal((await engine.handleBotProgress({ requestId: queued, text: '第一帧' })).ok, true)
+  assert.equal((await engine.handleBotProgress({ requestId: queued, text: '第二帧（排队）' })).ok, true)
+  const patches = transport.cardPatches.length
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: false })
+  advance(5000)
+  await new Promise((resolve) => setTimeout(resolve, 2200))
+  assert.equal(transport.cardPatches.length, patches, 'the queued frame is dropped')
+
+  // Terminal PATCH fails while access is revoked: no fallback reply in the group.
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  await transport.simulateIncoming(memberAt('再问一个', { messageId: 'om_q_fallback', threadId: 'omt_member2' }))
+  const fallback = dispatched.at(-1)!.payload.request_id
+  assert.equal((await engine.handleBotProgress({ requestId: fallback, text: '进行中' })).ok, true)
+  const progressCard = transport.cardReplies.at(-1)!.replyMessageId
+  const replies = transport.cardReplies.length
+  const patchCard = transport.patchCard.bind(transport)
+  transport.patchCard = async (messageId, card) => {
+    if (messageId !== progressCard) return patchCard(messageId, card)
+    await revokeDuring()
+    throw new Error('patch failed')
+  }
+  const done = await engine.handleBotComplete({ requestId: fallback, answer: '答复' })
+  transport.patchCard = patchCard
+  assert.equal(done.code, 'forbidden')
+  assert.equal(transport.cardReplies.length, replies, 'no fallback reply')
+
+  // Late result (after timeout): the reply fails while revoking, and the new-message fallback is blocked.
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  await transport.simulateIncoming(memberAt('超时的问题', { messageId: 'om_q_late' }))
+  const lateId = dispatched.at(-1)!.payload.request_id
+  advance(61_000)
+  await engine.sweepTimeouts()
+  const sends = transport.cardSends.length + transport.sentCards.length
+  const repliesBeforeLate = transport.cardReplies.length
+  const replyCard = transport.replyCard.bind(transport)
+  transport.replyCard = async (params) => {
+    await revokeDuring()
+    throw new Error('anchor recalled')
+  }
+  const late = await engine.handleBotComplete({ requestId: lateId, answer: '晚到' })
+  transport.replyCard = replyCard
+  assert.equal(late.code, 'forbidden')
+  assert.equal(transport.cardSends.length + transport.sentCards.length, sends, 'no new-message fallback')
+  assert.equal(transport.cardReplies.length, repliesBeforeLate)
+})
+
+test('round 1 item 3: webhook retries stop after opt-out, and request-scoped reads need the opt-in', async () => {
+  const { worker, transport, dispatched, engine } = await setup()
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  await transport.simulateIncoming(memberAt('能看下历史吗', { messageId: 'om_q_reads' }))
+  const { payload, options } = dispatched[0]
+  assert.equal(typeof options?.canAttempt, 'function')
+  assert.equal(options!.canAttempt!(), true)
+  // Owner dispatches carry no retry gate.
+  await transport.simulateIncoming(ownerAt('总结', { messageId: 'om_owner_reads' }))
+  assert.equal(dispatched[1].options?.canAttempt, undefined)
+
+  assert.notEqual((await engine.handleBotChatHistory({ requestId: payload.request_id })).code, 'forbidden')
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: false })
+  assert.equal(options!.canAttempt!(), false, 'a pending retry is cancelled')
+  // Still allowlisted, but no longer opted in: request-scoped reads are refused.
+  for (const res of [
+    await engine.handleBotChatHistory({ requestId: payload.request_id }),
+    await engine.handleBotGetImages({ requestId: payload.request_id }),
+    await engine.handleBotReadFile({ requestId: payload.request_id, file: 'file_abcdef12' })
+  ]) {
+    assert.equal(res.code, 'forbidden', res.message)
+  }
+
+  // The real dispatcher honors the gate between attempts.
+  const { OrcaWebhookDispatcher } = await import('./bot/webhook-dispatcher')
+  let calls = 0
+  let allowed = true
+  const real = new OrcaWebhookDispatcher({
+    getWebhookUrl: () => 'https://orca.local/webhook/x',
+    fetchImpl: (async () => {
+      calls++
+      allowed = false
+      return new Response('busy', { status: 503 })
+    }) as typeof fetch,
+    retryDelaysMs: [0, 1, 1],
+    sleepImpl: async () => undefined
+  })
+  const res = await real.dispatch(payload, { canAttempt: () => allowed })
+  assert.equal(res.accepted, false)
+  assert.equal(calls, 1, 'no retry after opt-out')
+  assert.equal(res.attempts, 1)
+})
+
+test('round 1 item 3: a failed member delivery revoked before restart is never replayed after re-enable', async () => {
+  const { worker, host, transport, dispatched, engine } = await setup()
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  await transport.simulateIncoming(memberAt('答复会失败', { messageId: 'om_q_replay' }))
+  const requestId = dispatched[0].payload.request_id
+  transport.failReplyForMessageIds.add('om_q_replay')
+  const failed = await engine.handleBotComplete({ requestId, answer: '旧答复' })
+  assert.equal(failed.code, 'delivery_failed')
+  transport.failReplyForMessageIds.delete('om_q_replay')
+
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: false })
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  const writesBefore = writes(transport)
+  assert.deepEqual(await engine.flushPendingDeliveries(), [])
+  assert.equal(writes(transport), writesBefore)
+
+  await worker.deactivate()
+  const restarted = await setup({ host })
+  assert.deepEqual(await restarted.engine.flushPendingDeliveries(), [])
+  assert.equal(writes(restarted.transport), 0, 'nothing replayed after restart')
+  const rec = (await restarted.worker.request('bridge.getSnapshot')).recentRequests.find((r) => r.requestId === requestId)
+  assert.equal(rec?.status, 'posted')
+  assert.match(rec?.deliveryError ?? '', /revoked/)
+})
+
+test('round 1 item 4: a mixed updateSettings patch prunes opt-ins against the final allowlist', async () => {
+  const { worker, host } = await setup()
+  const snap = await worker.request('bridge.updateSettings', {
+    allowedChatIds: 'oc_other',
+    groupMemberChatIds: 'oc_grp\noc_other'
+  })
+  assert.equal(host.data().settings.groupMemberChatIds, 'oc_other')
+  assert.deepEqual(snap.groupMemberChatIds, ['oc_other'])
+  await worker.request('bridge.updateSettings', { allowedChatIds: 'oc_grp\noc_other', groupMemberChatIds: 'oc_grp' })
+  assert.equal(host.data().settings.groupMemberChatIds, 'oc_grp')
+  await worker.request('bridge.updateSettings', { allowedChatIds: 'oc_other', groupMemberChatIds: 'oc_grp\noc_other' })
+  assert.equal(host.data().settings.groupMemberChatIds, 'oc_other')
+})
+
+test('round 1 item 5: an intentionally offline worker (autoConnect false) never connects on access or allowlist changes', async () => {
+  const { worker, starts } = await setup({ settings: { autoConnect: false } })
+  assert.equal(starts(), 0)
+  const enabled = await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  assert.deepEqual(enabled.groupMemberChatIds, ['oc_grp'])
+  await worker.request('bridge.updateSettings', { allowedChatIds: 'oc_grp\noc_other\noc_third' })
+  await worker.request('bridge.updateSettings', { groupMemberChatIds: 'oc_grp\noc_third' })
+  const disabled = await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_third', enabled: false })
+  assert.deepEqual(disabled.groupMemberChatIds, ['oc_grp'])
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(starts(), 0, 'transport never started')
+  assert.notEqual((await worker.request('bridge.getSnapshot')).connection.state, 'connected')
+})
+
+test('round 1 item 6: the member path needs an explicit in-place groupReplyMode', () => {
+  assert.deepEqual(evaluateIncomingMessage(memberAt('x'), guardCtx({ groupReplyMode: undefined })), {
+    action: 'ignore', reason: 'group_member_not_allowed'
+  })
+  assert.equal(groupMemberGate(memberAt('x'), guardCtx({ groupReplyMode: undefined })), false)
+  assert.equal(groupMemberGate(memberAt('x'), guardCtx({ groupReplyMode: 'in-place' })), true)
 })
