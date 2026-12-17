@@ -5,8 +5,10 @@ import type {
   BotRouteEntry,
   ConversationBinding,
   FeishuChatType,
+  GroupReplyMode,
   OwnerPairingState,
-  PendingPairingCode
+  PendingPairingCode,
+  SenderRole
 } from './types'
 
 export const PAIRING_TTL_MS = 10 * 60 * 1000
@@ -228,6 +230,8 @@ export type GuardDecision =
       webhookUrl: string
       promptText: string
       replyInThreadPreferred: boolean
+      /** `group_member`: a non-Owner's read-only `@bot` request (default entry Bot only). */
+      senderRole: SenderRole
     }
   | {
       action: 'pair_success'
@@ -252,7 +256,13 @@ export type GuardDecision =
     }
   | {
       action: 'ignore'
-      reason: 'non_user_sender' | 'group_not_allowed' | 'group_missing_mention_or_prefix'
+      reason:
+        | 'non_user_sender'
+        | 'group_not_allowed'
+        | 'group_missing_mention_or_prefix'
+        /** A non-Owner `@bot` in an opted-in group that cannot be accepted (see `groupMemberGate`). */
+        | 'group_member_not_allowed'
+        | 'group_member_empty_prompt'
     }
 
 export interface GuardContext {
@@ -270,7 +280,33 @@ export interface GuardContext {
    * the paired Owner's plain replies there go to that thread's Bot without @bot (thread stickiness).
    */
   stickyThread?: { targetBot: string }
+  /**
+   * Groups opted in to non-Owner `@bot` (`groupMemberChatIds`). Honored only for chats that are also
+   * in `allowedChatIds`; absent / empty keeps every group Owner-only.
+   */
+  groupMemberChatIds?: readonly string[]
+  /** `owner-dm` refuses every non-Owner request (no public reply, nothing leaks into the Owner DM). */
+  groupReplyMode?: GroupReplyMode
   now: number
+}
+
+/**
+ * Whether a non-Owner group message may become a read-only group-member request. Every condition
+ * must hold: a paired Owner (under the configured app when the pairing records one), the chat in
+ * BOTH `allowedChatIds` and `groupMemberChatIds` and never the Owner's DM, a wire `sender_type` of
+ * exactly `user` (a missing / unknown type never counts: no bot-to-bot loops), a real sender that is
+ * not the Owner, and `groupReplyMode` not `owner-dm`. The explicit verified `@bot` is checked by the caller.
+ */
+export function groupMemberGate(msg: LarkIncomingMessage, ctx: GuardContext): boolean {
+  const { ownerState } = ctx
+  if (msg.chatType !== 'group' || !ownerState.ownerOpenId) return false
+  if (ownerState.pairingAppId && ownerState.pairingAppId !== ctx.appId) return false
+  if (msg.rawSenderType !== 'user' || msg.senderType !== 'user') return false
+  if (!msg.senderOpenId || msg.senderOpenId === ownerState.ownerOpenId) return false
+  if (msg.chatId === ownerState.ownerDmChatId) return false
+  if (!ctx.allowedChatIds.includes(msg.chatId)) return false
+  if (!(ctx.groupMemberChatIds ?? []).includes(msg.chatId)) return false
+  return ctx.groupReplyMode !== 'owner-dm'
 }
 
 /**
@@ -457,7 +493,8 @@ export function evaluateIncomingMessage(
       targetBot: selectedRoute.name,
       webhookUrl: selectedRoute.webhookUrl,
       promptText,
-      replyInThreadPreferred: Boolean(msg.threadId || msg.rootId)
+      replyInThreadPreferred: Boolean(msg.threadId || msg.rootId),
+      senderRole: 'owner'
     }
   }
 
@@ -497,6 +534,13 @@ export function evaluateIncomingMessage(
   }
 
   if (!isOwner) {
+    // Opted-in group (allowlisted AND in `groupMemberChatIds`): a non-Owner's explicit @bot is a
+    // read-only group-member request when every gate holds; anything else there stays silent (no
+    // refusal reply, so other bots and owner-dm mode never get a Feishu write).
+    if ((ctx.groupMemberChatIds ?? []).includes(msg.chatId)) {
+      if (!groupMemberGate(msg, ctx)) return { action: 'ignore', reason: 'group_member_not_allowed' }
+      return evaluateGroupMemberRequest(msg, ctx)
+    }
     // Explicit `@bot /<BotName>` from someone else gets a clear refusal; plain `@bot` chatter from
     // anyone but the Owner stays silent.
     if (!routeMatch.matched) return { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
@@ -529,6 +573,25 @@ export function evaluateIncomingMessage(
     route = stickyRoute
   }
   return dispatchToRoute(route, routeMatch.prompt, msg, ctx, true, true)
+}
+
+/**
+ * A non-Owner's explicit `@bot` in an opted-in group: ALWAYS the default entry Bot (the group's own
+ * webhook when it has one). `/<BotName>` is never a route for them (no other Bot, no typo hint, no
+ * thread Bot even inside a bound thread): the literal text stays in the prompt, which the bridge
+ * frames as a NON-OWNER, READ-ONLY group-member request. Empty prompts are dropped silently.
+ */
+function evaluateGroupMemberRequest(msg: LarkIncomingMessage, ctx: GuardContext): GuardDecision {
+  const promptText = cleanGroupPrompt(stripLeadingMentions(msg.text), msg, ctx.botOpenId)
+  if (!promptText) return { action: 'ignore', reason: 'group_member_empty_prompt' }
+  return {
+    action: 'dispatch',
+    targetBot: ctx.defaultRoute.name,
+    webhookUrl: ctx.defaultRoute.webhookUrl,
+    promptText,
+    replyInThreadPreferred: true,
+    senderRole: 'group_member'
+  }
 }
 
 /** Group prompt: the bot's own @mention placeholders removed; other mentions are kept as-is. */
@@ -574,6 +637,7 @@ function dispatchToRoute(
     targetBot: route.name,
     webhookUrl: route.webhookUrl,
     promptText,
-    replyInThreadPreferred: true
+    replyInThreadPreferred: true,
+    senderRole: 'owner'
   }
 }

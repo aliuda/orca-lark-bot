@@ -69,6 +69,11 @@ export function protocolDocPath(pluginDir: string | null = null): string {
  * The payload rule follows `composePromptWithContext`: `text` carries `[Owner request]`
  * only when reference context (REFERENCE_CONTEXT, e.g. `[Recent group chat]`) is attached;
  * otherwise `text` itself is the request, and a button request also carries `action`.
+ * A non-Owner group member's read-only request (`sender_role=group_member`, `is_owner=false`, both
+ * outside `pick=`) never carries `[Owner request]`: its `text` itself starts with the
+ * `[Group member request (NON-OWNER, READ-ONLY): <name>]` header and a fixed read-only note
+ * (`composeGroupMemberPrompt`), so the rule travels in every payload without growing this prompt;
+ * the protocol reference (section 13) has the details.
  * Kept short because a `--runs-in chat` automation appends it to the same chat on every run.
  * Free of single quotes, so it is readable inside the single-quoted `--prompt` argument.
  */

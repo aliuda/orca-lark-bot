@@ -35,6 +35,7 @@ test('the creator DM pairs only and tells the Owner how to verify the next DM', 
     targetBot: defaultRoute.name,
     webhookUrl: defaultRoute.webhookUrl,
     promptText: '测试',
-    replyInThreadPreferred: false
+    replyInThreadPreferred: false,
+    senderRole: 'owner'
   })
 })

@@ -300,6 +300,8 @@ test('OrcaWebhookDispatcher retries fetch failed / 5xx with exponential backoff,
     chat_name: '私聊',
     message_id: 'om_retry_1',
     sender_name: 'Owner',
+    sender_role: 'owner' as const,
+    is_owner: true,
     target_bot: 'MyBot',
     text: 'ping',
     received_at: new Date().toISOString()

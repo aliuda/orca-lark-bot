@@ -1,4 +1,4 @@
-import type { CardActionKind, FeishuChatType } from '../types'
+import type { CardActionKind, FeishuChatType, SenderRole } from '../types'
 
 /**
  * Payload sent to the Orca Bot's `webhook.call` automation.
@@ -14,6 +14,14 @@ export interface BotDispatchPayload {
   message_id: string
   thread_id?: string
   sender_name: string
+  /**
+   * `owner`: the paired Owner (DM, group `@bot`, card buttons). `group_member`: a non-Owner's
+   * explicit `@bot` in a group opted in via `groupMemberChatIds`; read-only, `text` then starts with
+   * `[Group member request (NON-OWNER, READ-ONLY): <name>]` and never carries `[Owner request]`.
+   */
+  sender_role: SenderRole
+  /** `true` only for the paired Owner (mirrors `sender_role`). */
+  is_owner: boolean
   target_bot: string
   text: string
   received_at: string

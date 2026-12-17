@@ -226,6 +226,8 @@ test('P1-4: SDK logger redacts secrets / URLs / objects; webhook errors never ec
       chat_name: '私聊',
       message_id: 'om_x',
       sender_name: 'Owner',
+      sender_role: 'owner',
+      is_owner: true,
       target_bot: 'Agent',
       text: 'hi',
       received_at: new Date(0).toISOString()
