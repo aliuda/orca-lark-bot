@@ -643,6 +643,8 @@ export function classifyHistoryError(err: unknown): HistoryFailure {
 }
 
 export interface HistoryQuery {
+  /** Revalidate the live allowlist between MCP history pages. */
+  canRead?: () => boolean
   container: LarkHistoryContainer
   limit: number
   /** Only messages created strictly before this instant (ms); unset = up to now. */
@@ -689,6 +691,7 @@ export async function fetchChatHistory(transport: LarkTransport, query: HistoryQ
   let more = false
   const maxPages = Math.max(1, Math.min(RECENT_LIMITS.maxPages, Math.floor(query.maxPages ?? RECENT_LIMITS.maxPages)))
   for (let page = 0; page < maxPages; page++) {
+    if (query.canRead && !query.canRead()) throw new Error('Group access revoked')
     query.signal?.throwIfAborted()
     const res = await transport.listMessages(
       { container: query.container, pageSize: RECENT_LIMITS.pageSize, pageToken, endTimeSec },
@@ -723,6 +726,8 @@ function formatMessageTime(ms: number): string {
 }
 
 export interface RenderedHistory {
+  /** Same order and clipping as the transcript. */
+  shown: LarkMessageItem[]
   text: string
   /** Messages shown. */
   count: number
@@ -787,6 +792,7 @@ export function renderChatHistory(
   const footer = hasOlder && oldest ? [opts.olderHint(oldest.messageId)] : []
   return {
     text: truncateRunes([opts.header, ...body, ...footer].join('\n'), maxRunes),
+    shown: chronological.slice(firstKept),
     count: kept.length,
     oldestMessageId: oldest?.messageId,
     hasOlder

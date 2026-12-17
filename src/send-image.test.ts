@@ -11,6 +11,7 @@ import { join, resolve } from 'node:path'
 import { LocalCallbackServer, MCP_TOOLS, type CallbackHandlers, type CallbackOutcome } from './bot/callback-server'
 import type { BotDispatchOptions, BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
 import { encodePng } from './lark/image-fit'
+import { mentionContent } from './lark/group-targets'
 import { FeishuDirectTransport } from './lark/feishu-transport'
 import { FeishuNodeSdkTransport } from './lark/node-sdk-transport'
 import type { LarkIncomingMessage } from './lark/types'
@@ -423,6 +424,15 @@ test('transports: image and post messages are created and replied with msg_type 
   })
   assert.equal((await sdk.replyMessage({ messageId: 'om_a', msgType: 'image', content, replyInThread: false })).messageId, 'om_sdk_reply')
   assert.deepEqual(requests.at(-1)?.data, { msg_type: 'image', content, reply_in_thread: false })
+  const mention = mentionContent('check', [{ openId: 'ou_42', name: 'Alice' }])
+  assert.deepEqual(JSON.parse(mention), { text: '<at user_id="ou_42">Alice</at> check' })
+  for (const transport of [t, sdk]) {
+    const payload = () => transport === t ? JSON.parse(fake.calls.at(-1)!.init.body as string) : requests.at(-1)?.data
+    await transport.sendMessage({ target: { receiveIdType: 'chat_id', receiveId: 'oc_x' }, msgType: 'text', content: mention })
+    assert.deepEqual(payload(), { receive_id: 'oc_x', msg_type: 'text', content: mention })
+    await transport.replyMessage({ messageId: 'om_a', msgType: 'text', content: mention, replyInThread: true })
+    assert.deepEqual(payload(), { msg_type: 'text', content: mention, reply_in_thread: true })
+  }
   // Upload goes through the same REST multipart request.
   assert.deepEqual(await sdk.uploadImage({ bytes: pngBytes(), fileName: 'image.png', mimeType: 'image/png' }), { imageKey: 'img_v3_uploaded' })
   assert.equal(sdkFake.calls.at(-1)?.url, 'https://open.feishu.test/open-apis/im/v1/images')

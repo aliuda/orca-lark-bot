@@ -2,6 +2,7 @@ import type { ConnectionState, FeishuChatType } from '../types'
 
 export interface LarkMention {
   key: string
+  kind?: 'user' | 'bot'
   openId?: string
   name?: string
 }
@@ -50,6 +51,8 @@ export interface LarkMessageItem {
   content: string
   createTimeMs: number
   senderId?: string
+  senderOpenId?: string
+  senderName?: string
   senderType?: string
   upperMessageId?: string
   deleted?: boolean
@@ -288,7 +291,7 @@ export interface LarkTransport {
 }
 
 /** Non-card message types the bridge sends through `sendMessage` / `replyMessage`. */
-export type LarkRawMessageType = 'image' | 'post'
+export type LarkRawMessageType = 'image' | 'post' | 'text'
 
 /**
  * Feishu reply rejections meaning the anchor message itself is gone, so the reply was certainly not

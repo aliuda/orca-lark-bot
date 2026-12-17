@@ -369,7 +369,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
 
   private async sendReply(params: {
     messageId: string
-    msgType: 'interactive' | 'text' | LarkRawMessageType
+    msgType: 'interactive' | LarkRawMessageType
     content: string
     replyInThread: boolean
     uuid?: string

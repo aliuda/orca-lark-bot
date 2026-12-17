@@ -158,6 +158,22 @@ export function buildConversationKey(params: {
   }
 }
 
+/** A stable main-stream address, separate from message, thread and private reply keys. */
+export function groupAddress(chatId: string, settings: { domain: string; appId: string; targetBot: string }) {
+  const targetBot = settings.targetBot.trim() || 'MyBot'
+  const tenantAppScope = buildAppScope(settings.domain, settings.appId) + '|' + targetBot.toLowerCase()
+  const digest = createHash('sha256').update(tenantAppScope + '|' + chatId).digest('hex').slice(0, 32)
+  return {
+    conversationKey: 'group_' + digest,
+    chatId, chatType: 'group' as const, targetBot, tenantAppScope,
+    threadOrRootId: '', lastMessageId: ''
+  }
+}
+
+export function isGroupChatId(value: unknown): value is string {
+  return typeof value === 'string' && /^oc_[\w-]{1,128}$/.test(value)
+}
+
 export type NotifyTargetDecision =
   | { allowed: true }
   | { allowed: false; reason: 'owner_unpaired' | 'not_owner_dm' | 'group_not_allowed' | 'app_changed'; message: string }
@@ -195,7 +211,7 @@ export function evaluateNotifyTarget(
     }
     return { allowed: true }
   }
-  if (!ctx.allowedChatIds.includes(target.chatId)) {
+  if (target.chatId === ctx.ownerState.ownerDmChatId || !ctx.allowedChatIds.includes(target.chatId)) {
     return {
       allowed: false,
       reason: 'group_not_allowed',

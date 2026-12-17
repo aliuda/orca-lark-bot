@@ -7,6 +7,8 @@ import {
   evaluateIncomingMessage,
   evaluateNotifyTarget,
   generatePairingCode,
+  groupAddress,
+  isGroupChatId,
   messageMentionsBot,
   parseAllowedChatIds,
   type NotifyTargetDecision
@@ -71,6 +73,7 @@ import type {
   LarkTransport
 } from './lark/types'
 import { isReplyTargetGone } from './lark/types'
+import { groupSanitizer, groupTargets, historyIdentity, mentionContent, validMentions, type GroupSelector, type NotifyInput } from './lark/group-targets'
 import { redactSecrets } from './lark/redact'
 import { captionPayloadRefusal, imageMessageContent, readLocalImage } from './send-image'
 import {
@@ -185,7 +188,8 @@ export interface BridgeEngineOptions {
   store: BridgeStore
   getSettings: () => BridgeSettings
   hasAppSecret: () => boolean
-  /** Configured App Secret, only to redact it from logs, results and panel history. */
+  /** Configured credentials, only to redact them from logs, results and panel history. */
+  getCallbackToken?: () => string | undefined
   getAppSecret?: () => string | null | undefined
   getTransport: () => LarkTransport | null
   getDispatcher: () => BotDispatcher
@@ -423,6 +427,12 @@ function isScopeError(err: unknown): boolean {
   return code === 99991672 || code === 99991679 || /\bscopes?\b/i.test(errText(err))
 }
 
+function validSelector(input: GroupSelector): boolean {
+  return input.chatId === undefined
+    ? typeof input.conversationKey === 'string' && Boolean(input.conversationKey.trim())
+    : input.conversationKey === undefined && isGroupChatId(input.chatId)
+}
+
 /** The source conversation and, when private, its independent reply address. */
 interface SendTarget {
   binding: Pick<ConversationBinding,
@@ -477,6 +487,7 @@ export class BridgeEngine {
   private readonly store: BridgeStore
   private readonly getSettings: () => BridgeSettings
   private readonly hasAppSecret: () => boolean
+  private readonly getCallbackToken: () => string | undefined
   private readonly getAppSecret: () => string | null | undefined
   private readonly getTransport: () => LarkTransport | null
   private readonly getDispatcher: () => BotDispatcher
@@ -536,6 +547,7 @@ export class BridgeEngine {
     this.store = options.store
     this.getSettings = options.getSettings
     this.hasAppSecret = options.hasAppSecret
+    this.getCallbackToken = options.getCallbackToken ?? (() => undefined)
     this.getAppSecret = options.getAppSecret ?? (() => undefined)
     this.getTransport = options.getTransport
     this.getDispatcher = options.getDispatcher
@@ -1415,16 +1427,13 @@ export class BridgeEngine {
     }
     const transport = this.getTransport()
     if (!transport?.listChatMembers) return { names: cached?.names }
-    const signal = AbortSignal.timeout(MEMBER_NAMES_TIMEOUT_MS)
     const names = new Map<string, string>()
+    const settings = this.getSettings()
+    const scope = buildAppScope(settings.domain, settings.appId)
     try {
-      let pageToken: string | undefined
-      for (let page = 0; page < MEMBER_NAMES_MAX_PAGES; page++) {
-        const res = await transport.listChatMembers({ chatId, pageSize: 100, pageToken }, signal)
-        for (const member of res.members) names.set(member.openId, member.name)
-        if (!res.hasMore || !res.pageToken) break
-        pageToken = res.pageToken
-      }
+      await this.readMemberPages(transport, chatId, names, () =>
+        this.evaluateNotifyTarget({ chatId, chatType: 'group', tenantAppScope: scope }).allowed
+      )
       this.cacheMemberNames(chatId, names, now)
       this.memberNameFailures.delete(chatId)
       this.signals.memberNamesReadAt = now
@@ -1434,7 +1443,7 @@ export class BridgeEngine {
       this.memberNameFailures.set(chatId, { at: now, reason })
       this.signals.memberNamesErrorAt = now
       this.log(
-        `group member names lookup failed (${reason}), senders fall back to User N (needs im:chat.members:read or im:chat:readonly): ${redactId(errText(err), chatId)}`
+        `group member names lookup failed (${reason}), senders fall back to User N (needs im:chat.members:read or im:chat:readonly)`
       )
       if (names.size > 0) {
         // Kept only until the back-off ends, then the whole list is read again.
@@ -1444,6 +1453,25 @@ export class BridgeEngine {
       }
       return cached ? { names: cached.names } : { failed: reason }
     }
+  }
+
+  /** One deadline for all pages. Reauthorize each request, even if a cursor repeats. */
+  private async readMemberPages(
+    transport: LarkTransport, chatId: string, names: Map<string, string>, canRead: () => boolean
+  ): Promise<boolean> {
+    if (!transport.listChatMembers) throw new Error('Member lookup unavailable')
+    const signal = AbortSignal.timeout(MEMBER_NAMES_TIMEOUT_MS)
+    let pageToken: string | undefined
+    for (let page = 0; page < MEMBER_NAMES_MAX_PAGES; page++) {
+      if (!canRead()) throw new Error('Group access revoked')
+      signal.throwIfAborted()
+      const res = await transport.listChatMembers({ chatId, pageSize: 100, pageToken }, signal)
+      for (const member of res.members) names.set(member.openId, member.name)
+      if (!res.hasMore) return true
+      if (!res.pageToken || res.pageToken === pageToken) break
+      pageToken = res.pageToken
+    }
+    return false
   }
 
   private cacheMemberNames(chatId: string, names: Map<string, string>, fetchedAt: number): void {
@@ -1491,11 +1519,11 @@ export class BridgeEngine {
    * The conversation behind a request_id / conversation_key for the read-only tools. Unknown ids are
    * `not_found`; the caller still runs `privatePairingRefusal` and the send-time guard (`evaluateNotifyTarget`).
    */
-  private resolveReadTarget(input: { requestId?: string; conversationKey?: string }): { target: ReadTarget } | { error: CallbackOutcome } {
+  private resolveReadTarget(input: GroupSelector & { requestId?: string }): { target: ReadTarget } | { error: CallbackOutcome } {
     if (input.requestId) {
       const rec = this.store.getRequest(input.requestId)
       if (!rec || rec.kind === 'notify') {
-        return { error: { ok: false, code: 'not_found', message: `Unknown request_id: ${input.requestId}` } }
+        return { error: { ok: false, code: 'not_found', message: 'Unknown request_id.' } }
       }
       const settings = this.getSettings()
       return {
@@ -1510,7 +1538,9 @@ export class BridgeEngine {
         }
       }
     }
-    const send = this.resolveSendTarget(input.conversationKey ?? '')
+    const send: SendTarget | undefined = input.chatId
+      ? { binding: groupAddress(input.chatId, this.getSettings()) }
+      : this.resolveSendTarget(input.conversationKey ?? '', true)
     if (!send) {
       return { error: { ok: false, code: 'not_found', message: 'Unknown conversation_key: no Feishu conversation is bound to it.' } }
     }
@@ -1527,17 +1557,69 @@ export class BridgeEngine {
     }
   }
 
+  /** The empty selector lists only safe group addresses. No member IDs are persisted. */
+  async handleBotGroupTargets(input: GroupSelector & { query?: string }): Promise<CallbackOutcome> {
+    await this.store.load()
+    const settings = this.getSettings()
+    const sanitize = groupSanitizer(this.secretsToRedact())
+    if (input.chatId === undefined && input.conversationKey === undefined && input.query === undefined) {
+      if (!this.store.getOwnerState().ownerOpenId) return { ok: false, code: 'forbidden', message: 'Pair the Owner first.' }
+      const groups = parseAllowedChatIds(settings.allowedChatIds).filter(isGroupChatId).flatMap((chatId) => {
+        const binding = groupAddress(chatId, settings)
+        if (!this.evaluateNotifyTarget(binding).allowed || sanitize(chatId) !== chatId) return []
+        const name = sanitize(this.store.getChatName(chatId)?.name ?? '')
+        return [{ chatId, name, conversationKey: binding.conversationKey }]
+      })
+      return { ok: true, groups }
+    }
+    if (!validSelector(input) || (input.query !== undefined && (typeof input.query !== 'string' || input.query.length > 128))) {
+      return { ok: false, code: 'invalid_params', message: 'Expected one group and an optional query.' }
+    }
+    const resolved = this.resolveReadTarget({ conversationKey: input.conversationKey, chatId: input.chatId })
+    if ('error' in resolved) return resolved.error
+    const target = resolved.target
+    if (target.chatType !== 'group') return { ok: false, code: 'invalid_params', message: 'Groups only.' }
+    const canRead = () => !this.privatePairingRefusal(target.privateOwner) && this.evaluateNotifyTarget(target).allowed
+    const denied: CallbackOutcome = { ok: false, code: 'forbidden', message: 'Group access denied.' }
+    if (!canRead()) return denied
+    const transport = this.getTransport()
+    if (!transport) return { ok: false, code: 'unavailable', message: 'Feishu is not connected.' }
+    const names = new Map<string, string>()
+    const { chatId } = target
+    const [complete, history] = await Promise.all([
+      this.readMemberPages(transport, chatId, names, canRead).catch(() => undefined),
+      transport.listMessages?.({ container: { type: 'chat', chatId }, pageSize: 50 }, AbortSignal.timeout(5000))
+        .catch(() => undefined)
+    ])
+    if (!canRead()) return denied
+    if (complete === undefined && !history && !names.size) {
+      return { ok: false, code: 'lookup_failed', message: 'Group members and recent history are unavailable.' }
+    }
+    const recent = (history?.items ?? []).filter((i) =>
+      !i.deleted && !i.upperMessageId && i.msgType !== 'system' && (!i.chatId || i.chatId === chatId)
+    )
+    const matches = groupTargets(names, recent, input.query ?? '', sanitize)
+    const notes = []
+    if (complete === undefined) notes.push('Member lookup unavailable or incomplete.')
+    if (!history) notes.push('Recent history unavailable. Bot discovery is limited.')
+    return {
+      ok: true, targets: matches.slice(0, 100), truncated: !complete || !history || matches.length > 100,
+      ...(notes.length ? { note: notes.join(' ') } : {})
+    }
+  }
+
   /**
    * `lark_bridge_chat_history`: earlier messages of an allowlisted group's main timeline, or of one
    * thread, read live from Feishu and never stored. Same guard as notify (paired Owner, group still
-   * allowlisted, same app); groups only. The result and logs carry names and message text, never a
-   * chat_id / open_id. `request_id` reads before that request's message; `conversation_key` up to now.
+   * allowlisted, same app); groups only. Explicit include_ids adds structured metadata for shown lines.
+   * `request_id` reads before that request's message; `conversation_key` up to now.
    */
   async handleBotChatHistory(input: {
     requestId?: string
     conversationKey?: string
     limit?: number
     beforeMessageId?: string
+    includeIds?: boolean
   }): Promise<CallbackOutcome> {
     await this.store.load()
     const settings = this.getSettings()
@@ -1588,8 +1670,8 @@ export class BridgeEngine {
       try {
         const items = await transport.getMessage(input.beforeMessageId, AbortSignal.timeout(CHAT_HISTORY_TIMEOUT_MS))
         cursor = items.find((i) => i.messageId === input.beforeMessageId)
-      } catch (err) {
-        this.log(`chat history cursor lookup failed: ${scrubHistoryError(errText(err), [chatId, threadId])}`)
+      } catch {
+        this.log('chat history cursor lookup failed')
         return {
           ok: false,
           code: 'invalid_params',
@@ -1603,7 +1685,11 @@ export class BridgeEngine {
       anchor = { beforeMs: cursor.createTimeMs, excludeMessageId: cursor.messageId }
     }
 
+    const canRead = () => !this.privatePairingRefusal(privateOwner) && this.evaluateNotifyTarget(resolved.target).allowed
+    const denied: CallbackOutcome = { ok: false, code: 'forbidden', message: 'Group access revoked.' }
+    if (!canRead()) return denied
     const members = await this.lookupMemberNames(chatId)
+    if (!canRead()) return denied
     const labeler = new SenderLabeler({
       ownerOpenId: this.store.getOwnerState().ownerOpenId,
       botAppId: settings.appId,
@@ -1612,31 +1698,30 @@ export class BridgeEngine {
     let page: HistoryPage
     try {
       page = await fetchChatHistory(transport, {
-        container,
+        container, canRead,
         limit: input.limit ?? RECENT_LIMITS.defaultMessages,
         ...anchor,
         signal: AbortSignal.timeout(CHAT_HISTORY_TIMEOUT_MS)
       })
     } catch (err) {
+      if (!canRead()) return denied
       const reason = classifyHistoryError(err)
       this.signals.recentChatErrorAt = this.now()
       this.signals.recentChatError = reason
-      this.log(`chat history read failed (${reason}): ${scrubHistoryError(errText(err), [chatId, threadId])}`)
+      this.log(`chat history read failed (${reason})`)
       this.emitSnapshot()
       return { ok: false, code: 'lookup_failed', message: CHAT_HISTORY_ERRORS[reason] }
     }
     // A permission may have changed while Feishu was returning the history.
-    if (privateOwner) {
-      const refusal = this.privatePairingRefusal(privateOwner)
-      if (refusal) return refusal
-      const live = this.evaluateNotifyTarget({ chatId, chatType: 'group', tenantAppScope })
-      if (!live.allowed) return { ok: false, code: 'forbidden', message: live.message }
-    }
+    if (!canRead()) return denied
+    page.items = page.items.filter((item) => !item.chatId || item.chatId === chatId)
     this.signals.recentChatReadAt = this.now()
     // Images / files shown here count as this request's (or conversation's) context.
     const scopes = rec ? [`req:${rec.requestId}`, `conv:${rec.conversationKey}`] : [`conv:${input.conversationKey}`]
     const images = this.media.issuer(chatId, scopes)
     const extras = await this.historyExtras(transport, page.items, labeler, images)
+    if (!canRead()) return denied
+    const sanitize = groupSanitizer(this.secretsToRedact())
     const rendered = renderChatHistory(page.items, labeler, {
       header: threadId ? THREAD_HISTORY_HEADER : HISTORY_HEADER,
       hasMore: page.hasMore,
@@ -1654,8 +1739,9 @@ export class BridgeEngine {
       conversation: threadId ? 'thread' : 'group',
       count: rendered.count,
       has_more: rendered.hasOlder,
-      ...(rendered.hasOlder && rendered.oldestMessageId ? { next_before_message_id: rendered.oldestMessageId } : {}),
-      text: neutralizeReferenceText(rendered.text),
+      ...(rendered.hasOlder && rendered.oldestMessageId ? { next_before_message_id: sanitize(rendered.oldestMessageId) } : {}),
+      text: sanitize(neutralizeReferenceText(rendered.text)),
+      ...(input.includeIds ? { messages: rendered.shown.map((item) => historyIdentity(item, sanitize)) } : {}),
       note: CHAT_HISTORY_NOTE + namesNote
     }
   }
@@ -2208,14 +2294,16 @@ export class BridgeEngine {
     return delivered
   }
 
-  /**
-   * Proactive Bot -> Feishu push bound only to the opaque `conversation_key` (no request_id), usable
-   * after complete, timeout, or restart. The persisted binding (storage:own) resolves the chat; the
-   * notify guard re-checks the Owner DM / group allowlist at send time. Logs never include chat_id.
-   */
-  async handleBotNotify(input: { conversationKey: string; text: string }): Promise<CallbackOutcome> {
+  /** Proactive delivery by bound key or the main stream of an explicitly allowed group. */
+  async handleBotNotify(input: NotifyInput): Promise<CallbackOutcome> {
     await this.store.load()
-    const target = this.resolveSendTarget(input.conversationKey)
+    if (!validSelector(input) || typeof input.text !== 'string' || !input.text.trim() ||
+        (input.mentions !== undefined && !validMentions(input.mentions))) {
+      return { ok: false, code: 'invalid_params', message: 'Invalid notify destination, text or mentions.' }
+    }
+    const target: SendTarget | undefined = input.chatId
+      ? { binding: groupAddress(input.chatId, this.getSettings()) }
+      : this.resolveSendTarget(input.conversationKey!, true)
     const binding = target?.binding
     if (!target || !binding) {
       return {
@@ -2237,21 +2325,36 @@ export class BridgeEngine {
     }
 
     const notifyId = `ntf_${randomUUID()}`
-    const card = buildNotifyCard({
-      ...this.cardContextFor(binding.targetBot),
-      notifyId,
-      text: input.text,
-      source: target.replyHandle && this.privateGroupSource(target.replyHandle.sourceChatId, target.replyHandle.sourceChatName)
+    const mentions = input.mentions
+    if (mentions?.length && (target.replyHandle || binding.chatType !== 'group')) {
+      return { ok: false, code: 'invalid_params', message: 'Mentions require a public group or thread.' }
+    }
+    const sender = mentions?.length
+      ? rawSender(transport, 'text', mentionContent(input.text, mentions))
+      : cardSender(transport, buildNotifyCard({
+          ...this.cardContextFor(binding.targetBot),
+          notifyId,
+          text: input.text,
+          source: target.replyHandle && this.privateGroupSource(target.replyHandle.sourceChatId, target.replyHandle.sourceChatName)
+        }))
+    if (!sender) return { ok: false, code: 'unavailable', message: 'This connection cannot send mentions.' }
+    const guarded = guardedSender(sender, () => {
+      const refusal = this.writeTargetRefusal(target)
+      if (refusal) throw new SendRefusedError(refusal)
     })
     let reply: LarkReplyResult | undefined
     let errorMessage: string | undefined
     try {
-      reply = await this.postToResolvedTarget(transport, target, card, notifyId)
+      reply = await this.postToResolvedTargetWith(guarded, target, notifyId,
+        mentions?.length ? { strictThreadKeys: true, fallbackOn: isReplyTargetGone } : {})
     } catch (err) {
-      errorMessage = errText(err)
+      if (err instanceof SendRefusedError) return err.outcome
+      // Transport errors may carry credentials, URLs or arbitrary response bodies.
+      errorMessage = 'Delivery failed. Check group permissions and the Feishu connection.'
     }
 
-    await this.recordProactivePush({ label: 'notify', id: notifyId, target, promptText: input.text, reply, errorMessage })
+    const promptText = redactSecrets(input.text, this.secretsToRedact())
+    await this.recordProactivePush({ label: 'notify', id: notifyId, target, promptText, reply, errorMessage })
 
     const where = this.proactiveWhere(target)
     if (errorMessage) {
@@ -2259,7 +2362,7 @@ export class BridgeEngine {
       return {
         ok: false,
         code: 'delivery_failed',
-        message: `Feishu rejected the message: ${errorMessage}`,
+        message: errorMessage,
         notify_id: notifyId
       }
     }
@@ -2431,8 +2534,12 @@ export class BridgeEngine {
 
   /** Exact secrets to scrub from texts that leave the engine (logs, results, panel history). */
   private secretsToRedact(): string[] {
-    const secret = this.getAppSecret()
-    return secret ? [secret] : []
+    const settings = this.getSettings()
+    return [
+      this.getAppSecret(), this.getCallbackToken(), settings.webhookUrl,
+      ...resolveBotRoutes(settings).routes.map((r) => r.webhookUrl),
+      ...parseAllowedGroups(settings.allowedChatIds).map((g) => g.webhookUrl)
+    ].filter((s): s is string => Boolean(s))
   }
 
   private proactiveWhere(target: SendTarget): string {
@@ -2481,7 +2588,7 @@ export class BridgeEngine {
     }).catch(() => {
       this.log(`${label} ${id} history write failed`)
     })
-    if (!errorMessage) {
+    if (!errorMessage && !binding.conversationKey.startsWith('group_')) {
       // Keep actively-notified conversations from aging out of the binding LRU.
       const touch = target.replyHandle
         ? this.store.touchReplyHandle(binding.conversationKey, at)
@@ -2502,7 +2609,15 @@ export class BridgeEngine {
    * Resolves the source conversation. A public thread can outlive its conversation binding.
    * Private handles carry their own source and pairing data regardless of the current mode.
    */
-  private resolveSendTarget(conversationKey: string): SendTarget | undefined {
+  private resolveSendTarget(conversationKey: string, allowGroupAddress = false): SendTarget | undefined {
+    if (allowGroupAddress && conversationKey.startsWith('group_')) {
+      const settings = this.getSettings()
+      for (const chatId of parseAllowedChatIds(settings.allowedChatIds).filter(isGroupChatId)) {
+        const binding = groupAddress(chatId, settings)
+        if (binding.conversationKey === conversationKey) return { binding }
+      }
+      return undefined
+    }
     if (conversationKey.startsWith(PRIVATE_REPLY_PREFIX)) {
       const replyHandle = this.store.getReplyHandle(conversationKey)
       if (!replyHandle) return undefined

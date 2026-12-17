@@ -347,9 +347,9 @@ interface RawMessageItem {
   chat_id?: string
   thread_id?: string
   root_id?: string
-  sender?: { id?: string; sender_type?: string }
+  sender?: { id?: string; sender_type?: string; sender_name?: string; name?: string; open_bot_id?: string }
   body?: { content?: string }
-  mentions?: Array<{ key?: string; id?: string | { open_id?: string }; name?: string }>
+  mentions?: Array<{ key?: string; id?: string | { open_id?: string }; name?: string; mentioned_type?: string }>
 }
 
 /**
@@ -370,6 +370,8 @@ export function parseRawMessageItems(rawItems: unknown): LarkMessageItem[] {
       content: raw.body?.content ?? '',
       createTimeMs: Number.isFinite(created) ? created : 0,
       senderId: raw.sender?.id || undefined,
+      ...(raw.sender?.open_bot_id ? { senderOpenId: raw.sender.open_bot_id } : {}),
+      ...(raw.sender?.sender_name || raw.sender?.name ? { senderName: raw.sender.sender_name || raw.sender.name } : {}),
       senderType: raw.sender?.sender_type || undefined,
       upperMessageId: raw.upper_message_id || undefined,
       deleted: raw.deleted === true || undefined,
@@ -380,6 +382,7 @@ export function parseRawMessageItems(rawItems: unknown): LarkMessageItem[] {
       mentions: (raw.mentions ?? []).map((m) => ({
         key: m.key ?? '',
         openId: typeof m.id === 'string' ? m.id : m.id?.open_id,
+        ...(m.mentioned_type === 'user' || m.mentioned_type === 'bot' ? { kind: m.mentioned_type } : {}),
         name: m.name
       }))
     })
