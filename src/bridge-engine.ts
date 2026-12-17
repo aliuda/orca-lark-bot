@@ -566,6 +566,11 @@ export class BridgeEngine {
    */
   private unlistedPolicyGeneration = 0
   private unlistedPolicy = ''
+  /**
+   * unl_ requests a revocation sweep refused, honored at once (before the sweep's per-request lock
+   * persists `unlistedRevoked`), so a policy that flips back meanwhile cannot revive them.
+   */
+  private readonly revokedUnlistedIds = new Set<string>()
   /** request_ids whose late complete/fail is being posted, so concurrent retries cannot double-post. */
   private readonly lateDeliveries = new Set<string>()
   /** Capability evidence seen during this run (memory only: ignored chatter never touches storage). */
@@ -1346,6 +1351,13 @@ export class BridgeEngine {
       return {
         completion: (async (): Promise<IncomingResult> => {
           const replyUuid = `guard-${msg.messageId}`.slice(0, 50)
+          // A hint for a group outside the allowlist goes out only under the policy it was decided
+          // with: a mid-claim switch (owner-dm, toggle, pairing, allowlist) drops it silently.
+          if (msg.chatType === 'group' && !groups.some((g) => g.chatId === msg.chatId) &&
+              this.unlistedPolicyGeneration !== unlistedGeneration) {
+            this.log(`unlisted-group policy changed: suppressed hint (${decision.reason}) for message_id=${msg.messageId}`)
+            return { handled: true, reason: decision.reason }
+          }
           const privateTarget = this.ownerDmTargetFor(msg, settings, ownerState)
           if (transport && privateTarget) {
             // Owner hints (e.g. empty prompt) stay private in owner-dm mode as well.
@@ -2304,7 +2316,8 @@ export class BridgeEngine {
       // guard before the cosmetic PATCH below means a timer firing meanwhile queues behind this
       // lock and settles the request, instead of being swallowed as "still preparing".
       this.preparingRequestIds.delete(requestId)
-      if (wasReceived && updated?.progressMessageId && transport && !this.privatePairingRefusal(updated.ownerDm)) {
+      if (wasReceived && updated?.progressMessageId && transport && !this.privatePairingRefusal(updated.ownerDm) &&
+          !this.scopedAccessRefusal(updated)) {
         const workingCard = this.buildCard(updated, {
           stage: 'processing',
           progressHistory: [{ at: dispatchedAt, stage: '已派发', text: `已唤醒 ${targetBot}，等待执行进展…` }]
@@ -3699,6 +3712,7 @@ export class BridgeEngine {
       if (
         !record.unlistedRevoked &&
         !stored?.unlistedRevoked &&
+        !this.revokedUnlistedIds.has(record.requestId) &&
         settings.allowOwnerInUnlistedGroups === true &&
         ownerOpenId &&
         ownerOpenId === record.senderOpenId &&
@@ -3778,6 +3792,11 @@ export class BridgeEngine {
     if (options.all || policy !== this.unlistedPolicy) {
       this.unlistedPolicy = policy
       this.unlistedPolicyGeneration++
+    }
+    for (const req of this.store.listAllRequests()) {
+      if (req.unlistedGroup && !req.unlistedRevoked && (options.all || this.scopedAccessRefusal(req))) {
+        this.revokedUnlistedIds.add(req.requestId)
+      }
     }
     await this.store.load()
     const closed: string[] = []
@@ -4040,8 +4059,7 @@ export class BridgeEngine {
       // Reactions are cosmetic: a failure must not make the Bot retry an already-posted result.
       // Owner-DM mode stays silent in the source group.
       // A member / unlisted request revoked while its result was on the wire gets no further writes.
-      const accessGone = Boolean(this.scopedAccessRefusal(existing))
-      if (outcome === 'completed' && !existing.ownerDm && !accessGone) {
+      if (outcome === 'completed' && !existing.ownerDm && !this.scopedAccessRefusal(existing)) {
         await transport.addReaction(existing.messageId, 'DONE').catch((err) => {
           this.log(`late DONE reaction failed for ${requestId}: ${errText(err)}`)
         })
@@ -4070,7 +4088,8 @@ export class BridgeEngine {
       }
       // The timeout card above now points at the result instead of contradicting it.
       const timeoutCardId = existing.replyMessageId ?? existing.progressMessageId
-      if (timeoutCardId && timeoutCardId !== reply.messageId && !accessGone) {
+      // Re-checked here (after the awaits above), right before the PATCH.
+      if (timeoutCardId && timeoutCardId !== reply.messageId && !this.scopedAccessRefusal(existing)) {
         const settledCard = buildLateSettledCard({
           outcome,
           ...this.cardContextFor(existing.targetBot),
@@ -4384,13 +4403,13 @@ export class BridgeEngine {
     }
 
     // Swap OnIt -> DONE reaction on completion (in-place mode only; owner-dm stays silent in the group).
-    // A scoped request revoked while its answer was on the wire gets no further writes.
-    const accessGone = Boolean(this.scopedAccessRefusal(staged))
+    // A scoped request revoked while its answer was on the wire gets no further writes (checked
+    // right before each one).
     try {
-      if (staged.reactionId && !accessGone) {
+      if (staged.reactionId && !this.scopedAccessRefusal(staged)) {
         await transport.deleteReaction(staged.messageId, staged.reactionId)
       }
-      if (outcome === 'completed' && !staged.ownerDm && !accessGone) {
+      if (outcome === 'completed' && !staged.ownerDm && !this.scopedAccessRefusal(staged)) {
         await transport.addReaction(staged.messageId, 'DONE')
       }
     } catch (err) {

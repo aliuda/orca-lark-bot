@@ -73,7 +73,12 @@ function dispatchOf(decision: GuardDecision): Extract<GuardDecision, { action: '
 
 const APP_SECRET = 'unlisted-test-secret-value'
 
-async function setup(options: { settings?: Record<string, string | number | boolean>; host?: ReturnType<typeof mockHost> } = {}) {
+async function setup(options: {
+  settings?: Record<string, string | number | boolean>
+  host?: ReturnType<typeof mockHost>
+  /** Runs inside every webhook dispatch (before it is accepted). */
+  onDispatch?: () => Promise<void>
+} = {}) {
   let fakeNow = NOW
   const transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
   let starts = 0
@@ -86,6 +91,7 @@ async function setup(options: { settings?: Record<string, string | number | bool
   const dispatcher: BotDispatcher = {
     async dispatch(payload: BotDispatchPayload, opts?: BotDispatchOptions) {
       dispatched.push({ payload, webhookUrl: opts?.webhookUrl, options: opts })
+      await options.onDispatch?.()
       return { accepted: true, statusCode: 200, attempts: 1 }
     }
   }
@@ -922,4 +928,111 @@ test('review fix 5: unlisted access is re-checked right before the open_id retry
   await engine.handleBotComplete({ requestId: inPlace, answer: '答复' })
   transport.replyCard = replyCard
   assert.equal(transport.reactions.length, reactionsBefore, 'no reaction writes after revocation')
+})
+
+// ---------------------------------------------------------------------------------------------
+// Review round 2 (G9): concurrent policy switches
+// ---------------------------------------------------------------------------------------------
+
+/** Fires `request` without awaiting it (its sweep may wait on a held request lock) and waits until `done()`. */
+async function whileInFlight(request: () => Promise<unknown>, done: () => Promise<boolean>): Promise<void> {
+  void request().catch(() => undefined)
+  for (let i = 0; i < 300 && !(await done()); i++) await new Promise((resolve) => setTimeout(resolve, 1))
+}
+
+test('G9 fix 1: allowlisting a group (allowDiscoveredGroup) and removing it mid-flight still revokes the unl_ request', async () => {
+  const { worker, transport, dispatched, engine, record } = await setup({ settings: { allowOwnerInUnlistedGroups: true } })
+  const listed = async () => (await engine.getSnapshot()).allowedChatIds.includes(UNLISTED)
+  const addReaction = transport.addReaction.bind(transport)
+  transport.addReaction = async (messageId, emojiType) => {
+    if (emojiType === 'OnIt') {
+      // While the OnIt reaction is on the wire (the request lock is held): allowlist, then de-list.
+      await whileInFlight(() => worker.request('bridge.allowDiscoveredGroup', { chatId: UNLISTED }), listed)
+      await whileInFlight(() => worker.request('bridge.updateSettings', { allowedChatIds: ALLOWED }), async () => !(await listed()))
+    }
+    return addReaction(messageId, emojiType)
+  }
+  await transport.simulateIncoming(ownerAt('飞行中被加入又移出白名单', { messageId: 'om_flip' }))
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  transport.addReaction = addReaction
+  assert.equal(dispatched.length, 0, 'never dispatched after the transient allowlisting')
+  const id = engine['store'].listAllRequests().find((r: BridgeRequestRecord) => r.messageId === 'om_flip')?.requestId
+  assert.ok(id)
+  assert.equal(record(id)?.unlistedRevoked, true)
+  assert.equal((await engine.handleBotComplete({ requestId: id, answer: 'x' })).ok, false)
+})
+
+test('G9 fix 2: a route hint is never posted in an unlisted group after a mid-claim switch to owner-dm', async () => {
+  const { worker, transport, engine } = await setup({ settings: { allowOwnerInUnlistedGroups: true } })
+  // Control: without a switch the Owner gets the usual hint in place.
+  await transport.simulateIncoming(ownerAt('/unknown 做点什么', { messageId: 'om_hint_ok' }))
+  assert.equal(transport.textReplies.length, 1)
+
+  const store = engine['store']
+  const claim = store.claimMessageId.bind(store)
+  store.claimMessageId = async (messageId: string, at: number) => {
+    if (messageId === 'om_hint_switch') await worker.request('bridge.updateSettings', { groupReplyMode: 'owner-dm' })
+    return claim(messageId, at)
+  }
+  await transport.simulateIncoming(ownerAt('/unknown 做点什么', { messageId: 'om_hint_switch' }))
+  assert.equal(transport.textReplies.length, 1, 'no public hint')
+  assert.equal(transport.sentCards.length, 0, 'no DM notice either')
+})
+
+test('G9 fix 3: processing, late timeout-card and DONE writes re-check access right before they go out', async () => {
+  let revokeInDispatch = false
+  const env = await setup({
+    settings: { allowOwnerInUnlistedGroups: true, groupReplyMode: 'owner-dm' },
+    onDispatch: async () => {
+      if (!revokeInDispatch) return
+      await whileInFlight(
+        () => env.worker.request('bridge.setOwnerUnlistedGroupAccess', { enabled: false }),
+        async () => !(await env.engine.getSnapshot()).allowOwnerInUnlistedGroups
+      )
+    }
+  })
+  const { worker, transport, dispatched, engine, advance } = env
+  const revoke = () => whileInFlight(
+    () => worker.request('bridge.setOwnerUnlistedGroupAccess', { enabled: false }),
+    async () => !(await engine.getSnapshot()).allowOwnerInUnlistedGroups
+  )
+
+  // (a) Owner DM "received" card exists; revoked during dispatch -> no "processing" PATCH.
+  revokeInDispatch = true
+  await transport.simulateIncoming(ownerAt('私密', { messageId: 'om_g9_dm' }))
+  revokeInDispatch = false
+  assert.equal(dispatched.length, 1)
+  assert.equal(transport.sentCards.length, 1, 'the received card')
+  assert.equal(transport.cardPatches.length, 0, 'no processing PATCH after revocation')
+
+  // (b) Late in-place result: revoked after the DONE reaction -> the timeout card is not PATCHed.
+  await worker.request('bridge.updateSettings', { groupReplyMode: 'in-place' })
+  await worker.request('bridge.setOwnerUnlistedGroupAccess', { enabled: true })
+  await transport.simulateIncoming(ownerAt('会超时', { messageId: 'om_g9_late' }))
+  const lateId = dispatched.at(-1)!.payload.request_id
+  advance(61_000)
+  assert.deepEqual(await engine.sweepTimeouts(), [lateId])
+  const patches = transport.cardPatches.length
+  const addReaction = transport.addReaction.bind(transport)
+  transport.addReaction = async (messageId, emojiType) => {
+    const res = await addReaction(messageId, emojiType)
+    if (emojiType === 'DONE') await revoke()
+    return res
+  }
+  await engine.handleBotComplete({ requestId: lateId, answer: '迟到' })
+  transport.addReaction = addReaction
+  assert.equal(transport.cardPatches.length, patches, 'no timeout-card PATCH after revocation')
+
+  // (c) On-time answer: revoked while the OnIt reaction is removed -> no DONE reaction.
+  await worker.request('bridge.setOwnerUnlistedGroupAccess', { enabled: true })
+  await transport.simulateIncoming(ownerAt('按时', { messageId: 'om_g9_done' }))
+  const doneId = dispatched.at(-1)!.payload.request_id
+  const deleteReaction = transport.deleteReaction.bind(transport)
+  transport.deleteReaction = async (messageId, reactionId) => {
+    await deleteReaction(messageId, reactionId)
+    await revoke()
+  }
+  await engine.handleBotComplete({ requestId: doneId, answer: '答复' })
+  transport.deleteReaction = deleteReaction
+  assert.equal(transport.reactions.some((r) => r.messageId === 'om_g9_done' && r.emojiType === 'DONE'), false)
 })
