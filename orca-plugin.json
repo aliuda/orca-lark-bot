@@ -117,6 +117,13 @@
         "placeholder": "oc_xxxx"
       },
       {
+        "key": "allowOwnerInUnlistedGroups",
+        "title": "Owner @bot in Non-Allowlisted Groups",
+        "description": "Opt-in, default off. When on, the paired Owner's own explicit @bot (a leading /ai is dropped; @bot /<BotName> routes as usual; bare /<BotName> only with the option below) in a group that is NOT in Allowed Group Chat IDs is answered as a single request: in place, or in the Owner DM in owner-dm mode. Nobody else is ever answered there, the group is never added to the allowlist, and it never becomes a notify, history, thread, card or image target. Turning it off revokes such requests in flight for good. Prefer the bridge.setOwnerUnlistedGroupAccess handler.",
+        "type": "boolean",
+        "default": false
+      },
+      {
         "key": "allowGroupPrefixWithoutMention",
         "title": "Owner /<BotName> Without @bot in Groups",
         "description": "Opt-in: in allowed groups the paired Owner can send /<BotName> <prompt> without @bot. Requires the sensitive Feishu scope im:message.group_msg (receive all group messages), which also enables thread stickiness (the Owner's plain replies in a thread the Bot opened); messages from anyone else without @bot are silently ignored.",

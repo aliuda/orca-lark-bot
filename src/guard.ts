@@ -232,6 +232,8 @@ export type GuardDecision =
       replyInThreadPreferred: boolean
       /** `group_member`: a non-Owner's read-only `@bot` request (default entry Bot only). */
       senderRole: SenderRole
+      /** The paired Owner's single-shot request from a group outside `allowedChatIds`. */
+      unlistedGroup?: boolean
     }
   | {
       action: 'pair_success'
@@ -287,7 +289,33 @@ export interface GuardContext {
   groupMemberChatIds?: readonly string[]
   /** Only an explicit `in-place` admits non-Owner requests; `owner-dm` or a missing mode refuses them. */
   groupReplyMode?: GroupReplyMode
+  /** The paired Owner may `@bot` in groups outside `allowedChatIds` (see `unlistedOwnerGate`). Default off. */
+  allowOwnerInUnlistedGroups?: boolean
   now: number
+}
+
+/**
+ * Whether a group message outside `allowedChatIds` may be the paired Owner's single-shot request.
+ * Every condition must hold: `allowOwnerInUnlistedGroups` on, a paired Owner (under the configured
+ * app when the pairing records one), a wire `sender_type` of exactly `user`, the sender IS that
+ * Owner, and never the Owner's DM chat. The explicit verified `@bot` (or the opt-in bare
+ * `/<BotName>` prefix) is checked by the caller.
+ */
+export function unlistedOwnerGate(msg: LarkIncomingMessage, ctx: GuardContext): boolean {
+  const { ownerState } = ctx
+  if (ctx.allowOwnerInUnlistedGroups !== true || msg.chatType !== 'group' || !ownerState.ownerOpenId) return false
+  if (ownerState.pairingAppId && ownerState.pairingAppId !== ctx.appId) return false
+  if (msg.rawSenderType !== 'user' || msg.senderType !== 'user') return false
+  if (msg.senderOpenId !== ownerState.ownerOpenId) return false
+  return msg.chatId !== ownerState.ownerDmChatId && !ctx.allowedChatIds.includes(msg.chatId)
+}
+
+/** A leading standalone `/ai` (any case) followed by whitespace or end: `/air`, `/ai-tool`, `/ai:x` never match. */
+const LEADING_AI_COMMAND = /^\/ai(?:\s+|$)/i
+
+/** Drops a leading standalone `/ai` token (see `LEADING_AI_COMMAND`); other text is returned trimmed. */
+export function stripLeadingAiCommand(text: string): string {
+  return text.trim().replace(LEADING_AI_COMMAND, '').trim()
 }
 
 /**
@@ -501,7 +529,10 @@ export function evaluateIncomingMessage(
   // Group chat: opt-in allowlist, then (verified @bot | Owner `/<BotName>` prefix opt-in | Owner reply
   // inside a thread the Bot opened) and the owner check.
   if (!ctx.allowedChatIds.includes(msg.chatId)) {
-    return { action: 'ignore', reason: 'group_not_allowed' }
+    // Outside the allowlist only the paired Owner's own explicit request may pass (opt-in);
+    // everyone and everything else stays silent.
+    if (!unlistedOwnerGate(msg, ctx)) return { action: 'ignore', reason: 'group_not_allowed' }
+    return evaluateUnlistedOwnerMessage(msg, ctx)
   }
 
   const mentioned = messageMentionsBot(msg, ctx.botOpenId)
@@ -551,6 +582,22 @@ export function evaluateIncomingMessage(
     }
   }
 
+  return evaluateOwnerMention(routeMatch, msg, ctx, sticky)
+}
+
+/**
+ * The paired Owner's explicit `@bot`: `@bot /<BotName> ...` goes to that Bot, an unknown
+ * `/<BotName>` gets a hint (never another Bot), and a plain `@bot <request>` goes to the thread's
+ * Bot inside a thread it opened, otherwise the default Bot (in a group with its own webhook, that
+ * group's automation).
+ */
+function evaluateOwnerMention(
+  routeMatch: ReturnType<typeof extractBotRouteCommand>,
+  msg: LarkIncomingMessage,
+  ctx: GuardContext,
+  sticky: GuardContext['stickyThread']
+): GuardDecision {
+  const { defaultRoute, routes } = ctx
   if (routeMatch.matched) {
     return dispatchToRoute(routeMatch.route, routeMatch.prompt, msg, ctx, true)
   }
@@ -564,8 +611,6 @@ export function evaluateIncomingMessage(
       replyText: `没有名为 \`/${unknownCommand}\` 的 Orca Bot。${suggestion ? `你是不是想找 \`/${suggestion.name}\`？` : ''}可用：${routes.map((r) => `\`/${r.name}\``).join('、')}；直接 \`@机器人 <需求>\` 会交给 ${defaultRoute.name}。`
     }
   }
-  // Plain `@bot <request>`: the thread's Bot inside a thread it opened, otherwise the default Bot
-  // (in a group with its own webhook, that group's automation).
   let route = defaultRoute
   if (sticky) {
     const stickyRoute = findBotRouteByName(routes, sticky.targetBot)
@@ -573,6 +618,31 @@ export function evaluateIncomingMessage(
     route = stickyRoute
   }
   return dispatchToRoute(route, routeMatch.prompt, msg, ctx, true, true)
+}
+
+/**
+ * The paired Owner in a group outside `allowedChatIds` (`unlistedOwnerGate` already passed): the
+ * same `@bot` handling as in an allowlisted group, with no thread stickiness, plus a leading `/ai`
+ * dropped once the bot's own @mention placeholders are removed (`@bot /ai x`, `/ai @bot x`; a Bot
+ * route named `ai` still wins). Without `@bot` only an opt-in bare `/<BotName>` prefix
+ * (`allowGroupPrefixWithoutMention`, exactly as in allowlisted groups) passes; plain text, bare
+ * `/ai` and unknown `/commands` stay silent.
+ */
+function evaluateUnlistedOwnerMessage(msg: LarkIncomingMessage, ctx: GuardContext): GuardDecision {
+  let decision: GuardDecision
+  if (messageMentionsBot(msg, ctx.botOpenId)) {
+    const body = stripLeadingMentions(cleanGroupPrompt(msg.text, msg, ctx.botOpenId))
+    let routeMatch = extractBotRouteCommand(body, ctx.routes, { stripMentions: false })
+    if (!routeMatch.matched && LEADING_AI_COMMAND.test(body)) {
+      routeMatch = extractBotRouteCommand(stripLeadingAiCommand(body), ctx.routes, { stripMentions: false })
+    }
+    decision = evaluateOwnerMention(routeMatch, msg, ctx, undefined)
+  } else {
+    const routeMatch = extractBotRouteCommand(msg.text, ctx.routes, { stripMentions: false })
+    if (!routeMatch.matched || !ctx.allowGroupPrefixWithoutMention) return { action: 'ignore', reason: 'group_not_allowed' }
+    decision = dispatchToRoute(routeMatch.route, routeMatch.prompt, msg, ctx, false)
+  }
+  return decision.action === 'dispatch' ? { ...decision, unlistedGroup: true } : decision
 }
 
 /**

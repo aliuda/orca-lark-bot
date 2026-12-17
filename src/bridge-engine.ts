@@ -142,6 +142,14 @@ export function effectiveGroupMemberChatIds(settings: Pick<BridgeSettings, 'allo
 
 const MEMBER_ESCALATION_MESSAGE =
   'This conversation_key belongs to a read-only group-member (non-Owner) request. Answer it with lark_bridge_complete(request_id, answer); threads, item cards, decision cards, notify and images are refused for it.'
+/**
+ * Reserved key namespace of the paired Owner's single-shot requests from groups outside
+ * `allowedChatIds` (`allowOwnerInUnlistedGroups`): one key per message, never bound, so the group
+ * never becomes an address for proactive or structural tools.
+ */
+const UNLISTED_REQUEST_PREFIX = 'unl_'
+const UNLISTED_ESCALATION_MESSAGE =
+  'This conversation_key belongs to a single Owner request from a group outside allowedChatIds. Answer it with lark_bridge_complete / lark_bridge_report_progress / lark_bridge_fail on its request_id; threads, item cards, decision cards, notify and images are refused for it.'
 /** `chat_name` sent for direct messages. */
 export const DM_CHAT_NAME = '私聊'
 /** Group names are re-read from Feishu at most this often. */
@@ -596,8 +604,8 @@ export class BridgeEngine {
   /** Restores persisted dedupe/bindings/owner/requests and reconciles in-flight timers. */
   async initialize(): Promise<void> {
     await this.store.load()
-    // Group-member access revoked while the worker was down: those requests are closed, never replayed.
-    await this.closeRevokedMemberRequests()
+    // Group-member / unlisted-group access revoked while the worker was down: closed, never replayed.
+    await this.closeRevokedScopedRequests()
     const currentNow = this.now()
     for (const req of this.store.listAllRequests()) {
       if (req.status === 'dispatched' || req.status === 'received') {
@@ -648,7 +656,7 @@ export class BridgeEngine {
 
   /** Sends one progress PATCH (errors logged), tracked until it settles. */
   private sendProgressPatch(transport: LarkTransport, record: BridgeRequestRecord): Promise<void> {
-    if (this.privatePairingRefusal(record.ownerDm) || this.memberAccessRefusal(record)) return Promise.resolve()
+    if (this.privatePairingRefusal(record.ownerDm) || this.scopedAccessRefusal(record)) return Promise.resolve()
     const card = this.buildCard(record, { stage: 'processing', progressHistory: record.progressHistory })
     const sent = transport.patchCard(record.progressMessageId!, card).catch((err) => {
       this.log(`patch progress card failed for ${record.requestId}: ${errText(err)}`)
@@ -883,6 +891,7 @@ export class BridgeEngine {
       selfCheck: this.selfCheckSnapshot(dmPairing),
       allowedChatIds: parseAllowedChatIds(settings.allowedChatIds),
       groupMemberChatIds: memberChats,
+      allowOwnerInUnlistedGroups: settings.allowOwnerInUnlistedGroups === true,
       requestTimeoutSec: settings.requestTimeoutSec,
       allowGroupPrefixWithoutMention: settings.allowGroupPrefixWithoutMention,
       groupReplyMode: settings.groupReplyMode,
@@ -1119,8 +1128,8 @@ export class BridgeEngine {
       await this.store.load()
       await this.store.saveOwnerState({})
     })
-    // No paired Owner: every group-member request is revoked for good.
-    await this.closeRevokedMemberRequests({ all: true })
+    // No paired Owner: every group-member and unlisted-group request is revoked for good.
+    await this.closeRevokedScopedRequests({ all: true })
     this.emitSnapshot()
   }
 
@@ -1145,8 +1154,8 @@ export class BridgeEngine {
           : {}
       )
     )
-    // The previous app's Owner is gone: every group-member request is revoked for good.
-    await this.closeRevokedMemberRequests({ all: true })
+    // The previous app's Owner is gone: every group-member and unlisted-group request is revoked for good.
+    await this.closeRevokedScopedRequests({ all: true })
     this.emitSnapshot()
   }
 
@@ -1190,6 +1199,7 @@ export class BridgeEngine {
         stickyThread: thread ? { targetBot: thread.targetBot } : undefined,
         groupMemberChatIds: effectiveGroupMemberChatIds(settings),
         groupReplyMode: settings.groupReplyMode,
+        allowOwnerInUnlistedGroups: settings.allowOwnerInUnlistedGroups === true,
         now: currentNow
       })
       // Ignored messages (e.g. ordinary group chatter delivered via `im:message.group_msg`)
@@ -1202,9 +1212,9 @@ export class BridgeEngine {
         // The request record is the durable acceptance decision. Persist any private handle
         // before accepting so the webhook never carries an address that cannot be resolved.
         // Concurrent redeliveries wait for this step; a failed write leaves no message claim.
-        // A group member never joins (or binds) a thread the Bot opened for the Owner.
-        const memberRequest = decision.senderRole === 'group_member'
-        const accepted = this.buildRequestRecord(msg, decision, settings, ownerState, currentNow, memberRequest ? undefined : thread)
+        // Group-member and unlisted-group requests never join (or bind) a thread the Bot opened.
+        const scoped = decision.senderRole === 'group_member' || decision.unlistedGroup === true
+        const accepted = this.buildRequestRecord(msg, decision, settings, ownerState, currentNow, scoped ? undefined : thread)
         if (msg.chatType === 'p2p' && decision.targetBot === defaultRoute.name && decision.webhookUrl) {
           const pairingRevision = ownerPairingRevision(settings, ownerState)
           if (pairingRevision) {
@@ -1286,7 +1296,7 @@ export class BridgeEngine {
 
     if (decision.action === 'pair_success') {
       // A new (or replaced) Owner: requests accepted under the previous pairing are revoked for good.
-      await this.closeRevokedMemberRequests({ all: true })
+      await this.closeRevokedScopedRequests({ all: true })
       this.emitSnapshot()
       return {
         completion: (async (): Promise<IncomingResult> => {
@@ -1341,8 +1351,9 @@ export class BridgeEngine {
     // Authorized request: its record was durably accepted inside the guard step above.
     const { record, conv, timeoutMs, replyHandle } = gate.accepted!
     const { requestId, targetBot } = record
-    // Group-member requests keep a per-message `mem_` key with no binding: nothing can address them later.
-    if (!replyHandle && record.senderRole !== 'group_member') {
+    // Group-member (`mem_`) and unlisted-group (`unl_`) requests keep a per-message key with no
+    // binding: nothing can address them later.
+    if (!replyHandle && !isScopedRequest(record)) {
       const existingBinding = this.store.getBinding(conv.conversationKey)
       await this.store
         .upsertBinding({
@@ -1367,10 +1378,16 @@ export class BridgeEngine {
         .catch((err) => this.log(`thread recency update failed for ${requestId}: ${errText(err)}`))
     }
 
-    const completion = this.prepareAndDispatch({ msg, plan: decision, record, transport, timeoutMs, currentNow }).finally(
+    const dispatched = this.prepareAndDispatch({ msg, plan: decision, record, transport, timeoutMs, currentNow }).finally(
       () => this.preparingRequestIds.delete(requestId)
     )
-    return { completion }
+    if (!record.unlistedGroup) return { completion: dispatched }
+    // Group discovery keeps listing an unlisted group the Owner @-mentioned the bot in (panel only;
+    // the group is never allowlisted by this).
+    const discovered = this.recordDiscoveredGroup(msg, ownerState).catch((err) => {
+      this.log(`group discovery write failed: ${errText(err)}`)
+    })
+    return { completion: Promise.all([dispatched, discovered]).then(([result]) => result) }
   }
 
   /** Default route + `/<BotName>` routes, with the group's own webhook applied to the default Bot. */
@@ -1454,7 +1471,10 @@ export class BridgeEngine {
    * unknown senders `User N` (`failed` tells it why). Pages read before a failure (a timeout in a
    * very large group) are still used until the back-off ends.
    */
-  private async lookupMemberNames(chatId: string): Promise<{ names?: Map<string, string>; failed?: MemberNamesFailure }> {
+  private async lookupMemberNames(
+    chatId: string,
+    record?: BridgeRequestRecord
+  ): Promise<{ names?: Map<string, string>; failed?: MemberNamesFailure }> {
     const now = this.now()
     const cached = this.memberNames.get(chatId)
     if (cached && now - cached.fetchedAt < MEMBER_NAMES_TTL_MS) return { names: cached.names }
@@ -1469,7 +1489,7 @@ export class BridgeEngine {
     const scope = buildAppScope(settings.domain, settings.appId)
     try {
       await this.readMemberPages(transport, chatId, names, () =>
-        this.evaluateNotifyTarget({ chatId, chatType: 'group', tenantAppScope: scope }).allowed
+        this.evaluateNotifyTarget({ chatId, chatType: 'group', tenantAppScope: scope }, record).allowed
       )
       this.cacheMemberNames(chatId, names, now)
       this.memberNameFailures.delete(chatId)
@@ -1562,9 +1582,10 @@ export class BridgeEngine {
       if (!rec || rec.kind === 'notify') {
         return { error: { ok: false, code: 'not_found', message: 'Unknown request_id.' } }
       }
-      // A group-member request reads only while its group is still opted in (not merely allowlisted).
-      const memberRefusal = this.memberAccessRefusal(rec)
-      if (memberRefusal) return { error: memberRefusal }
+      // A group-member request reads only while its group is still opted in (not merely allowlisted);
+      // an unlisted-group request only while the Owner access stays on and was never revoked.
+      const scopedRefusal = this.scopedAccessRefusal(rec)
+      if (scopedRefusal) return { error: scopedRefusal }
       const settings = this.getSettings()
       return {
         target: {
@@ -1688,7 +1709,7 @@ export class BridgeEngine {
     }
     const privateRefusal = this.privatePairingRefusal(privateOwner)
     if (privateRefusal) return privateRefusal
-    const decision = this.evaluateNotifyTarget({ chatId, chatType: 'group', tenantAppScope })
+    const decision = this.evaluateNotifyTarget({ chatId, chatType: 'group', tenantAppScope }, rec)
     if (!decision.allowed) {
       this.log(`chat history rejected (${decision.reason}) for ${targetBot} group conversation`)
       return { ok: false, code: 'forbidden', message: decision.message }
@@ -1727,11 +1748,11 @@ export class BridgeEngine {
 
     const canRead = () =>
       !this.privatePairingRefusal(privateOwner) &&
-      !(rec && this.memberAccessRefusal(rec)) &&
-      this.evaluateNotifyTarget(resolved.target).allowed
+      !(rec && this.scopedAccessRefusal(rec)) &&
+      this.evaluateNotifyTarget(resolved.target, rec).allowed
     const denied: CallbackOutcome = { ok: false, code: 'forbidden', message: 'Group access revoked.' }
     if (!canRead()) return denied
-    const members = await this.lookupMemberNames(chatId)
+    const members = await this.lookupMemberNames(chatId, rec)
     if (!canRead()) return denied
     const labeler = new SenderLabeler({
       ownerOpenId: this.store.getOwnerState().ownerOpenId,
@@ -1795,7 +1816,7 @@ export class BridgeEngine {
     if ('error' in resolved) return resolved
     const privateRefusal = this.privatePairingRefusal(resolved.target.privateOwner)
     if (privateRefusal) return { error: privateRefusal }
-    const decision = this.evaluateNotifyTarget(resolved.target)
+    const decision = this.evaluateNotifyTarget(resolved.target, resolved.target.record)
     if (!decision.allowed) {
       this.log(`${what} request rejected (${decision.reason}) for ${resolved.target.targetBot}`)
       return { error: { ok: false, code: 'forbidden', message: decision.message } }
@@ -1849,7 +1870,7 @@ export class BridgeEngine {
         return { ok: true, count: 0, images: [], note: 'No images were shown in this context.' }
       }
     }
-    return this.afterMemberRead(input.requestId, await this.media.viewMany(handles, resolved.target))
+    return this.afterScopedRead(input.requestId, await this.media.viewMany(handles, resolved.target))
   }
 
   /** `lark_bridge_get_image`: one image handle (see `handleBotGetImages`). */
@@ -1865,7 +1886,7 @@ export class BridgeEngine {
     }
     const resolved = this.mediaTarget(input, 'image')
     if ('error' in resolved) return resolved.error
-    return this.afterMemberRead(input.requestId, await this.media.viewOne(handle, resolved.target))
+    return this.afterScopedRead(input.requestId, await this.media.viewOne(handle, resolved.target))
   }
 
   /** `lark_bridge_read_file`: a text file shown as `[文件 file_xxxx: ...]` in this conversation. */
@@ -1881,16 +1902,16 @@ export class BridgeEngine {
     }
     const resolved = this.mediaTarget(input, 'file')
     if ('error' in resolved) return resolved.error
-    return this.afterMemberRead(input.requestId, await this.media.readFile(handle, resolved.target))
+    return this.afterScopedRead(input.requestId, await this.media.readFile(handle, resolved.target))
   }
 
   /**
-   * A media read for a group-member request is re-authorized after its download: content fetched
-   * while access was revoked (or the request was revoked) is never returned.
+   * A media read for a group-member or unlisted-group request is re-authorized after its download:
+   * content fetched while access was revoked (or the request was revoked) is never returned.
    */
-  private afterMemberRead(requestId: string | undefined, result: CallbackOutcome): CallbackOutcome {
+  private afterScopedRead(requestId: string | undefined, result: CallbackOutcome): CallbackOutcome {
     const rec = requestId ? this.store.getRequest(requestId) : undefined
-    return (rec && this.memberAccessRefusal(rec)) ?? result
+    return (rec && this.scopedAccessRefusal(rec)) ?? result
   }
 
   /** Reads missing / stale names of allowlisted groups for the panel (sequential, best-effort). */
@@ -1937,20 +1958,24 @@ export class BridgeEngine {
     // Inside a thread the Bot opened, its own messages keep the thread's conversation_key (the same
     // `thread:<id>` digest; taken from the binding so it never drifts).
     const memberRequest = decision.senderRole === 'group_member'
-    if (memberRequest) {
+    const unlistedRequest = decision.action === 'dispatch' && decision.unlistedGroup === true
+    if (memberRequest || unlistedRequest) {
+      const kind = memberRequest ? 'group_member' : 'unlisted_group'
       const digest = createHash('sha256')
-        .update(JSON.stringify([conv.tenantAppScope, msg.chatId, msg.messageId, 'group_member']))
+        .update(JSON.stringify([conv.tenantAppScope, msg.chatId, msg.messageId, kind]))
         .digest('hex')
         .slice(0, 32)
-      conv.conversationKey = `${MEMBER_REQUEST_PREFIX}${digest}`
+      conv.conversationKey = `${memberRequest ? MEMBER_REQUEST_PREFIX : UNLISTED_REQUEST_PREFIX}${digest}`
     }
+    // An unlisted-group request in `owner-dm` mode is answered in the Owner DM like any group
+    // request, but gets no `priv_` reply handle: its key stays single-shot.
     const ownerDm = memberRequest ? undefined : this.ownerDmTargetFor(msg, settings, ownerState)
-    const threadKey = !ownerDm && !memberRequest && thread && thread.targetBot.toLowerCase() === targetBot.toLowerCase()
+    const threadKey = !ownerDm && !memberRequest && !unlistedRequest && thread && thread.targetBot.toLowerCase() === targetBot.toLowerCase()
       ? thread.conversationKey
       : undefined
     if (threadKey) conv.conversationKey = threadKey
     let replyHandle: ReplyHandleBinding | undefined
-    if (ownerDm?.pairingRevision) {
+    if (ownerDm?.pairingRevision && !unlistedRequest) {
       // A quote or a new message in the group timeline keeps the same Orca automation subject.
       // Feishu threads get their own address, and Bot routes keep independent subjects.
       const digest = createHash('sha256')
@@ -1988,6 +2013,7 @@ export class BridgeEngine {
         ? sanitizeGroupMemberName(msg.senderName === undefined ? undefined : this.memberRedactor()(msg.senderName))
         : msg.senderName?.trim() || 'Owner',
       senderRole: memberRequest ? 'group_member' : undefined,
+      unlistedGroup: unlistedRequest ? true : undefined,
       rawText: msg.text,
       promptText: decision.promptText,
       targetBot,
@@ -2097,7 +2123,7 @@ export class BridgeEngine {
       const isGroup = msg.chatType === 'group'
       const recentLimit = isGroup ? recentContextLimitFor(settings, msg.chatId) : 0
       const recentFetch = recentLimit > 0 ? fetchRecentChat({ transport, msg, limit: recentLimit }) : undefined
-      const members = isGroup ? await this.lookupMemberNames(msg.chatId) : undefined
+      const members = isGroup ? await this.lookupMemberNames(msg.chatId, record) : undefined
       const labeler = new SenderLabeler({
         ownerOpenId: this.store.getOwnerState().ownerOpenId,
         botAppId: settings.appId,
@@ -2155,9 +2181,9 @@ export class BridgeEngine {
       await this.transitionTerminal(requestId, 'failed', () => ({ errorMessage: 'The Owner pairing has changed.' }))
       return { handled: true, reason: 'dispatch_failed', requestId }
     }
-    if (this.memberAccessRefusal(record)) {
+    if (this.scopedAccessRefusal(record)) {
       // Revoked while preparing: the Bot is never woken and nothing is posted in the group.
-      await this.transitionTerminal(requestId, 'failed', () => ({ errorMessage: 'Group-member access was revoked before dispatch.' }))
+      await this.transitionTerminal(requestId, 'failed', () => ({ errorMessage: 'Group access was revoked before dispatch.' }))
       return { handled: true, reason: 'dispatch_failed', requestId }
     }
 
@@ -2191,8 +2217,8 @@ export class BridgeEngine {
     // Dispatch to Orca Bot webhook with opaque request_id and resolved route URL.
     const dispatchRes = await this.getDispatcher().dispatch(payload, {
       webhookUrl: plan.webhookUrl,
-      // A group-member request stops retrying the moment its access is revoked.
-      ...(memberPayload ? { canAttempt: () => !this.memberAccessRefusal(record) } : {})
+      // A group-member / unlisted-group request stops retrying the moment its access is revoked.
+      ...(isScopedRequest(record) ? { canAttempt: () => !this.scopedAccessRefusal(record) } : {})
     })
     if (chatName && chatName !== record.chatName) {
       await this.store.updateRequest(requestId, (cur) => ({ ...cur, chatName })).catch(() => undefined)
@@ -2266,7 +2292,7 @@ export class BridgeEngine {
         return { ok: false, code: 'not_found', message: `Unknown request_id: ${input.requestId}` }
       }
       if (existing.status === 'posted' || existing.outcome) return alreadySettled(existing)
-      const refusal = this.privatePairingRefusal(existing.ownerDm) ?? this.memberAccessRefusal(existing)
+      const refusal = this.privatePairingRefusal(existing.ownerDm) ?? this.scopedAccessRefusal(existing)
       if (refusal) return refusal
 
       const at = this.now()
@@ -2332,10 +2358,10 @@ export class BridgeEngine {
     await this.store.load()
     return this.transitionTerminal(input.requestId, 'completed', (existing) => ({
       finalAnswer: input.answer,
-      // A group member's answer is always an inline reply: it never opens (or binds) a thread.
+      // A group-member / unlisted-group answer is always an inline reply: it never opens (or binds) a thread.
       replyMode:
         existing.ackOnly && existing.chatType === 'group'
-          ? existing.senderRole === 'group_member' ? 'inline' : input.replyMode
+          ? isScopedRequest(existing) ? 'inline' : input.replyMode
           : undefined
     }))
   }
@@ -2397,8 +2423,8 @@ export class BridgeEngine {
         (input.mentions !== undefined && !validMentions(input.mentions))) {
       return { ok: false, code: 'invalid_params', message: 'Invalid notify destination, text or mentions.' }
     }
-    const memberRefusal = memberKeyRefusal(input.conversationKey)
-    if (memberRefusal) return memberRefusal
+    const scopedRefusal = scopedKeyRefusal(input.conversationKey)
+    if (scopedRefusal) return scopedRefusal
     const target: SendTarget | undefined = input.chatId
       ? { binding: groupAddress(input.chatId, this.getSettings()) }
       : this.resolveSendTarget(input.conversationKey!, true)
@@ -2595,8 +2621,8 @@ export class BridgeEngine {
 
   /** Conversation resolved and allowed right now, on a connected transport that can send images. */
   private imageSendGate(conversationKey: string): { target: SendTarget; transport: LarkTransport } | { outcome: CallbackOutcome } {
-    const memberRefusal = memberKeyRefusal(conversationKey)
-    if (memberRefusal) return { outcome: memberRefusal }
+    const scopedRefusal = scopedKeyRefusal(conversationKey)
+    if (scopedRefusal) return { outcome: scopedRefusal }
     const target = this.resolveSendTarget(conversationKey)
     if (!target) {
       return {
@@ -2710,8 +2736,8 @@ export class BridgeEngine {
    * Private handles carry their own source and pairing data regardless of the current mode.
    */
   private resolveSendTarget(conversationKey: string, allowGroupAddress = false): SendTarget | undefined {
-    // Group-member request keys address nothing (they are never bound).
-    if (conversationKey.startsWith(MEMBER_REQUEST_PREFIX)) return undefined
+    // Group-member and unlisted-group request keys address nothing (they are never bound).
+    if (scopedKeyRefusal(conversationKey)) return undefined
     if (allowGroupAddress && conversationKey.startsWith('group_')) {
       const settings = this.getSettings()
       for (const chatId of parseAllowedChatIds(settings.allowedChatIds).filter(isGroupChatId)) {
@@ -2841,10 +2867,10 @@ export class BridgeEngine {
           message: 'lark_bridge_open_thread only works for group requests; answer DMs with lark_bridge_complete.'
         }
       }
+      if (isScopedRequest(rec)) return scopedKeyRefusal(rec.conversationKey)!
       if (rec.ownerDm) {
         return this.privateThreadRefusal()
       }
-      if (rec.senderRole === 'group_member') return memberKeyRefusal(rec.conversationKey)!
       const refusal = this.ownerDmGroupWriteRefusal(rec.chatType)
       if (refusal) return refusal
       const settings = this.getSettings()
@@ -2937,8 +2963,8 @@ export class BridgeEngine {
     await this.store.load()
     const key = input.conversationKey
     if (key.startsWith(PRIVATE_REPLY_PREFIX)) return this.privateThreadRefusal()
-    const memberRefusal = memberKeyRefusal(key)
-    if (memberRefusal) return memberRefusal
+    const scopedRefusal = scopedKeyRefusal(key)
+    if (scopedRefusal) return scopedRefusal
     const parsed = normalizeItemCardSpec(input.card)
     if (!parsed.ok) return { ok: false, code: 'invalid_params', message: parsed.error }
     const spec = parsed.value
@@ -3013,8 +3039,8 @@ export class BridgeEngine {
    */
   async handleBotAsk(input: { conversationKey: string; args: Record<string, unknown> }): Promise<CallbackOutcome> {
     await this.store.load()
-    const memberRefusal = memberKeyRefusal(input.conversationKey)
-    if (memberRefusal) return memberRefusal
+    const scopedRefusal = scopedKeyRefusal(input.conversationKey)
+    if (scopedRefusal) return scopedRefusal
     const parsed = normalizeAskInput(input.args)
     if (!parsed.ok) return { ok: false, code: 'invalid_params', message: parsed.error }
     const target = this.resolveSendTarget(input.conversationKey)
@@ -3599,20 +3625,38 @@ export class BridgeEngine {
   }
 
   /**
-   * A group-member request may only reach Feishu while its group is still opted in (allowlisted AND
-   * in `groupMemberChatIds`), the Owner is paired and `groupReplyMode` is not `owner-dm`. Owner
-   * requests are unaffected (undefined).
+   * Group-member and unlisted-group requests may only reach Feishu (or read it) while their access
+   * holds; every other request is unaffected (undefined). A group-member request needs its group
+   * still opted in (allowlisted AND in `groupMemberChatIds`), a paired Owner and `in-place` mode.
+   * An unlisted-group request needs `allowOwnerInUnlistedGroups` on and its sender still the
+   * paired Owner. Revocation is permanent: a re-enable or restart never revives a revoked request.
    */
-  private memberAccessRefusal(
-    record: Pick<BridgeRequestRecord, 'senderRole' | 'chatId' | 'requestId' | 'memberRevoked'>
+  private scopedAccessRefusal(
+    record: Pick<BridgeRequestRecord, 'senderRole' | 'chatId' | 'requestId' | 'memberRevoked' | 'unlistedGroup' | 'unlistedRevoked' | 'senderOpenId'>
   ): CallbackOutcome | undefined {
-    if (record.senderRole !== 'group_member') return undefined
+    if (!isScopedRequest(record)) return undefined
     const settings = this.getSettings()
-    // Revocation is permanent: a re-enable or restart never revives a revoked request.
-    const revoked = record.memberRevoked || this.store.getRequest(record.requestId)?.memberRevoked
+    const ownerOpenId = this.store.getOwnerState().ownerOpenId
+    const stored = this.store.getRequest(record.requestId)
+    if (record.unlistedGroup) {
+      if (
+        !record.unlistedRevoked &&
+        !stored?.unlistedRevoked &&
+        settings.allowOwnerInUnlistedGroups === true &&
+        ownerOpenId &&
+        ownerOpenId === record.senderOpenId
+      ) return undefined
+      return {
+        ok: false,
+        code: 'forbidden',
+        message:
+          'Owner access to groups outside allowedChatIds is off now for this request (allowOwnerInUnlistedGroups turned off, or the Owner pairing changed); nothing was posted to Feishu.'
+      }
+    }
     if (
-      !revoked &&
-      this.store.getOwnerState().ownerOpenId &&
+      !record.memberRevoked &&
+      !stored?.memberRevoked &&
+      ownerOpenId &&
       settings.groupReplyMode === 'in-place' &&
       effectiveGroupMemberChatIds(settings).includes(record.chatId)
     ) return undefined
@@ -3631,54 +3675,57 @@ export class BridgeEngine {
   }
 
   /**
-   * Permanently closes a group-member request whose access was revoked: marked `posted` with a
-   * `deliveryError`, so neither `flushPendingDeliveries`, a restart nor a later re-enable replays it.
+   * Permanently closes a group-member / unlisted-group request whose access was revoked: marked
+   * `posted` with a `deliveryError` and its revocation marker, so neither `flushPendingDeliveries`,
+   * a restart nor a later re-enable replays it.
    */
-  private async closeRevokedMemberDelivery(record: BridgeRequestRecord, refusal: CallbackOutcome): Promise<CallbackOutcome> {
+  private async closeRevokedScopedDelivery(record: BridgeRequestRecord, refusal: CallbackOutcome): Promise<CallbackOutcome> {
     const at = this.now()
+    const what = record.unlistedGroup ? 'unlisted-group Owner access' : 'group-member access'
     await this.store.updateRequest(record.requestId, (cur) => ({
       ...cur,
+      ...revocationMarker(cur),
       status: 'posted',
-      memberRevoked: true,
       outcome: cur.outcome ?? 'failed',
-      errorMessage: cur.errorMessage ?? 'Group-member access was revoked.',
-      deliveryError: 'Not posted: group-member access was revoked.',
+      errorMessage: cur.errorMessage ?? `The ${what} was revoked.`,
+      deliveryError: `Not posted: the ${what} was revoked.`,
       completedAt: cur.completedAt ?? at,
       updatedAt: at
     }))
     this.clearTimer(record.requestId)
     this.clearProgressThrottle(record.requestId)
     this.media.release(record.requestId)
-    this.log(`group-member result for ${record.requestId} suppressed (access revoked)`)
+    this.log(`${record.unlistedGroup ? 'unlisted-group' : 'group-member'} result for ${record.requestId} suppressed (access revoked)`)
     return refusal
   }
 
   /**
-   * Marks every group-member request whose access is gone now as permanently revoked, closing the
-   * open ones (in flight, or settled but not yet posted). `all`: an Owner pairing change revokes every
-   * member request, whatever the current settings. Called after every settings / pairing change and
-   * on startup, so disabling, then re-enabling or restarting can never revive or replay one.
+   * Marks every group-member / unlisted-group request whose access is gone now as permanently
+   * revoked, closing the open ones (in flight, or settled but not yet posted). `all`: an Owner
+   * pairing change revokes every such request, whatever the current settings. Called after every
+   * settings / pairing change and on startup, so disabling, then re-enabling or restarting can never
+   * revive or replay one.
    */
-  async closeRevokedMemberRequests(options: { all?: boolean } = {}): Promise<string[]> {
+  async closeRevokedScopedRequests(options: { all?: boolean } = {}): Promise<string[]> {
     await this.store.load()
     const closed: string[] = []
     const forced: CallbackOutcome = {
       ok: false,
       code: 'forbidden',
-      message: 'The Owner pairing changed; this group-member request was closed and nothing was posted to Feishu.'
+      message: 'The Owner pairing changed; this request was closed and nothing was posted to Feishu.'
     }
     for (const req of this.store.listAllRequests()) {
-      if (req.senderRole !== 'group_member' || req.memberRevoked) continue
+      if (!isScopedRequest(req) || isRevoked(req)) continue
       await this.withRequestLock(req.requestId, async () => {
         const current = this.store.getRequest(req.requestId)
-        if (!current || current.memberRevoked) return
-        const refusal = options.all ? forced : this.memberAccessRefusal(current)
+        if (!current || isRevoked(current)) return
+        const refusal = options.all ? forced : this.scopedAccessRefusal(current)
         if (!refusal) return
         if (current.status === 'posted') {
-          await this.store.updateRequest(current.requestId, (cur) => ({ ...cur, memberRevoked: true, updatedAt: this.now() }))
+          await this.store.updateRequest(current.requestId, (cur) => ({ ...cur, ...revocationMarker(cur), updatedAt: this.now() }))
           this.media.release(current.requestId)
         } else {
-          await this.closeRevokedMemberDelivery(current, refusal)
+          await this.closeRevokedScopedDelivery(current, refusal)
         }
         closed.push(current.requestId)
       })
@@ -3746,13 +3793,23 @@ export class BridgeEngine {
     return decision.allowed ? undefined : { ok: false, code: 'forbidden', message: decision.message }
   }
 
+  /**
+   * `record`: the request a read / late result is scoped to. An unlisted-group request whose access
+   * still holds may reach its OWN group (that chat only, for that request only); every chat_id or
+   * conversation_key lookup stays limited to `allowedChatIds`.
+   */
   private evaluateNotifyTarget(
-    target: Pick<ConversationBinding, 'chatId' | 'chatType' | 'tenantAppScope'>
+    target: Pick<ConversationBinding, 'chatId' | 'chatType' | 'tenantAppScope'>,
+    record?: BridgeRequestRecord
   ): NotifyTargetDecision {
     const settings = this.getSettings()
+    const allowedChatIds = parseAllowedChatIds(settings.allowedChatIds)
+    if (record?.unlistedGroup && record.chatId === target.chatId && !this.scopedAccessRefusal(record)) {
+      allowedChatIds.push(record.chatId)
+    }
     return evaluateNotifyTarget(target, {
       ownerState: this.store.getOwnerState(),
-      allowedChatIds: parseAllowedChatIds(settings.allowedChatIds),
+      allowedChatIds,
       appScope: buildAppScope(settings.domain, settings.appId)
     })
   }
@@ -3830,7 +3887,7 @@ export class BridgeEngine {
     detail: TerminalDetail
   ): Promise<CallbackOutcome> {
     const requestId = existing.requestId
-    const refusal = this.privatePairingRefusal(existing.ownerDm) ?? this.memberAccessRefusal(existing)
+    const refusal = this.privatePairingRefusal(existing.ownerDm) ?? this.scopedAccessRefusal(existing)
     if (refusal) return refusal
     if (this.lateDeliveries.has(requestId)) {
       return {
@@ -3855,7 +3912,7 @@ export class BridgeEngine {
     // to the Owner's DM, never the source group, and only while that Owner is still paired.
     const decision = existing.ownerDm
       ? this.evaluateOwnerDmTarget(existing.ownerDm, tenantAppScope)
-      : this.evaluateNotifyTarget({ chatId: existing.chatId, chatType: existing.chatType, tenantAppScope })
+      : this.evaluateNotifyTarget({ chatId: existing.chatId, chatType: existing.chatType, tenantAppScope }, existing)
     if (!decision.allowed) {
       this.log(`late ${outcome} for ${requestId} rejected (${decision.reason})`)
       return {
@@ -3885,20 +3942,20 @@ export class BridgeEngine {
           : await this.postNewMessageWith(
               guardedSender(cardSender(transport, card), () => {
                 // Re-checked before the reply AND before its new-message fallback.
-                const revoked = this.memberAccessRefusal(existing)
+                const revoked = this.scopedAccessRefusal(existing)
                 if (revoked) throw new SendRefusedError(revoked)
               }),
               {
                 chatId: existing.chatId,
                 anchorMessageId: this.replyAnchorFor(existing),
                 replyInThread: lateInThread,
-                // A member answer in a thread never falls back to a quoted reply or a main-chat message.
-                strictThread: existing.senderRole === 'group_member' && lateInThread
+                // A member / unlisted answer in a thread never falls back to a quoted reply or a main-chat message.
+                strictThread: isScopedRequest(existing) && lateInThread
               },
               `${requestId}-late`
             )
       } catch (err) {
-        if (err instanceof SendRefusedError) return this.closeRevokedMemberDelivery(existing, err.outcome)
+        if (err instanceof SendRefusedError) return this.closeRevokedScopedDelivery(existing, err.outcome)
         this.log(`late ${outcome} for ${requestId} could not be posted: ${errText(err)}`)
         return {
           ok: false,
@@ -3908,9 +3965,9 @@ export class BridgeEngine {
       }
       // Reactions are cosmetic: a failure must not make the Bot retry an already-posted result.
       // Owner-DM mode stays silent in the source group.
-      // A member request revoked while its result was on the wire gets no further writes.
-      const memberGone = Boolean(this.memberAccessRefusal(existing))
-      if (outcome === 'completed' && !existing.ownerDm && !memberGone) {
+      // A member / unlisted request revoked while its result was on the wire gets no further writes.
+      const accessGone = Boolean(this.scopedAccessRefusal(existing))
+      if (outcome === 'completed' && !existing.ownerDm && !accessGone) {
         await transport.addReaction(existing.messageId, 'DONE').catch((err) => {
           this.log(`late DONE reaction failed for ${requestId}: ${errText(err)}`)
         })
@@ -3939,7 +3996,7 @@ export class BridgeEngine {
       }
       // The timeout card above now points at the result instead of contradicting it.
       const timeoutCardId = existing.replyMessageId ?? existing.progressMessageId
-      if (timeoutCardId && timeoutCardId !== reply.messageId && !memberGone) {
+      if (timeoutCardId && timeoutCardId !== reply.messageId && !accessGone) {
         const settledCard = buildLateSettledCard({
           outcome,
           ...this.cardContextFor(existing.targetBot),
@@ -4179,8 +4236,8 @@ export class BridgeEngine {
     const outcome = staged.outcome!
     const refusal = this.privatePairingRefusal(staged.ownerDm)
     if (refusal) return refusal
-    const memberRefusal = this.memberAccessRefusal(staged)
-    if (memberRefusal) return this.closeRevokedMemberDelivery(staged, memberRefusal)
+    const scopedRefusal = this.scopedAccessRefusal(staged)
+    if (scopedRefusal) return this.closeRevokedScopedDelivery(staged, scopedRefusal)
     const transport = this.getTransport()
     if (!transport) {
       return this.recordDeliveryFailure(staged, 'Feishu transport not connected')
@@ -4209,8 +4266,8 @@ export class BridgeEngine {
 
     if (!replyMessageId) {
       // Access may have been revoked while the PATCH was on the wire: no fallback reply then.
-      const lateRefusal = this.memberAccessRefusal(staged)
-      if (lateRefusal) return this.closeRevokedMemberDelivery(staged, lateRefusal)
+      const lateRefusal = this.scopedAccessRefusal(staged)
+      if (lateRefusal) return this.closeRevokedScopedDelivery(staged, lateRefusal)
       const terminalUuid = `${staged.requestId}-${outcome}`.slice(0, 50)
       try {
         if (staged.ownerDm) {
@@ -4222,8 +4279,8 @@ export class BridgeEngine {
             messageId: this.replyAnchorFor(staged),
             card,
             replyInThread,
-            // A member answer stays in its thread: no unchecked quoted-reply fallback in the group.
-            ...(staged.senderRole === 'group_member' && replyInThread ? { strictThread: true } : {}),
+            // A member / unlisted answer stays in its thread: no unchecked quoted-reply fallback in the group.
+            ...(isScopedRequest(staged) && replyInThread ? { strictThread: true } : {}),
             uuid: terminalUuid
           })
           replyMessageId = reply.messageId
@@ -4319,9 +4376,9 @@ export class BridgeEngine {
     reply: { repliedInThread?: boolean; threadId?: string }
   ): Promise<Partial<CallbackOutcome>> {
     if (!record.ackOnly || record.chatType !== 'group' || record.ownerDm) return {}
-    // A group member's answer never binds a thread and never returns a thread conversation_key
-    // (it lands in a thread only when the member's own message was already in one).
-    if (record.senderRole === 'group_member') {
+    // A group-member / unlisted-group answer never binds a thread and never returns a thread
+    // conversation_key (it lands in a thread only when the triggering message was already in one).
+    if (isScopedRequest(record)) {
       return { reply_mode: reply.repliedInThread || record.threadId ? 'thread' : 'inline' }
     }
     const inThread = Boolean(reply.repliedInThread || record.threadKey || record.threadId)
@@ -4418,10 +4475,32 @@ export class BridgeEngine {
   }
 }
 
-/** Proactive / structural tools are refused for a group-member request key. */
-function memberKeyRefusal(conversationKey: string | undefined): CallbackOutcome | undefined {
-  if (!conversationKey?.startsWith(MEMBER_REQUEST_PREFIX)) return undefined
-  return { ok: false, code: 'forbidden', message: MEMBER_ESCALATION_MESSAGE }
+/** Proactive / structural tools are refused for a group-member (`mem_`) or unlisted-group (`unl_`) request key. */
+function scopedKeyRefusal(conversationKey: string | undefined): CallbackOutcome | undefined {
+  if (conversationKey?.startsWith(MEMBER_REQUEST_PREFIX)) {
+    return { ok: false, code: 'forbidden', message: MEMBER_ESCALATION_MESSAGE }
+  }
+  if (conversationKey?.startsWith(UNLISTED_REQUEST_PREFIX)) {
+    return { ok: false, code: 'forbidden', message: UNLISTED_ESCALATION_MESSAGE }
+  }
+  return undefined
+}
+
+/**
+ * Single-shot requests with a revocable access: a non-Owner's group-member request, or the
+ * Owner's request from a group outside `allowedChatIds`.
+ */
+function isScopedRequest(record: Pick<BridgeRequestRecord, 'senderRole' | 'unlistedGroup'>): boolean {
+  return record.senderRole === 'group_member' || record.unlistedGroup === true
+}
+
+function isRevoked(record: Pick<BridgeRequestRecord, 'unlistedGroup' | 'memberRevoked' | 'unlistedRevoked'>): boolean {
+  return Boolean(record.unlistedGroup ? record.unlistedRevoked : record.memberRevoked)
+}
+
+/** The permanent revocation marker of a scoped request (`unlistedRevoked` or `memberRevoked`). */
+function revocationMarker(record: Pick<BridgeRequestRecord, 'unlistedGroup'>): Partial<BridgeRequestRecord> {
+  return record.unlistedGroup ? { unlistedRevoked: true } : { memberRevoked: true }
 }
 
 function alreadySettled(existing: BridgeRequestRecord): CallbackOutcome {
