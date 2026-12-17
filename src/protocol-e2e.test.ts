@@ -83,7 +83,7 @@ test('pbbp2.Frame protobuf codec round-trips frames and reassembles split fragme
 test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers progress/complete/notify to LocalCallbackServer', async () => {
   const receivedProgress: Array<{ requestId: string; text: string; stage?: string }> = []
   const receivedCompletes: Array<{ requestId: string; answer: string }> = []
-  const receivedNotifies: Array<{ conversationKey: string; text: string }> = []
+  const receivedNotifies: Array<{ conversationKey?: string; text: string }> = []
   const runtimeFilePath = join(tmpdir(), `orca-lark-bridge-test-${process.pid}-${Date.now()}.json`)
 
   const server = new LocalCallbackServer({
@@ -125,6 +125,10 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
       async onChatHistory() {
         return { ok: true }
       },
+      async onGroupTargets(input) {
+        assert.deepEqual(input, { chatId: 'oc_grp', query: '助手' })
+        return { ok: true, targets: [{ kind: 'bot', openId: 'ou_bot', mentionable: true }] }
+      },
       async onNotify(input) {
         if (input.conversationKey === 'conv_revoked') {
           return { ok: false, code: 'forbidden', message: 'This group conversation is no longer in the allowedChatIds allowlist.' }
@@ -155,6 +159,15 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
     assert.equal((await postNotify({ text: 'missing key' })).status, 400)
     assert.equal((await postNotify({ conversation_key: 'conv_ok', text: '   ' })).status, 400)
     assert.equal((await postNotify({ conversation_key: 'conv_revoked', text: 'nope' })).status, 403)
+
+    for (const mentions of [null, 'ou_a', [{}], [null], [{ openId: 'cli_a' }], [{ openId: 'ou_' }],
+      [{ openId: 'ou_a">' }], [{ openId: 'ou_a', name: 3 }], Array(21).fill({ openId: 'all' })]) {
+      assert.equal((await postNotify({ chat_id: 'oc_grp', text: 'no', mentions })).status, 400)
+    }
+    assert.equal((await postNotify({ chat_id: 'oc_grp', conversation_key: 'conv_ok', text: 'no' })).status, 400)
+    assert.equal((await postNotify({ chat_id: 'oc_grp', chatId: 'oc_else', text: 'no' })).status, 400)
+    assert.equal((await postNotify({ chatId: 'oc_grp', text: 'yes', mentions: [{ openId: 'ou_bot' }] })).status, 200)
+    assert.deepEqual(receivedNotifies.pop(), { chatId: 'oc_grp', text: 'yes', mentions: [{ openId: 'ou_bot' }] })
 
     // 2. Spawn real stdio MCP bridge (`scripts/mcp-bridge.mjs`) pointing at runtimeFilePath.
     const scriptPath = resolve('scripts/mcp-bridge.mjs')
@@ -192,7 +205,7 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
       child.stdin.write(`${JSON.stringify(msg)}\n`)
     }
 
-    const donePromise = waitForCount(5)
+    const donePromise = waitForCount(6)
     sendRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
     sendRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' })
     sendRpc({
@@ -223,11 +236,16 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
       }
     })
 
+    sendRpc({
+      jsonrpc: '2.0', id: 6, method: 'tools/call',
+      params: { name: 'lark_bridge_group_targets', arguments: { chat_id: 'oc_grp', query: '助手' } }
+    })
     await donePromise
     child.stdin.end()
     child.kill('SIGTERM')
 
-    assert.equal(responses.length, 5)
+    assert.equal(responses.length, 6)
+    assert.match(JSON.stringify(responses.find((r) => r.id === 6)), /ou_bot/)
     const toolsList = responses[1].result as { tools: typeof MCP_TOOLS }
     // The two registries are deployed independently. Compare the actual wire schemas and guidance.
     assert.deepEqual(toolsList.tools, MCP_TOOLS)
@@ -243,6 +261,7 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
         'lark_bridge_report_progress',
         'lark_bridge_complete',
         'lark_bridge_fail',
+        'lark_bridge_group_targets',
         'lark_bridge_notify',
         'lark_bridge_open_thread',
         'lark_bridge_item_card',

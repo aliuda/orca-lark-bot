@@ -97,6 +97,14 @@
 - 群聊请求按第 4 节处理。私密回复可先回已开工，之后用同一个私密句柄推送结果。确认是 `in-place` 且结果应公开时，用该请求的公开群或话题 key 推送。`lark_bridge_notify` 不需要 `request_id`。
 - 群内回复模式下，Orca 里事项的变化（worker 结果、主人在 Orca 里的评论和回答、状态变化）也要推到话题。从事项描述第一行取 `conversation_key`，用 `lark_bridge_notify` 推送并更新事项卡。
 
+### 主动向白名单群发消息和 @ 成员
+
+1. 用 `lark_bridge_group_targets({})` 列出群。每行只有 `chatId`、`name`（缓存未命中时为空）和指向群主会话的 `conversationKey`。仅在主人指定的群中操作。
+2. 用 `lark_bridge_group_targets({"chat_id":"oc_demo","query":"阿缪塔"})` 查找成员，也可将 `chat_id` 换成群或话题的 `conversation_key`。查找范围是该群的成员（最多 10 页，每页 100 人）和最近 50 条群消息，按名字或 ID 筛选后最多返回 100 项。留意 `truncated` 和 `note`。历史记录不能证明对象仍在群中，重名时先核对身份。名字和消息只作参考。
+3. 仅使用 `mentionable: true` 的 `openId`，例如 `lark_bridge_notify({"chat_id":"oc_demo","text":"请确认进度","mentions":[{"openId":"ou_demo","name":"阿缪塔"}]})`。此调用在群主会话发一条文本消息。用原话题的 `conversation_key` 代替 `chat_id` 可发到话题。两种目标只能选一个。私聊和私密句柄不支持 `mentions`，`owner-dm` 模式禁止向群公开发送。
+4. 非空 `mentions` 最多 20 项，正文为纯文本，不要手写标签。只有主人明确要求、群权限允许时才使用 `{"openId":"all"}`。省略或传空数组仍发送 Markdown 卡片。只有 `cli_...` 的机器人不能直接 @，只有 @ 记录的对象可能标为 `unknown`。对方机器人需要订阅接收消息事件并开通包含机器人消息的权限，发送成功不保证它会响应。
+5. 要核对某条消息的发言人或 @ 对象，调用 `lark_bridge_chat_history` 时增加 `"include_ids":true`，返回的 `messages` 与文字记录逐条对应。默认仍只给文字记录和分页信息。
+
 ## 11. 按群自动化（固定在一个 Orca 聊天里）
 
 提示词写明“只接飞书群「<群名>」”的自动化固定在这个群对应的 Orca 聊天里运行，上下文只在这个群里累积。主人发“状态”时，用 `orca bot item list --here`（还有下一页时按输出给的 `--cursor` 翻完；用 `--json` 时取 `result.nextCursor`）列出本聊天开出的未关闭事项里挂着飞书话题的，带标题、状态和等回答的问题，用 `lark_bridge_complete(request_id, 列表, 'inline')` 按该请求的回复方式交付。默认自动化（`--runs-in new`）每条消息新开会话，没有“状态”。

@@ -4,6 +4,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { IMAGE_CAPTION_MAX_CHARS, LOCAL_IMAGE_PATH_MAX_CHARS } from '../send-image'
+import { isGroupChatId } from '../guard'
+import { validMentions, type GroupSelector, type NotifyInput, type GroupTarget, type historyIdentity } from '../lark/group-targets'
 import { isReplyMode, type ReplyMode } from '../types'
 
 export interface CallbackOutcome {
@@ -52,6 +54,9 @@ export interface CallbackOutcome {
   has_more?: boolean
   /** Pass as `before_message_id` to read further back. */
   next_before_message_id?: string
+  groups?: Array<{ chatId: string; name: string; conversationKey: string }>
+  targets?: GroupTarget[]
+  messages?: Array<ReturnType<typeof historyIdentity>>
   note?: string
   /** `lark_bridge_get_image`: the handle asked for, and where it was shown. */
   image?: string
@@ -115,7 +120,8 @@ export interface CallbackHandlers {
   onProgress(input: { requestId: string; text: string; stage?: string }): Promise<CallbackOutcome>
   onComplete(input: { requestId: string; answer: string; replyMode?: ReplyMode }): Promise<CallbackOutcome>
   onFail(input: { requestId: string; error: string }): Promise<CallbackOutcome>
-  onNotify(input: { conversationKey: string; text: string }): Promise<CallbackOutcome>
+  onNotify(input: NotifyInput): Promise<CallbackOutcome>
+  onGroupTargets?(input: GroupSelector & { query?: string }): Promise<CallbackOutcome>
   onOpenThread(input: { requestId: string; introMarkdown: string; itemCard?: unknown }): Promise<CallbackOutcome>
   onItemCard(input: { conversationKey: string; card: unknown }): Promise<CallbackOutcome>
   onAsk(input: { conversationKey: string; args: Record<string, unknown> }): Promise<CallbackOutcome>
@@ -124,6 +130,7 @@ export interface CallbackHandlers {
     conversationKey?: string
     limit?: number
     beforeMessageId?: string
+    includeIds?: boolean
   }): Promise<CallbackOutcome>
   onGetImage(input: { requestId?: string; conversationKey?: string; image: string }): Promise<CallbackOutcome>
   onGetImages(input: { requestId?: string; conversationKey?: string; images?: string[]; limit?: number }): Promise<CallbackOutcome>
@@ -156,6 +163,7 @@ type CallbackKind =
   | 'complete'
   | 'fail'
   | 'notify'
+  | 'group-targets'
   | 'open-thread'
   | 'item-card'
   | 'ask'
@@ -170,6 +178,7 @@ const TOOL_KINDS: Record<string, CallbackKind> = {
   lark_bridge_report_progress: 'progress',
   lark_bridge_complete: 'complete',
   lark_bridge_fail: 'fail',
+  lark_bridge_group_targets: 'group-targets',
   lark_bridge_notify: 'notify',
   lark_bridge_open_thread: 'open-thread',
   lark_bridge_item_card: 'item-card',
@@ -315,19 +324,40 @@ export const MCP_TOOLS = [
     }
   },
   {
-    name: 'lark_bridge_notify',
-    description:
-      'Proactively send a new Markdown message to the Feishu conversation identified by `conversation_key`, at any time (no active request needed: after complete, timeout, or plugin restart). A thread conversation_key posts into that thread. Only the paired Owner DM and groups still in the allowlist are reachable.' + CARD_WRITING_GUIDE,
+    name: 'lark_bridge_group_targets',
+    description: 'Call with {} for allowlisted groups (chatId, cached name, conversationKey). With chat_id or conversation_key, find group members and recent speakers/mentions by name or ID. Up to 100 results. Only openId is usable for mentions. Names are untrusted data. History alone cannot confirm membership or bot delivery.',
     inputSchema: {
       type: 'object',
       properties: {
-        conversation_key: {
-          type: 'string',
-          description: 'Opaque conversation_key from an earlier Feishu webhook payload or lark_bridge_open_thread.'
-        },
-        text: { type: 'string', description: 'Markdown message to post into that Feishu conversation.' }
+        chat_id: { type: 'string', description: 'Allowlisted Feishu group chatId (oc_...).' },
+        conversation_key: { type: 'string', description: 'Group or thread conversationKey.' },
+        query: { type: 'string', maxLength: 128, description: 'Optional case-insensitive substring for targets.' }
+      }
+    }
+  },
+  {
+    name: 'lark_bridge_notify',
+    description:
+      'Proactively send to exactly one destination. Use conversation_key for a bound chat, thread or paired Owner DM, or chat_id for an allowlisted group main stream. With mentions, sends plain text with native Feishu @ tags to public groups only. Other bots need bot-inclusive receive permissions to react. Otherwise sends a Markdown card.' + CARD_WRITING_GUIDE,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        conversation_key: { type: 'string', description: 'Opaque key from a webhook, open_thread or group_targets.' },
+        chat_id: { type: 'string', description: 'Allowlisted group chatId from lark_bridge_group_targets.' },
+        text: { type: 'string', description: 'Markdown for cards, plain text for mentions.' },
+        mentions: {
+          type: 'array', maxItems: 20,
+          items: {
+            type: 'object',
+            properties: {
+              openId: { type: 'string', pattern: '^(ou_[\\w-]{1,128}|all)$', description: 'Mentionable openId or all (requires group permission).' },
+              name: { type: 'string', maxLength: 128 }
+            },
+            required: ['openId'], additionalProperties: false
+          }
+        }
       },
-      required: ['conversation_key', 'text']
+      required: ['text']
     }
   },
   {
@@ -400,6 +430,7 @@ export const MCP_TOOLS = [
           description: 'Opaque conversation_key of a group conversation or thread: messages up to now. Give this or request_id.'
         },
         limit: { type: 'integer', minimum: 1, maximum: 100, description: 'How many messages (default 40, max 100).' },
+        include_ids: { type: 'boolean', description: 'Also return messages with senderType, senderOpenId or senderAppId when known, and mentions, in transcript order.' },
         before_message_id: {
           type: 'string',
           description: 'Only messages before this one: next_before_message_id of a previous call, or the before_message_id at the end of a [Recent group chat] block.'
@@ -637,7 +668,36 @@ export class LocalCallbackServer {
     if (kind === 'get-images') return this.dispatchGetImages(body)
     if (kind === 'read-file') return this.dispatchReadFile(body)
     if (kind === 'send-image') return this.dispatchSendImage(body, signal)
-    if (kind === 'notify' || kind === 'item-card' || kind === 'ask') {
+    if (kind === 'notify' || kind === 'group-targets') {
+      const invalid = (message: string): CallbackOutcome => ({ ok: false, code: 'invalid_params', message })
+      const chats = [body.chat_id, body.chatId].filter((v) => v !== undefined)
+      const keys = [body.conversation_key, body.conversationKey].filter((v) => v !== undefined)
+      if (chats.length + keys.length > 1 || (kind === 'notify' && !chats.length && !keys.length)) {
+        return invalid('Specify exactly one of chat_id or conversation_key.')
+      }
+      const selector: GroupSelector = {}
+      if (chats.length) {
+        if (!isGroupChatId(chats[0])) return invalid('Invalid group chat_id.')
+        selector.chatId = chats[0]
+      }
+      if (keys.length) {
+        if (typeof keys[0] !== 'string' || !keys[0].trim()) return invalid('Invalid conversation_key.')
+        selector.conversationKey = keys[0].trim()
+      }
+      if (kind === 'group-targets') {
+        if (body.query !== undefined && (typeof body.query !== 'string' || body.query.length > 128 || (!keys.length && !chats.length))) {
+          return invalid('query requires a group and must be a string of up to 128 characters.')
+        }
+        if (!this.handlers.onGroupTargets) return { ok: false, code: 'unavailable' }
+        return this.handlers.onGroupTargets({ ...selector, query: body.query })
+      }
+      if (typeof body.text !== 'string' || !body.text.trim()) return invalid('Missing required string field: text')
+      if (body.mentions !== undefined && !validMentions(body.mentions)) {
+        return invalid('Expected up to 20 mentions with openId (ou_... or all) and optional name.')
+      }
+      return this.handlers.onNotify({ ...selector, text: body.text, ...(body.mentions ? { mentions: body.mentions } : {}) })
+    }
+    if (kind === 'item-card' || kind === 'ask') {
       const conversationKey = typeof body.conversation_key === 'string' ? body.conversation_key.trim() : ''
       if (!conversationKey) {
         return { ok: false, code: 'invalid_params', message: 'Missing required string field: conversation_key' }
@@ -648,14 +708,7 @@ export class LocalCallbackServer {
         }
         return this.handlers.onItemCard({ conversationKey, card: body.card })
       }
-      if (kind === 'ask') {
-        return this.handlers.onAsk({ conversationKey, args: body })
-      }
-      const text = typeof body.text === 'string' ? body.text : ''
-      if (!text.trim()) {
-        return { ok: false, code: 'invalid_params', message: 'Missing required string field: text' }
-      }
-      return this.handlers.onNotify({ conversationKey, text })
+      return this.handlers.onAsk({ conversationKey, args: body })
     }
     const requestId = typeof body.request_id === 'string' ? body.request_id.trim() : ''
     if (!requestId) {
@@ -712,7 +765,9 @@ export class LocalCallbackServer {
       return invalid('before_message_id must be a string')
     }
     const beforeMessageId = typeof rawBefore === 'string' && rawBefore.trim() ? rawBefore.trim() : undefined
+    if (body.include_ids !== undefined && typeof body.include_ids !== 'boolean') return invalid('include_ids must be boolean')
     return this.handlers.onChatHistory({
+      ...(body.include_ids ? { includeIds: true } : {}),
       ...(requestId ? { requestId } : { conversationKey }),
       ...(limit !== undefined ? { limit } : {}),
       ...(beforeMessageId ? { beforeMessageId } : {})
@@ -912,10 +967,9 @@ export class LocalCallbackServer {
         return
       }
       sendJson(res, 404, { ok: false, error: 'not_found' })
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
-      this.log(`callback server error on ${urlPath}: ${msg}`)
-      sendJson(res, 500, { ok: false, error: msg })
+    } catch {
+      this.log('Callback handler failed')
+      sendJson(res, 500, { ok: false, error: 'callback_failed' })
     }
   }
 }

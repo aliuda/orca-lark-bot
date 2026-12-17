@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import { LocalCallbackServer, type CallbackHandlers } from './bot/callback-server'
 import type { BotDispatchOptions, BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
+import { parseRawMessageItems } from './lark/message-content'
 import { FeishuDirectTransport } from './lark/feishu-transport'
 import {
   classifyHistoryError,
@@ -495,6 +496,188 @@ test('lark_bridge_chat_history: same guard as notify (allowlist, Owner, DMs, unk
   assert.equal((await ctx.engine.handleBotChatHistory({ requestId })).code, 'forbidden')
 })
 
+test('group discovery lists safe main-stream addresses and merges paged users, mentions and bot senders', async () => {
+  const webhook = 'https://orca.local/webhook/private-route'
+  const { engine, transport } = await setup({ settings: { allowedChatIds: 'oc_grp = ' + webhook } })
+  const groups = await engine.handleBotGroupTargets({})
+  const key = groups.groups![0].conversationKey
+  assert.match(key, /^group_/)
+  assert.deepEqual(groups.groups, [{ chatId: 'oc_grp', name: '', conversationKey: key }])
+  assert.equal(transport.listChatMembersCalls.length, 0)
+  const app = 'cli_1234567890abcdef'
+  transport.memberPageSize = 1
+  transport.chatHistory.set('chat:oc_grp', parseRawMessageItems([
+    { message_id: 'om_a', create_time: '10', sender: { id: app, sender_type: 'app' } },
+    { message_id: 'om_b', create_time: '20', sender: { id: 'ou_zhang', sender_type: 'user' }, mentions: [
+      { id: 'ou_amy', name: '阿缪塔' }, { id: { open_id: 'ou_unknown' }, name: '助手' }, { id: 'ou_li', name: 'alias' }
+    ] },
+    { message_id: 'om_c', create_time: '30', sender: { id: 'cli_amy', sender_type: 'app', open_bot_id: 'ou_amy' } },
+    { message_id: 'om_d', create_time: '40', sender: { id: 'cli_amy', sender_type: 'app' } },
+    { message_id: 'om_e', create_time: '50', chat_id: 'oc_other', sender: { id: 'ou_excluded', sender_type: 'user' } },
+    { message_id: 'om_f', create_time: '60', deleted: true, sender: { id: 'ou_excluded', sender_type: 'user' } }
+  ]))
+  const data = await engine.handleBotGroupTargets({ conversationKey: key })
+  assert.equal(transport.listChatMembersCalls.length, 3)
+  assert.equal(transport.listMessagesCalls[0].pageSize, 50)
+  assert.equal(data.targets!.length, 6)
+  assert.equal(data.targets!.find((t) => t.openId === 'ou_li')?.name, '李四')
+  assert.equal(data.targets!.find((t) => t.openId === 'ou_unknown')?.kind, 'unknown')
+  const appOnly = data.targets!.find((t) => t.appId === app)!
+  assert.equal(appOnly.kind, 'bot')
+  assert.equal(appOnly.mentionable, false)
+  assert.equal(appOnly.openId, undefined)
+  const byName = await engine.handleBotGroupTargets({ chatId: 'oc_grp', query: '阿缪' })
+  assert.deepEqual(byName.targets, [{ kind: 'bot', appId: 'cli_amy', openId: 'ou_amy', name: '阿缪塔', mentionable: true }])
+  const history = await engine.handleBotChatHistory({ conversationKey: key, includeIds: true })
+  assert.equal(history.messages!.length, history.count)
+  assert.deepEqual(history.messages!.map((m) => m.messageId), ['om_a', 'om_b', 'om_c', 'om_d'])
+  assert.equal(history.messages![0].senderAppId, app)
+  assert.equal(history.messages![1].senderOpenId, 'ou_zhang')
+  assert.equal(history.messages![1].mentions[0].openId, 'ou_amy')
+  assert.equal(history.messages![2].senderType, 'app')
+  assert.equal(JSON.stringify([history, data, groups]).includes(webhook), false)
+})
+
+test('discovery bounds pages and output, filters before clipping and degrades when either source fails', async () => {
+  const { engine, transport } = await setup()
+  const chatId = 'oc_grp'
+  transport.chatMembers.set(chatId, Array.from({ length: 1100 }, (_, n) => ({ openId: 'ou_' + n, name: 'Person' + n })))
+  const denied = Object.assign(new Error('Bearer should-never-be-returned'), { feishuCode: 230027 })
+  transport.chatHistory.set('chat:oc_grp', denied)
+  const page = await engine.handleBotGroupTargets({ chatId })
+  assert.equal(transport.listChatMembersCalls.length, 10)
+  assert.equal(page.targets!.length, 100)
+  assert.equal(page.truncated, true)
+  assert.match(page.note!, /history unavailable/)
+  const filtered = await engine.handleBotGroupTargets({ chatId, query: 'PERSON999' })
+  assert.equal(filtered.targets![0].openId, 'ou_999')
+  transport.chatMembers.set(chatId, denied)
+  const failure = await engine.handleBotGroupTargets({ chatId })
+  assert.equal(failure.code, 'lookup_failed')
+  assert.equal(JSON.stringify([failure, page]).includes('should-never-be-returned'), false)
+  transport.chatHistory.set('chat:oc_grp', [item('om_a', 1, '', 'ou_other', { senderType: 'app' })])
+  const partial = await engine.handleBotGroupTargets({ chatId })
+  assert.equal(partial.targets![0].kind, 'bot')
+  assert.match(partial.note!, /Member lookup/)
+})
+
+test('group tools and notify records never copy configured credentials or raw transport errors', async () => {
+  const chatId = 'oc_grp'
+  const webhook = 'https://orca.local/webhook/route-private'
+  const { worker, engine, transport } = await setup({ settings: { allowedChatIds: chatId + ' = ' + webhook } })
+  const secret = 'private-test-value'
+  await worker.request('bridge.saveSecret', { appSecret: secret })
+  const text = [secret, webhook, 'Bearer test-credential'].join(' ')
+  transport.chatMembers.set(chatId, [{ openId: 'ou_a', name: text }])
+  transport.chatHistory.set('chat:oc_grp', [item('om_s', 1, text, 'ou_a', {
+    mentions: [{ key: '@_user_1', openId: 'ou_b', name: text }]
+  })])
+  const key = (await engine.handleBotGroupTargets({})).groups![0].conversationKey
+  const targets = await engine.handleBotGroupTargets({ chatId })
+  const history = await engine.handleBotChatHistory({ conversationKey: key, includeIds: true })
+  assert.equal(targets.ok && history.ok, true)
+  transport.sendMessage = async () => { throw new Error(text) }
+  const failed = await engine.handleBotNotify({ chatId, text, mentions: [{ openId: 'ou_a' }] })
+  assert.equal(failed.code, 'delivery_failed')
+  const output = JSON.stringify([targets, history, failed, engine.getSnapshot(), worker.logs])
+  for (const value of [secret, webhook, 'test-credential']) assert.equal(output.includes(value), false)
+})
+
+test('new group paths refuse unknown groups, revoked keys, private mode writes and unpaired calls', async () => {
+  const { engine, transport, worker } = await setup()
+  const chatId = 'oc_grp'
+  const conversationKey = (await engine.handleBotGroupTargets({})).groups![0].conversationKey
+  const text = 'refused'
+  const mentions = [{ openId: 'ou_other' }]
+  assert.equal((await engine.handleBotGroupTargets({ chatId: 'oc_other' })).code, 'forbidden')
+  assert.equal((await engine.handleBotNotify({ chatId: 'oc_other', text, mentions })).code, 'forbidden')
+  assert.equal((await engine.handleBotNotify({ chatId, conversationKey, text })).code, 'invalid_params')
+  await worker.request('bridge.updateSettings', { groupReplyMode: 'owner-dm' })
+  assert.equal((await engine.handleBotNotify({ chatId, text, mentions })).code, 'forbidden')
+  await worker.request('bridge.updateSettings', { allowedChatIds: 'oc_other', groupReplyMode: 'in-place' })
+  assert.equal((await engine.handleBotGroupTargets({ conversationKey })).ok, false)
+  assert.equal((await engine.handleBotNotify({ conversationKey, text })).ok, false)
+  await worker.request('bridge.revokePairing')
+  assert.equal((await engine.handleBotGroupTargets({})).code, 'forbidden')
+  assert.equal((await engine.handleBotGroupTargets({ chatId: 'oc_other' })).code, 'forbidden')
+  assert.equal((await engine.handleBotNotify({ chatId: 'oc_other', text })).code, 'forbidden')
+  assert.equal(transport.listChatMembersCalls.length + transport.listMessagesCalls.length, 0)
+  assert.equal(transport.rawMessages.length + transport.sentCards.length, 0)
+})
+
+test('notify sends native text only for validated group mentions and preserves thread boundaries', async () => {
+  const { engine, transport, dispatched } = await setup()
+  const chatId = 'oc_grp'
+  const mentions = [{ openId: 'ou_some-1', name: 'A\u0000</at><at user_id="all">&' }, { openId: 'all' }]
+  const text = 'Check <at user_id="all"></at>'
+  assert.equal((await engine.handleBotNotify({ chatId, mentions: [{ openId: 'ou_a"' }], text })).code, 'invalid_params')
+  assert.equal((await engine.handleBotNotify({ chatId, mentions, text })).ok, true)
+  const sent = transport.rawMessages[0]
+  assert.deepEqual(sent.target, { receiveIdType: 'chat_id', receiveId: chatId })
+  assert.equal(sent.msgType, 'text')
+  assert.deepEqual(JSON.parse(sent.content), {
+    text: '<at user_id="ou_some-1">A&lt;/at&gt;&lt;at user_id="all"&gt;&amp;</at> <at user_id="all"></at> Check &lt;at user_id="all"&gt;&lt;/at&gt;'
+  })
+  const group = (await engine.handleBotGroupTargets({})).groups![0]
+  assert.equal((await engine.handleBotNotify({ conversationKey: group.conversationKey, text: '**card**' })).ok, true)
+  assert.equal(transport.cardSends[0].chatId, chatId)
+  assert.equal(transport.cardSends[0].card.schema, '2.0')
+  await transport.simulateIncoming(at('start', { messageId: 'om_start' }))
+  const opened = await engine.handleBotOpenThread({ requestId: dispatched[0].payload.request_id, introMarkdown: 'thread' })
+  const conversationKey = opened.conversation_key!
+  assert.equal((await engine.handleBotNotify({ conversationKey, mentions, text })).ok, true)
+  const reply = transport.rawMessages[1]
+  assert.equal(reply.replyInThread, true)
+  assert.equal(reply.strictThread, true)
+  transport.failThreadReplyForMessageIds.add(reply.targetMessageId!)
+  assert.equal((await engine.handleBotNotify({ conversationKey, mentions, text })).code, 'delivery_failed')
+  assert.equal(transport.rawMessages.length, 2)
+})
+
+test('private reply handles cannot send group mentions and lose read access when their group is removed', async () => {
+  const { engine, transport, worker, dispatched } = await setup({ settings: { groupReplyMode: 'owner-dm' } })
+  await transport.simulateIncoming(at('private', { messageId: 'om_private' }))
+  const conversationKey = dispatched[0].payload.conversation_key
+  assert.equal((await engine.handleBotGroupTargets({ conversationKey })).ok, true)
+  await worker.request('bridge.updateSettings', { groupReplyMode: 'in-place' })
+  const mentions = [{ openId: 'ou_li' }]
+  assert.equal((await engine.handleBotNotify({ conversationKey, text: 'private', mentions })).code, 'invalid_params')
+  await worker.request('bridge.updateSettings', { allowedChatIds: '' })
+  const reads = transport.listChatMembersCalls.length
+  assert.equal((await engine.handleBotGroupTargets({ conversationKey })).code, 'forbidden')
+  assert.equal(transport.listChatMembersCalls.length, reads)
+  await transport.simulateIncoming(msg({ messageId: 'om_dm', chatType: 'p2p', chatId: 'oc_owner_dm', text: 'dm' }))
+  const dm = dispatched.at(-1)!.payload.conversation_key
+  assert.equal((await engine.handleBotGroupTargets({ conversationKey: dm })).code, 'invalid_params')
+  assert.equal((await engine.handleBotNotify({ conversationKey: dm, text: 'dm', mentions })).code, 'invalid_params')
+  assert.equal(transport.rawMessages.length, 0)
+})
+
+test('revoking the allowlist stops member pagination and any notify fallback', async () => {
+  const { engine, worker, transport, dispatched } = await setup()
+  const chatId = 'oc_grp'
+  const revoke = async () => { await worker.request('bridge.updateSettings', { allowedChatIds: 'oc_other' }) }
+  const list = transport.listChatMembers.bind(transport)
+  transport.memberPageSize = 1
+  transport.listChatMembers = async (params) => {
+    const page = await list(params)
+    await revoke()
+    return page
+  }
+  assert.equal((await engine.handleBotGroupTargets({ chatId })).code, 'forbidden')
+  assert.equal(transport.listChatMembersCalls.length, 1)
+  transport.listChatMembers = list
+  await worker.request('bridge.updateSettings', { allowedChatIds: chatId })
+  await transport.simulateIncoming(at('hello', { messageId: 'om_start' }))
+  transport.failReplyForMessageIds.add('om_start')
+  transport.onReplyMessage = revoke
+  const result = await engine.handleBotNotify({
+    conversationKey: dispatched[0].payload.conversation_key, text: 'no', mentions: [{ openId: 'ou_li' }]
+  })
+  assert.equal(result.code, 'forbidden')
+  assert.equal(transport.rawMessages.length, 0)
+})
+
 test('the callback route validates lark_bridge_chat_history input and lists the tool', async () => {
   const seen: unknown[] = []
   const ok = async () => ({ ok: true })
@@ -532,7 +715,8 @@ test('the callback route validates lark_bridge_chat_history input and lists the 
       { request_id: 'r', limit: 101 },
       { request_id: 'r', limit: 2.5 },
       { request_id: 'r', limit: 0 },
-      { request_id: 'r', before_message_id: 7 }
+      { request_id: 'r', before_message_id: 7 },
+      { request_id: 'r', include_ids: 'yes' }
     ]) {
       const res = await post('/callback/chat-history', bad)
       assert.equal(res.status, 400, JSON.stringify(bad))
@@ -550,10 +734,10 @@ test('the callback route validates lark_bridge_chat_history input and lists the 
       jsonrpc: '2.0',
       id: 2,
       method: 'tools/call',
-      params: { name: 'lark_bridge_chat_history', arguments: { conversation_key: 'k2', limit: 5 } }
+      params: { name: 'lark_bridge_chat_history', arguments: { conversation_key: 'k2', limit: 5, include_ids: true } }
     })
     assert.equal((called.body.result as { isError: boolean }).isError, false)
-    assert.deepEqual(seen.at(-1), { conversationKey: 'k2', limit: 5 })
+    assert.deepEqual(seen.at(-1), { conversationKey: 'k2', limit: 5, includeIds: true })
   } finally {
     await server.stop()
   }

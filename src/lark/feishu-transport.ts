@@ -625,7 +625,7 @@ export class FeishuDirectTransport implements LarkTransport {
 
   private async sendReplyInternal(params: {
     messageId: string
-    msgType: 'interactive' | 'text' | LarkRawMessageType
+    msgType: 'interactive' | LarkRawMessageType
     content: string
     replyInThread: boolean
     uuid?: string
