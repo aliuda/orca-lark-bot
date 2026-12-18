@@ -167,8 +167,12 @@ declare module 'orca' {
      * `chatId` must be an `oc_...` group in `allowedChatIds` and not the Owner DM; `openIds` an array
      * of at most 500 `ou_...` open_ids (trimmed, deduplicated, sorted); anything else is refused with
      * `invalid_params` and nothing is written. A non-empty list replaces the group's members AND
-     * removes the group from `groupMemberChatIds` in the same write (narrowing never leaves
-     * whole-group access on); `[]` clears both. Requests in flight from members no longer covered are
+     * removes the group from `groupMemberChatIds` (narrowing never leaves whole-group access on);
+     * `[]` clears both. These are two single-key settings writes, not one host transaction, ordered
+     * to fail closed: `groupMemberChatIds` is cleared first, then `groupMemberAllowlist` is written,
+     * so no intermediate state is wider than before or after. If the second write fails, the call
+     * rejects, and live state is resynced from what persisted (and revoked accordingly) first.
+     * Requests in flight from members no longer covered are
      * revoked for good. Hot-applied without reconnecting Feishu; returns the new snapshot (member
      * open_ids masked there, like every open_id the panel receives).
      */

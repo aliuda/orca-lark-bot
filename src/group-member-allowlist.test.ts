@@ -25,8 +25,9 @@ import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } 
 const NOW = 1_795_666_800_000
 const BOT = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'Rotta' }]
 const OWNER: OwnerPairingState = { ownerOpenId: 'ou_owner', ownerDmChatId: 'oc_owner_dm', pairedAt: NOW - 1000 }
-const ALICE = 'ou_alice_member'
-const BOB = 'ou_bob_member'
+// Distinct last 4 characters: the masked snapshot form (`ou_…1111`) still tells them apart.
+const ALICE = 'ou_alice_1111'
+const BOB = 'ou_bob_2222'
 
 function msg(overrides: Partial<LarkIncomingMessage> = {}): LarkIncomingMessage {
   return {
@@ -243,7 +244,7 @@ test('guard: whole-group groupMemberChatIds behaves exactly as before; per-membe
     assert.equal(evaluateIncomingMessage(memberAt('x', { senderOpenId: senderOpenId as string }), ctx).action, 'ignore')
   }
   // Malformed runtime shapes never throw or admit anyone.
-  assert.equal(groupMemberOptedIn('oc_grp', ALICE, { groupMemberAllowlist: { oc_grp: 'ou_alice_member' as unknown as string[] } }), false)
+  assert.equal(groupMemberOptedIn('oc_grp', ALICE, { groupMemberAllowlist: { oc_grp: ALICE as unknown as string[] } }), false)
   assert.equal(groupMemberOptedIn('toString', ALICE, { groupMemberAllowlist: {} }), false)
 })
 
@@ -344,18 +345,30 @@ test('e2e: narrowing whole-group -> [Alice] is atomic and revokes only Bob in fl
   const ctx = await setup()
   const { worker, host, transport, dispatched, engine, advance } = ctx
   await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
-  await transport.simulateIncoming(memberAt('Alice 的问题', { messageId: 'om_alice' }))
-  await transport.simulateIncoming(memberAt('Bob 的问题', { messageId: 'om_bob', senderOpenId: BOB }))
+  // Threaded requests: the first progress frame posts a progress card, the next one within the
+  // throttle window is queued as a PATCH of that card.
+  await transport.simulateIncoming(memberAt('Alice 的问题', { messageId: 'om_alice', threadId: 'omt_alice' }))
+  await transport.simulateIncoming(memberAt('Bob 的问题', { messageId: 'om_bob', senderOpenId: BOB, threadId: 'omt_bob' }))
   const [alice, bob] = dispatched
   assert.equal(bob.payload.sender_role, 'group_member')
-  // Bob has a queued (coalesced) progress frame pending when access narrows.
-  assert.equal((await engine.handleBotProgress({ requestId: bob.payload.request_id, text: '第一帧' })).ok, true)
-  assert.equal((await engine.handleBotProgress({ requestId: bob.payload.request_id, text: '第二帧（排队）' })).ok, true)
-  const patches = transport.cardPatches.length
+  const progressCard = async (requestId: string, label: string) => {
+    const replies = transport.cardReplies.length
+    assert.equal((await engine.handleBotProgress({ requestId, text: `${label} 第一帧` })).ok, true)
+    assert.equal(transport.cardReplies.length, replies + 1, `${label}: a progress card was posted`)
+    const card = transport.cardReplies.at(-1)!.replyMessageId
+    const patches = transport.cardPatches.length
+    assert.equal((await engine.handleBotProgress({ requestId, text: `${label} 第二帧（排队）` })).ok, true)
+    assert.equal(transport.cardPatches.length, patches, `${label}: the second frame is queued, not sent yet`)
+    return card
+  }
+  const aliceCard = await progressCard(alice.payload.request_id, 'Alice')
+  const bobCard = await progressCard(bob.payload.request_id, 'Bob')
+  assert.notEqual(aliceCard, bobCard)
 
   const snap = await worker.request('bridge.setGroupMemberAllowlist', { chatId: 'oc_grp', openIds: [ALICE] })
-  assert.deepEqual(snap.groupMemberChatIds, [], 'whole-group access removed in the same write')
+  assert.deepEqual(snap.groupMemberChatIds, [], 'whole-group access removed')
   assert.deepEqual(snap.groupMemberAllowlist, { oc_grp: [maskFeishuId(ALICE)] })
+  assert.notDeepEqual(snap.groupMemberAllowlist, { oc_grp: [maskFeishuId(BOB)] }, 'masked ids still distinguish members')
   assert.equal(host.data().settings.groupMemberChatIds, '')
   assert.equal(host.data().settings.groupMemberAllowlist, `oc_grp = ${ALICE}`)
   assert.equal(host.data().settings.allowedChatIds, 'oc_grp\noc_other')
@@ -363,7 +376,9 @@ test('e2e: narrowing whole-group -> [Alice] is atomic and revokes only Bob in fl
 
   advance(5000)
   await new Promise((resolve) => setTimeout(resolve, 2200))
-  assert.equal(transport.cardPatches.length, patches, "Bob's queued progress frame is dropped")
+  const patched = transport.cardPatches.map((p) => p.messageId)
+  assert.ok(patched.includes(aliceCard), "control: Alice's queued PATCH is flushed")
+  assert.equal(patched.includes(bobCard), false, "Bob's queued PATCH is blocked")
   await assertRevoked(ctx, bob)
 
   // Alice keeps working.
@@ -372,7 +387,14 @@ test('e2e: narrowing whole-group -> [Alice] is atomic and revokes only Bob in fl
   assert.equal((await engine.handleBotProgress({ requestId: alice.payload.request_id, text: '查看中' })).ok, true)
   const done = await engine.handleBotComplete({ requestId: alice.payload.request_id, answer: '给 Alice 的答复' })
   assert.equal(done.ok, true, done.message)
-  assert.equal(done.reply_mode, 'inline')
+  // Answered inside Alice's own thread; no thread is bound and no conversation_key comes back.
+  assert.equal(done.reply_mode, 'thread')
+  assert.equal(done.conversation_key, undefined)
+  assert.ok(
+    JSON.stringify(transport.cardPatches.filter((p) => p.messageId === aliceCard)).includes('给 Alice 的答复'),
+    "the answer lands on Alice's own progress card"
+  )
+  assert.equal(JSON.stringify(transport.cardPatches.filter((p) => p.messageId === bobCard)).includes('Bob'), false)
   // New messages: Alice in, Bob silent.
   await transport.simulateIncoming(memberAt('Alice 再问', { messageId: 'om_alice2' }))
   await transport.simulateIncoming(memberAt('Bob 再问', { messageId: 'om_bob2', senderOpenId: BOB }))
@@ -391,6 +413,64 @@ test('e2e: narrowing whole-group -> [Alice] is atomic and revokes only Bob in fl
   assert.equal((await restarted.engine.handleBotChatHistory({ requestId: bob.payload.request_id })).code, 'forbidden')
   assert.equal(writes(restarted.transport), 0, 'nothing replayed after restart')
   assert.equal(bob.options!.canAttempt!(), false)
+})
+
+test('failure: a failed groupMemberAllowlist write while narrowing leaves disk and live state closed, also after restart', async () => {
+  const ctx = await setup()
+  const { worker, host, transport, dispatched, controller } = ctx
+  await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
+  await transport.simulateIncoming(memberAt('Alice 的问题', { messageId: 'om_alice' }))
+  await transport.simulateIncoming(memberAt('Bob 的问题', { messageId: 'om_bob', senderOpenId: BOB }))
+  const [alice, bob] = dispatched
+
+  // The host rejects the second single-key write (after `groupMemberChatIds` was already cleared).
+  const handle = controller as unknown as { orca: OrcaWorkerApi }
+  const { orca } = handle
+  let failures = 0
+  const settings = Object.create(orca.settings, {
+    set: {
+      value: async (key: string, value: unknown) => {
+        if (key === 'groupMemberAllowlist') {
+          failures++
+          throw new Error('settings write failed')
+        }
+        return (orca.settings.set as (k: string, v: unknown) => Promise<void>)(key, value)
+      }
+    }
+  })
+  handle.orca = Object.create(orca, { settings: { value: settings } })
+  await assert.rejects(
+    worker.request('bridge.setGroupMemberAllowlist', { chatId: 'oc_grp', openIds: [ALICE] }),
+    /settings write failed/
+  )
+  handle.orca = orca
+  assert.equal(failures, 1)
+
+  // Disk: whole-group cleared, the allowlist never landed.
+  assert.equal(host.data().settings.groupMemberChatIds, '')
+  assert.equal(host.data().settings.groupMemberAllowlist ?? '', '')
+  // Live: resynced from disk, so nobody is admitted and both in-flight requests are revoked.
+  const snap = await worker.request('bridge.getSnapshot')
+  assert.deepEqual(snap.groupMemberChatIds, [])
+  assert.deepEqual(snap.groupMemberAllowlist, {})
+  await assertRevoked(ctx, bob)
+  await assertRevoked(ctx, alice)
+  await transport.simulateIncoming(memberAt('Bob 再问', { messageId: 'om_bob2', senderOpenId: BOB }))
+  await transport.simulateIncoming(memberAt('Alice 再问', { messageId: 'om_alice2' }))
+  assert.equal(dispatched.length, 2, 'no new member request is accepted')
+
+  // Restart: still closed.
+  await worker.deactivate()
+  const restarted = await setup({ host })
+  const after = await restarted.worker.request('bridge.getSnapshot')
+  assert.deepEqual(after.groupMemberChatIds, [])
+  assert.deepEqual(after.groupMemberAllowlist, {})
+  assert.deepEqual(await restarted.engine.flushPendingDeliveries(), [])
+  assert.notEqual((await restarted.engine.handleBotComplete({ requestId: bob.payload.request_id, answer: '迟到' })).ok, true)
+  assert.equal((await restarted.engine.handleBotChatHistory({ requestId: bob.payload.request_id })).code, 'forbidden')
+  await restarted.transport.simulateIncoming(memberAt('Bob 重启后', { messageId: 'om_bob3', senderOpenId: BOB }))
+  assert.equal(restarted.dispatched.length, 0)
+  assert.equal(writes(restarted.transport), 0, 'nothing posted after restart')
 })
 
 test('e2e: [Alice, Bob] -> [Alice] revokes Bob; [] revokes everyone and clears both settings', async () => {

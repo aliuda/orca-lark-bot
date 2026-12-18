@@ -1009,6 +1009,11 @@ export class BridgeWorkerController {
       }
     }
     this.updatingSettingsFromPanel = true
+    // Orca settings are written one key at a time, so a later write may fail after earlier keys
+    // persisted. The failure path still resyncs from what is on disk and closes revoked requests
+    // before rethrowing, so memory never stays wider than disk.
+    let writeFailed = false
+    let writeError: unknown
     try {
       for (const key of keys) {
         const val = patch[key]
@@ -1050,8 +1055,10 @@ export class BridgeWorkerController {
       if (patch.groupMemberChatIds !== undefined || keptMembers.length !== requestedMembers.length) {
         await this.orca.settings.set('groupMemberChatIds', keptMembers.join('\n'))
       }
-      // Per-member opt-ins are pruned the same way, and written AFTER `groupMemberChatIds`: every
-      // intermediate state of a narrowing (whole group -> listed members) is the narrower one.
+      // Per-member opt-ins are pruned the same way, and written AFTER `groupMemberChatIds` (two
+      // single-key writes, not one transaction): narrowing whole group -> listed members first
+      // clears the whole-group opt-in, so if this second write fails the group is left with less
+      // access than before (fail closed), never more.
       const storedAllowlist = typeof patch.groupMemberAllowlist === 'string'
         ? patch.groupMemberAllowlist
         : this.settings.groupMemberAllowlist ?? ''
@@ -1063,8 +1070,18 @@ export class BridgeWorkerController {
       if (patch.groupMemberAllowlist !== undefined || nextAllowlist !== serializeGroupMemberAllowlist(requestedAllowlist)) {
         await this.orca.settings.set('groupMemberAllowlist', nextAllowlist)
       }
+    } catch (err) {
+      writeFailed = true
+      writeError = err
     } finally {
       this.updatingSettingsFromPanel = false
+    }
+    if (writeFailed) {
+      // Partial write: adopt whatever persisted (e.g. the whole-group opt-in already cleared) and
+      // revoke accordingly; the original error is what the caller sees.
+      await this.reloadConfig().catch(() => undefined)
+      await this.engine.closeRevokedScopedRequests().catch(() => undefined)
+      throw writeError
     }
     await this.reloadConfig()
     // Revoked group-member / unlisted-group requests are closed now, so a re-enable never replays them.
