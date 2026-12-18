@@ -59,8 +59,13 @@ import {
   isCardReadingMode,
   isGroupReplyMode,
   MAX_CONTEXT_IMAGES,
+  MAX_GROUP_MEMBER_ALLOWLIST,
   MAX_GROUP_RECENT_CONTEXT_MESSAGES,
+  MEMBER_OPEN_ID_PATTERN,
+  parseGroupMemberAllowlist,
+  parseGroupMemberAllowlistLines,
   parseGroupMemberChatIds,
+  serializeGroupMemberAllowlist,
   parseRecentContextOverrides,
   validateContextImages,
   validateGroupRecentContextMessages,
@@ -191,6 +196,8 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
     watchInboxDir: readString(raw, 'watchInboxDir', '').trim(),
     // Default '' = every group stays Owner-only.
     groupMemberChatIds: readString(raw, 'groupMemberChatIds', ''),
+    // Default '' = no per-member opt-in anywhere (parsed fail closed where it is used).
+    groupMemberAllowlist: readString(raw, 'groupMemberAllowlist', ''),
     // Default false: groups outside `allowedChatIds` stay silent for everyone, the Owner included.
     allowOwnerInUnlistedGroups: readBoolean(raw, 'allowOwnerInUnlistedGroups', false)
   }
@@ -981,6 +988,15 @@ export class BridgeWorkerController {
         throw new Error('groupMemberChatIds must list Feishu group chat_ids (oc_...), one per line')
       }
     }
+    if (patch.groupMemberAllowlist !== undefined) {
+      if (typeof patch.groupMemberAllowlist !== 'string') throw new Error('groupMemberAllowlist must be a string')
+      const { invalid } = parseGroupMemberAllowlistLines(patch.groupMemberAllowlist)
+      if (invalid.length > 0) {
+        throw new Error(
+          `groupMemberAllowlist: each line must be "oc_xxx = ou_a, ou_b" with at most ${MAX_GROUP_MEMBER_ALLOWLIST} valid open_ids (${invalid.length} invalid line(s))`
+        )
+      }
+    }
     if (patch.groupRecentContextOverrides !== undefined) {
       if (typeof patch.groupRecentContextOverrides !== 'string') {
         throw new Error('groupRecentContextOverrides must be a string')
@@ -1033,6 +1049,19 @@ export class BridgeWorkerController {
       const keptMembers = requestedMembers.filter((id) => finalAllowed.has(id))
       if (patch.groupMemberChatIds !== undefined || keptMembers.length !== requestedMembers.length) {
         await this.orca.settings.set('groupMemberChatIds', keptMembers.join('\n'))
+      }
+      // Per-member opt-ins are pruned the same way, and written AFTER `groupMemberChatIds`: every
+      // intermediate state of a narrowing (whole group -> listed members) is the narrower one.
+      const storedAllowlist = typeof patch.groupMemberAllowlist === 'string'
+        ? patch.groupMemberAllowlist
+        : this.settings.groupMemberAllowlist ?? ''
+      const requestedAllowlist = parseGroupMemberAllowlist(storedAllowlist)
+      const keptAllowlist = Object.fromEntries(
+        Object.entries(requestedAllowlist).filter(([chatId]) => finalAllowed.has(chatId))
+      )
+      const nextAllowlist = serializeGroupMemberAllowlist(keptAllowlist)
+      if (patch.groupMemberAllowlist !== undefined || nextAllowlist !== serializeGroupMemberAllowlist(requestedAllowlist)) {
+        await this.orca.settings.set('groupMemberAllowlist', nextAllowlist)
       }
     } finally {
       this.updatingSettingsFromPanel = false
@@ -1424,6 +1453,10 @@ export class BridgeWorkerController {
         this.withRouteLock(() => this.setGroupMemberAccess(input))
       ),
 
+      this.orca.panels.handle('bridge.setGroupMemberAllowlist', async (input) =>
+        this.withRouteLock(() => this.setGroupMemberAllowlist(input))
+      ),
+
       this.orca.panels.handle('bridge.setOwnerUnlistedGroupAccess', async (input) =>
         this.withRouteLock(() => this.setOwnerUnlistedGroupAccess(input))
       )
@@ -1459,10 +1492,13 @@ export class BridgeWorkerController {
   }
 
   /**
-   * Opts one allowlisted group in to (or out of) read-only non-Owner `@bot` requests. Enabling
-   * requires the group to be in `allowedChatIds` already; only `groupMemberChatIds` is written
-   * (every other setting, `allowedChatIds` included, is left untouched) and the change applies at
-   * once without connecting or reconnecting Feishu. Disabling always works, also for a group no longer allowlisted.
+   * Opts one allowlisted group in to (or out of) read-only non-Owner `@bot` requests for EVERY
+   * member. Enabling requires the group to be in `allowedChatIds` already and drops its narrower
+   * `groupMemberAllowlist` entry; disabling clears both `groupMemberChatIds` and
+   * `groupMemberAllowlist` for the group (no per-member opt-in is left behind) and always works,
+   * also for a group no longer allowlisted. Only those two settings are written (every other
+   * setting, `allowedChatIds` included, is left untouched) and the change applies at once without
+   * connecting or reconnecting Feishu.
    */
   private async setGroupMemberAccess(input: { chatId?: unknown; enabled?: unknown } | undefined): Promise<BridgeSnapshot> {
     const chatId = typeof input?.chatId === 'string' ? input.chatId.trim() : ''
@@ -1487,10 +1523,60 @@ export class BridgeWorkerController {
     } else {
       next = current.filter((id) => id !== chatId)
     }
-    await this.writeSettingsPatch({ groupMemberChatIds: next.join('\n') })
+    const allowlist = parseGroupMemberAllowlist(this.settings.groupMemberAllowlist)
+    delete allowlist[chatId]
+    await this.writeSettingsPatch({
+      groupMemberChatIds: next.join('\n'),
+      groupMemberAllowlist: serializeGroupMemberAllowlist(allowlist)
+    })
     this.orca.log(`group-member access ${input.enabled ? 'enabled' : 'disabled'} for one allowlisted group`)
     // Only the snapshot changes: no transport (re)connect and no callback server start, whatever
     // the connection state or `autoConnect`.
+    this.engine.emitSnapshot()
+    return this.engine.getSnapshot()
+  }
+
+  /**
+   * Sets the members (`ou_...` open_ids) of one allowlisted group whose explicit `@bot` is accepted
+   * as a read-only group-member request; everyone else there stays Owner-only. A non-empty list
+   * replaces the group's entry in `groupMemberAllowlist` AND drops the group from
+   * `groupMemberChatIds` in the same settings write (narrowing never leaves whole-group access
+   * on); an empty list clears both. Members no longer covered have their requests in flight revoked
+   * for good. `chatId` must be allowlisted and not the Owner DM; `openIds` must be an array of at
+   * most `MAX_GROUP_MEMBER_ALLOWLIST` valid open_ids (else `invalid_params`, nothing written). Never
+   * connects or reconnects Feishu.
+   */
+  private async setGroupMemberAllowlist(input: { chatId?: unknown; openIds?: unknown } | undefined): Promise<BridgeSnapshot> {
+    const invalid = (message: string) => Object.assign(new Error(message), { code: 'invalid_params' })
+    const chatId = typeof input?.chatId === 'string' ? input.chatId.trim() : ''
+    if (!GROUP_CHAT_ID_PATTERN.test(chatId)) throw invalid('chatId must be a Feishu group chat_id (oc_...)')
+    const raw = input?.openIds
+    if (!Array.isArray(raw)) throw invalid('openIds must be an array of Feishu open_ids (ou_...)')
+    if (raw.length > MAX_GROUP_MEMBER_ALLOWLIST) {
+      throw invalid(`openIds may list at most ${MAX_GROUP_MEMBER_ALLOWLIST} open_ids per group`)
+    }
+    const openIds = new Set<string>()
+    for (const item of raw) {
+      const id = typeof item === 'string' ? item.trim() : ''
+      if (!MEMBER_OPEN_ID_PATTERN.test(id)) throw invalid('openIds must only contain Feishu open_ids (ou_...)')
+      openIds.add(id)
+    }
+    // Decide against freshly read settings, so an edit made in Orca Settings meanwhile is kept.
+    await this.reloadConfig()
+    if (!parseAllowedGroups(this.settings.allowedChatIds).some((g) => g.chatId === chatId)) {
+      throw invalid('This group is not in allowedChatIds; allowlist it first, then set its member allowlist.')
+    }
+    if (chatId === this.store.getOwnerState().ownerDmChatId) {
+      throw invalid('chatId is the Owner DM, not a group.')
+    }
+    const allowlist = parseGroupMemberAllowlist(this.settings.groupMemberAllowlist)
+    if (openIds.size > 0) allowlist[chatId] = [...openIds].sort()
+    else delete allowlist[chatId]
+    await this.writeSettingsPatch({
+      groupMemberChatIds: parseGroupMemberChatIds(this.settings.groupMemberChatIds).filter((id) => id !== chatId).join('\n'),
+      groupMemberAllowlist: serializeGroupMemberAllowlist(allowlist)
+    })
+    this.orca.log(`group-member allowlist ${openIds.size > 0 ? `set (${openIds.size} member(s))` : 'cleared'} for one allowlisted group`)
     this.engine.emitSnapshot()
     return this.engine.getSnapshot()
   }

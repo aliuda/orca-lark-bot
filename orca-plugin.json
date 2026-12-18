@@ -131,6 +131,15 @@
         "placeholder": "oc_xxxx"
       },
       {
+        "key": "groupMemberAllowlist",
+        "title": "Group Member @bot Allowlist (per member, read-only)",
+        "description": "Opt-in, default empty. One 'oc_xxx = ou_a, ou_b' line per group; only groups that are also in Allowed Group Chat IDs count. There, ONLY the listed people's explicit @bot questions get the same NON-OWNER, READ-ONLY handling as Group Member @bot Groups; everyone else stays Owner-only. A group listed in Group Member @bot Groups admits every member. Invalid lines and ids are ignored. Prefer the bridge.setGroupMemberAllowlist handler, which validates ids and removes the group from Group Member @bot Groups when narrowing.",
+        "type": "string",
+        "default": "",
+        "multiline": true,
+        "placeholder": "oc_xxxx = ou_aaaa, ou_bbbb"
+      },
+      {
         "key": "allowOwnerInUnlistedGroups",
         "title": "Owner @bot in Non-Allowlisted Groups",
         "description": "Opt-in, default off. When on, the paired Owner's own explicit @bot (a leading /ai is dropped; @bot /<BotName> routes as usual; bare /<BotName> only with the option below) in a group that is NOT in Allowed Group Chat IDs is answered as a single request: in place, or in the Owner DM in owner-dm mode. Nobody else is ever answered there, the group is never added to the allowlist, and it never becomes a notify, history, thread, card or image target. Turning it off revokes such requests in flight for good. Prefer the bridge.setOwnerUnlistedGroupAccess handler.",

@@ -289,6 +289,11 @@ export interface GuardContext {
    * in `allowedChatIds`; absent / empty keeps every group Owner-only.
    */
   groupMemberChatIds?: readonly string[]
+  /**
+   * Per-member opt-ins (`groupMemberAllowlist`): in these groups only the listed `ou_...` senders
+   * count as group members. Honored only for chats also in `allowedChatIds`; absent / empty adds nobody.
+   */
+  groupMemberAllowlist?: Readonly<Record<string, readonly string[]>>
   /** Only an explicit `in-place` admits non-Owner requests; `owner-dm` or a missing mode refuses them. */
   groupReplyMode?: GroupReplyMode
   /** The paired Owner may `@bot` in groups outside `allowedChatIds` (see `unlistedOwnerGate`). Default off. */
@@ -321,11 +326,29 @@ export function stripLeadingAiCommand(text: string): string {
 }
 
 /**
+ * Whether this sender is opted in as a group member of this chat: the whole group is opted in
+ * (`groupMemberChatIds`), or the sender's own non-empty open_id is listed for it
+ * (`groupMemberAllowlist`). Says nothing about the other gates (see `groupMemberGate`).
+ */
+export function groupMemberOptedIn(
+  chatId: string,
+  senderOpenId: string | undefined,
+  ctx: Pick<GuardContext, 'groupMemberChatIds' | 'groupMemberAllowlist'>
+): boolean {
+  if ((ctx.groupMemberChatIds ?? []).includes(chatId)) return true
+  const allowlist = ctx.groupMemberAllowlist
+  if (!senderOpenId || !allowlist || !Object.prototype.hasOwnProperty.call(allowlist, chatId)) return false
+  const listed = allowlist[chatId]
+  return Array.isArray(listed) && listed.includes(senderOpenId)
+}
+
+/**
  * Whether a non-Owner group message may become a read-only group-member request. Every condition
  * must hold: a paired Owner (under the configured app when the pairing records one), the chat in
- * BOTH `allowedChatIds` and `groupMemberChatIds` and never the Owner's DM, a wire `sender_type` of
- * exactly `user` (a missing / unknown type never counts: no bot-to-bot loops), a real sender that is
- * not the Owner, and `groupReplyMode` not `owner-dm`. The explicit verified `@bot` is checked by the caller.
+ * `allowedChatIds` and never the Owner's DM, the chat opted in as a whole (`groupMemberChatIds`) or
+ * the sender listed for it (`groupMemberAllowlist`), a wire `sender_type` of exactly `user` (a
+ * missing / unknown type never counts: no bot-to-bot loops), a real sender that is not the Owner,
+ * and `groupReplyMode` exactly `in-place`. The explicit verified `@bot` is checked by the caller.
  */
 export function groupMemberGate(msg: LarkIncomingMessage, ctx: GuardContext): boolean {
   const { ownerState } = ctx
@@ -335,7 +358,7 @@ export function groupMemberGate(msg: LarkIncomingMessage, ctx: GuardContext): bo
   if (!msg.senderOpenId || msg.senderOpenId === ownerState.ownerOpenId) return false
   if (msg.chatId === ownerState.ownerDmChatId) return false
   if (!ctx.allowedChatIds.includes(msg.chatId)) return false
-  if (!(ctx.groupMemberChatIds ?? []).includes(msg.chatId)) return false
+  if (!groupMemberOptedIn(msg.chatId, msg.senderOpenId, ctx)) return false
   return ctx.groupReplyMode === 'in-place'
 }
 
@@ -571,10 +594,12 @@ export function evaluateIncomingMessage(
   }
 
   if (!isOwner) {
-    // Opted-in group (allowlisted AND in `groupMemberChatIds`): a non-Owner's explicit @bot is a
-    // read-only group-member request when every gate holds; anything else there stays silent (no
-    // refusal reply, so other bots and owner-dm mode never get a Feishu write).
-    if ((ctx.groupMemberChatIds ?? []).includes(msg.chatId)) {
+    // Opted-in group (allowlisted AND in `groupMemberChatIds`) or an opted-in sender (listed for
+    // this group in `groupMemberAllowlist`): a non-Owner's explicit @bot is a read-only group-member
+    // request when every gate holds; anything else there stays silent (no refusal reply, so other
+    // bots and owner-dm mode never get a Feishu write). An unlisted member of a per-member group is
+    // handled exactly like a member of a group that is not opted in at all.
+    if (groupMemberOptedIn(msg.chatId, msg.senderOpenId, ctx)) {
       if (!groupMemberGate(msg, ctx)) return { action: 'ignore', reason: 'group_member_not_allowed' }
       return evaluateGroupMemberRequest(msg, ctx)
     }

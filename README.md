@@ -288,6 +288,10 @@ Reviewer=https://<webhook-url-for-reviewer>
 | `groupRecentContextOverrides` | 空 | 按群覆盖上面的条数，每行 `oc_xxx = 条数`（`0` 表示这个群关闭），`#` 开头为注释。 |
 | `contextImages` | `10` | 每个请求默认看最近几张上下文图片（派发时先在内存里取好，Bot 用 `lark_bridge_get_images` 不传句柄时取这么多），`0` 关闭默认看图（指定句柄仍可看），最多 `20`。私聊请求同样适用。 |
 | `groupReplyMode` | `in-place` | `in-place`：群聊请求只加「处理中」表情，由 Bot 选群内快答或开话题（第 4 节）。`owner-dm`：进度、结果和失败都发给 Owner 私聊，卡片标明来源并可跳回群聊。Webhook 中的 `conversation_key` 是私密回复句柄，`notify` 和 `ask` 也发给 Owner 私聊。私密请求禁用开话题与事项卡，写入公开群或话题会返回 `forbidden`。 |
+| `groupMemberChatIds` | 空 | 整群开放：每行一个 `oc_xxx`（须同时在 `allowedChatIds` 内）。群里**其他人**的显式 `@机器人` 作为 NON-OWNER 只读请求（`mem_` 会话、只交默认入口 Bot、只能 `lark_bridge_complete` 群内快答；开话题、事项卡、决策卡、`notify`、发图一律 `forbidden`）。`owner-dm` 模式下不生效。建议用 `bridge.setGroupMemberAccess({ chatId, enabled })`：`enabled: false` 同时清掉该群的 `groupMemberAllowlist`，`enabled: true` 去掉该群更窄的成员名单。 |
+| `groupMemberAllowlist` | 空 | 按成员开放：每行 `oc_xxx = ou_a, ou_b`，只有列出的成员 `@机器人` 才走上面的同一条只读通道，群里其他人仍只认 Owner（与未开放的群一样）。已配对 Owner 永远按 Owner 处理，列进名单也不会降级；机器人 / 应用即使被列入也拒绝。手改时格式不对的行和 id 被忽略，不在 `allowedChatIds` 的群不生效；同一群同时在两项里时按整群开放。建议用 `bridge.setGroupMemberAllowlist({ chatId, openIds })`：`chatId` 须在白名单内且不是 Owner 私聊，`openIds` 为最多 500 个 `ou_` open_id（去空格、去重、排序），否则 `invalid_params` 且不写入；非空名单会在同一次写入里把该群移出 `groupMemberChatIds`（整群收窄为指定成员），`[]` 两项都清空。不重连飞书；快照 `groupMemberAllowlist` 返回生效的名单（open_id 打码）。 |
+
+收窄或关闭成员访问（任一 RPC、把群移出 `allowedChatIds`、在 Orca 设置里手改、切到 `owner-dm`、Owner 解除或更换配对）会按「群 + 发言人」立即撤销不再被允许的 `mem_` 请求：进度、结果、补发、读历史和看图、Webhook 重试全部拒绝，撤销持久保存，之后重新开放或重启也不会恢复。
 
 ### 飞书原生斜杠指令（可选）
 

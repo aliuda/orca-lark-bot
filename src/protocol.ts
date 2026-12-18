@@ -30,6 +30,7 @@ export type SettingsPatch = Partial<
     | 'groupRecentContextOverrides'
     | 'contextImages'
     | 'groupMemberChatIds'
+    | 'groupMemberAllowlist'
     | 'allowOwnerInUnlistedGroups'
   >
 >
@@ -159,6 +160,20 @@ declare module 'orca' {
      */
     'bridge.setGroupMemberAccess': {
       input: { chatId: string; enabled: boolean }
+      output: BridgeSnapshot
+    }
+    /**
+     * Per-member opt-in of read-only non-Owner `@bot` requests in one group (`groupMemberAllowlist`).
+     * `chatId` must be an `oc_...` group in `allowedChatIds` and not the Owner DM; `openIds` an array
+     * of at most 500 `ou_...` open_ids (trimmed, deduplicated, sorted); anything else is refused with
+     * `invalid_params` and nothing is written. A non-empty list replaces the group's members AND
+     * removes the group from `groupMemberChatIds` in the same write (narrowing never leaves
+     * whole-group access on); `[]` clears both. Requests in flight from members no longer covered are
+     * revoked for good. Hot-applied without reconnecting Feishu; returns the new snapshot (member
+     * open_ids masked there, like every open_id the panel receives).
+     */
+    'bridge.setGroupMemberAllowlist': {
+      input: { chatId: string; openIds: string[] }
       output: BridgeSnapshot
     }
     /**
