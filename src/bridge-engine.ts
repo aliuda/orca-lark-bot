@@ -10,6 +10,7 @@ import {
   evaluateNotifyTarget,
   generatePairingCode,
   groupAddress,
+  groupMemberOptedIn,
   isGroupChatId,
   messageMentionsBot,
   parseAllowedChatIds,
@@ -96,6 +97,7 @@ import { buildSelfCheckCard, SELF_CHECK_KIND } from './lark/self-check-card'
 import type { BridgeStore } from './store'
 import {
   maskFeishuId,
+  parseGroupMemberAllowlist,
   parseGroupMemberChatIds,
   recentContextLimitFor,
   type AppRegistrationSnapshot,
@@ -109,6 +111,7 @@ import {
   type ConversationBinding,
   type FeishuChatType,
   type FeishuSignals,
+  type GroupMemberAllowlist,
   type ItemAction,
   type ItemCardSpec,
   type ItemCardState,
@@ -142,6 +145,34 @@ export function effectiveGroupMemberChatIds(settings: Pick<BridgeSettings, 'allo
   return parseGroupMemberChatIds(settings.groupMemberChatIds).filter((id) => allowed.has(id))
 }
 
+/**
+ * Per-member opt-ins that are honored: stored `groupMemberAllowlist` groups that are ALSO
+ * allowlisted (removing a group from `allowedChatIds` revokes them at once, whatever is still
+ * stored). A group may also be whole-group opted in; whole-group then admits every member.
+ */
+export function effectiveGroupMemberAllowlist(
+  settings: Pick<BridgeSettings, 'allowedChatIds' | 'groupMemberAllowlist'>
+): GroupMemberAllowlist {
+  const allowed = new Set(parseAllowedChatIds(settings.allowedChatIds))
+  const result: GroupMemberAllowlist = {}
+  for (const [chatId, ids] of Object.entries(parseGroupMemberAllowlist(settings.groupMemberAllowlist))) {
+    if (allowed.has(chatId)) result[chatId] = ids
+  }
+  return result
+}
+
+/** Whether `senderOpenId` may still use the read-only member path in `chatId` (group-level settings only). */
+function memberOptInHolds(
+  settings: Pick<BridgeSettings, 'allowedChatIds' | 'groupMemberChatIds' | 'groupMemberAllowlist'>,
+  chatId: string,
+  senderOpenId: string | undefined
+): boolean {
+  return groupMemberOptedIn(chatId, senderOpenId, {
+    groupMemberChatIds: effectiveGroupMemberChatIds(settings),
+    groupMemberAllowlist: effectiveGroupMemberAllowlist(settings)
+  })
+}
+
 const MEMBER_ESCALATION_MESSAGE =
   'This conversation_key belongs to a read-only group-member (non-Owner) request. Answer it with lark_bridge_complete(request_id, answer); threads, item cards, decision cards, notify and images are refused for it.'
 /**
@@ -154,6 +185,11 @@ const UNLISTED_POLICY_CHANGED: CallbackOutcome = {
   ok: false,
   code: 'forbidden',
   message: 'The unlisted-group policy changed while this request was being accepted; it was closed and nothing was posted to Feishu.'
+}
+const MEMBER_POLICY_CHANGED: CallbackOutcome = {
+  ok: false,
+  code: 'forbidden',
+  message: 'The group-member policy changed while this request was being accepted; it was closed and nothing was posted to Feishu.'
 }
 const UNLISTED_ESCALATION_MESSAGE =
   'This conversation_key belongs to a single Owner request from a group outside allowedChatIds. Answer it with lark_bridge_complete / lark_bridge_report_progress / lark_bridge_fail on its request_id; threads, item cards, decision cards, notify and images are refused for it.'
@@ -573,6 +609,13 @@ export class BridgeEngine {
   private unlistedPolicyGeneration = 0
   private unlistedPolicy = ''
   /**
+   * Bumped whenever the group-member policy (whole-group opt-ins, per-member allowlists, allowlist,
+   * `groupReplyMode`, Owner pairing) changes, so a `mem_` request accepted under an older policy is
+   * closed even if its record was still being written while the revocation sweep ran.
+   */
+  private memberPolicyGeneration = 0
+  private memberPolicy = ''
+  /**
    * unl_ requests a revocation sweep refused, honored at once (before the sweep's per-request lock
    * persists `unlistedRevoked`), so a policy that flips back meanwhile cannot revive them.
    */
@@ -878,6 +921,13 @@ export class BridgeEngine {
 
     const groups = parseAllowedGroups(settings.allowedChatIds)
     const memberChats = effectiveGroupMemberChatIds(settings)
+    // Member open_ids are masked like every other open_id in the public projection.
+    const memberAllowlist = Object.fromEntries(
+      Object.entries(effectiveGroupMemberAllowlist(settings)).map(([chatId, ids]) => [
+        chatId,
+        ids.map((id) => maskFeishuId(id) ?? '')
+      ])
+    )
     const threads = this.store.listThreads()
     // Public projection: the panel never receives raw Feishu open_ids, nor DM chat_ids. Group
     // chat_ids stay visible: the Owner needs them to manage the allowlist.
@@ -916,6 +966,7 @@ export class BridgeEngine {
       selfCheck: this.selfCheckSnapshot(dmPairing),
       allowedChatIds: parseAllowedChatIds(settings.allowedChatIds),
       groupMemberChatIds: memberChats,
+      groupMemberAllowlist: memberAllowlist,
       allowOwnerInUnlistedGroups: settings.allowOwnerInUnlistedGroups === true,
       requestTimeoutSec: settings.requestTimeoutSec,
       allowGroupPrefixWithoutMention: settings.allowGroupPrefixWithoutMention,
@@ -1202,6 +1253,7 @@ export class BridgeEngine {
     const settings = this.getSettings()
     // Captured before any await: an unlisted-group request accepted across a policy change is revoked.
     const unlistedGeneration = this.unlistedPolicyGeneration
+    const memberGeneration = this.memberPolicyGeneration
     const groups = parseAllowedGroups(settings.allowedChatIds)
     // Per-group routing: an allowlisted group with its own webhook sends default-Bot traffic there.
     const { defaultRoute, routes } = this.routesFor(settings, msg.chatType === 'group' ? msg.chatId : undefined, groups)
@@ -1225,6 +1277,7 @@ export class BridgeEngine {
         allowGroupPrefixWithoutMention: settings.allowGroupPrefixWithoutMention,
         stickyThread: thread ? { targetBot: thread.targetBot } : undefined,
         groupMemberChatIds: effectiveGroupMemberChatIds(settings),
+        groupMemberAllowlist: effectiveGroupMemberAllowlist(settings),
         groupReplyMode: settings.groupReplyMode,
         allowOwnerInUnlistedGroups: settings.allowOwnerInUnlistedGroups === true,
         now: currentNow
@@ -1269,6 +1322,13 @@ export class BridgeEngine {
           // it): closed for good before anything reaches Feishu or the Bot.
           const refusal = this.unlistedPolicyGeneration !== unlistedGeneration
             ? UNLISTED_POLICY_CHANGED
+            : this.scopedAccessRefusal(accepted.record)
+          if (refusal) await this.closeRevokedScopedDelivery(accepted.record, refusal)
+        } else if (accepted.record.senderRole === 'group_member') {
+          // Same for a group-member request: a policy change mid-claim (narrowing, opt-out,
+          // owner-dm, pairing, allowlist) closes it for good, even if the policy flipped back.
+          const refusal = this.memberPolicyGeneration !== memberGeneration
+            ? MEMBER_POLICY_CHANGED
             : this.scopedAccessRefusal(accepted.record)
           if (refusal) await this.closeRevokedScopedDelivery(accepted.record, refusal)
         }
@@ -1393,7 +1453,7 @@ export class BridgeEngine {
     // Authorized request: its record was durably accepted inside the guard step above.
     const { record, conv, timeoutMs, replyHandle } = gate.accepted!
     const { requestId, targetBot } = record
-    if (record.unlistedGroup && this.isSettled(requestId)) {
+    if (isScopedRequest(record) && this.isSettled(requestId)) {
       // Revoked during acceptance (see above): no reaction, no context reads, no dispatch.
       this.preparingRequestIds.delete(requestId)
       return done({ handled: true, reason: 'already_settled', requestId })
@@ -3763,14 +3823,16 @@ export class BridgeEngine {
       !record.memberRevoked &&
       !stored?.memberRevoked &&
       ownerOpenId &&
+      ownerOpenId !== record.senderOpenId &&
       settings.groupReplyMode === 'in-place' &&
-      effectiveGroupMemberChatIds(settings).includes(record.chatId)
+      // Per (chat, sender): narrowing a group to other members revokes this sender's requests.
+      memberOptInHolds(settings, record.chatId, record.senderOpenId)
     ) return undefined
     return {
       ok: false,
       code: 'forbidden',
       message:
-        'Group-member access for this group is off now (turned off, group removed from the allowlist, groupReplyMode owner-dm, or no Owner paired); nothing was posted to Feishu.'
+        'Group-member access for this sender in this group is off now (turned off or narrowed to other members, group removed from the allowlist, groupReplyMode owner-dm, or no Owner paired); nothing was posted to Feishu.'
     }
   }
 
@@ -3823,6 +3885,14 @@ export class BridgeEngine {
     if (options.all || policy !== this.unlistedPolicy) {
       this.unlistedPolicy = policy
       this.unlistedPolicyGeneration++
+    }
+    const memberPolicy = JSON.stringify([
+      owner.ownerOpenId ?? '', owner.pairingId ?? '', owner.pairingAppId ?? '', settings.groupReplyMode,
+      effectiveGroupMemberChatIds(settings), effectiveGroupMemberAllowlist(settings)
+    ])
+    if (options.all || memberPolicy !== this.memberPolicy) {
+      this.memberPolicy = memberPolicy
+      this.memberPolicyGeneration++
     }
     for (const req of this.store.listAllRequests()) {
       if (req.unlistedGroup && !req.unlistedRevoked && (options.all || this.scopedAccessRefusal(req))) {

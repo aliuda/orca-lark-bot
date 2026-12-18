@@ -182,6 +182,13 @@ export interface BridgeSettings {
    */
   groupMemberChatIds?: string
   /**
+   * Per-group, per-member opt-in (one `oc_xxx = ou_a, ou_b` line per group, default empty): in these
+   * groups ONLY the listed members' explicit `@bot` questions reach the default entry Bot as
+   * read-only group-member requests. Only groups ALSO in `allowedChatIds` count (fail closed); a
+   * group in `groupMemberChatIds` admits every member whatever is listed here.
+   */
+  groupMemberAllowlist?: string
+  /**
    * Default false. When true, the paired Owner's own explicit `@bot` (or, with
    * `allowGroupPrefixWithoutMention`, `/<BotName>`) in a group that is NOT in `allowedChatIds` is
    * accepted as a single-shot Owner request: answered in place (or privately in `owner-dm` mode),
@@ -216,6 +223,71 @@ export function parseGroupMemberChatIds(raw: string | undefined): string[] {
     if (id && GROUP_CHAT_ID_PATTERN.test(id) && !ids.includes(id)) ids.push(id)
   }
   return ids
+}
+
+/** Valid Feishu user open_id accepted in a per-group member allowlist (`bridge.setGroupMemberAllowlist`). */
+export const MEMBER_OPEN_ID_PATTERN = /^ou_[A-Za-z0-9_-]{1,128}$/
+/** At most this many member open_ids per group (`groupMemberAllowlist`); longer RPC lists are refused. */
+export const MAX_GROUP_MEMBER_ALLOWLIST = 500
+
+/**
+ * Canonical per-group member allowlist: allowlisted group `oc_...` -> sorted, deduplicated valid
+ * `ou_...` open_ids. Groups with no member are omitted.
+ */
+export type GroupMemberAllowlist = Record<string, string[]>
+
+/**
+ * Stored per-member opt-ins (`groupMemberAllowlist`): one `oc_xxx = ou_a, ou_b` line per group
+ * (commas / spaces / semicolons split ids; blank and `#` lines ignored). Fail closed: a line without
+ * a valid `oc_` id before `=` is dropped whole, invalid ids are dropped, a group repeated on several
+ * lines is merged, and each group keeps at most `MAX_GROUP_MEMBER_ALLOWLIST` ids (sorted first).
+ */
+export function parseGroupMemberAllowlist(raw: string | undefined): GroupMemberAllowlist {
+  return parseGroupMemberAllowlistLines(raw).allowlist
+}
+
+/**
+ * Same parse as `parseGroupMemberAllowlist`, plus the lines that did not take effect as written
+ * (used to refuse a malformed `bridge.updateSettings` patch instead of silently narrowing it).
+ */
+export function parseGroupMemberAllowlistLines(raw: string | undefined): { allowlist: GroupMemberAllowlist; invalid: string[] } {
+  const merged = new Map<string, Set<string>>()
+  const invalid: string[] = []
+  for (const rawLine of (typeof raw === 'string' ? raw : '').split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#')) continue
+    const eq = line.indexOf('=')
+    const chatId = eq < 0 ? '' : line.slice(0, eq).trim()
+    if (!GROUP_CHAT_ID_PATTERN.test(chatId)) {
+      invalid.push(line)
+      continue
+    }
+    const tokens = line.slice(eq + 1).split(/[\s,;]+/).filter(Boolean)
+    const ids = merged.get(chatId) ?? new Set<string>()
+    let bad = tokens.length === 0
+    for (const token of tokens) {
+      if (MEMBER_OPEN_ID_PATTERN.test(token)) ids.add(token)
+      else bad = true
+    }
+    if (bad) invalid.push(line)
+    merged.set(chatId, ids)
+  }
+  const allowlist: GroupMemberAllowlist = {}
+  for (const chatId of [...merged.keys()].sort()) {
+    const ids = [...merged.get(chatId)!].sort()
+    if (ids.length > MAX_GROUP_MEMBER_ALLOWLIST) invalid.push(`${chatId} = (more than ${MAX_GROUP_MEMBER_ALLOWLIST} ids)`)
+    if (ids.length > 0) allowlist[chatId] = ids.slice(0, MAX_GROUP_MEMBER_ALLOWLIST)
+  }
+  return { allowlist, invalid }
+}
+
+/** Writes the canonical form back: one `oc_xxx = ou_a, ou_b` line per group, groups sorted. */
+export function serializeGroupMemberAllowlist(allowlist: GroupMemberAllowlist): string {
+  return Object.keys(allowlist)
+    .sort()
+    .filter((chatId) => allowlist[chatId].length > 0)
+    .map((chatId) => `${chatId} = ${allowlist[chatId].join(', ')}`)
+    .join('\n')
 }
 
 export type WatchTextMode = 'full' | 'metadata_only'
@@ -770,6 +842,11 @@ export interface BridgeSnapshot {
    * also in `allowedChatIds`: a stored id whose group left the allowlist is not listed (and not honored).
    */
   groupMemberChatIds?: string[]
+  /**
+   * Allowlisted groups where ONLY the listed members' explicit `@bot` is accepted (read-only):
+   * `oc_...` -> sorted `ou_...` open_ids, groups outside `allowedChatIds` omitted (not honored).
+   */
+  groupMemberAllowlist?: GroupMemberAllowlist
   /**
    * The paired Owner's explicit `@bot` is accepted in groups outside `allowedChatIds` (single-shot).
    * Always set by the engine (optional only for older snapshot fixtures).
