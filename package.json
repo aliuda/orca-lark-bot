@@ -7,7 +7,10 @@
     "typecheck": "tsc -p .",
     "validate": "orca plugin validate . --json",
     "check": "orca plugin check . --json",
-    "test": "orca plugin test . --json"
+    "test": "orca plugin test . --json",
+    "test:sidecar": "python3 -B -m unittest discover -s sidecar/personal-web",
+    "verify": "npm run types && npm run typecheck && npm run validate && npm run check && npm test && npm run test:sidecar",
+    "types": "orca plugin types ."
   },
   "devDependencies": {
     "typescript": "5.9.3"

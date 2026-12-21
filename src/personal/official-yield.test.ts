@@ -47,3 +47,16 @@ test('official cache expires by arrival time, has a hard cap and is bypassed off
   connected = true
   assert.equal(coordinator.shouldYield('ignored', trigger), false)
 })
+
+test('Personal Web 64-bit numeric keys stay exact strings and never alias across IDs or protocols', () => {
+  const coordinator = new OfficialYield(() => true, () => now, 0)
+  // Official Open Platform side: om_/oc_ wire IDs never reach the fingerprint, only the trigger does.
+  coordinator.record(trigger)
+  const personal = '7412345678901234567'
+  const sibling = '7412345678901234568'
+  assert.equal(Number(personal), Number(sibling))
+  assert.equal(coordinator.shouldYield(personal, trigger), true)
+  assert.equal(coordinator.shouldYield(personal, trigger), true)
+  assert.equal(coordinator.shouldYield(sibling, trigger), false)
+  assert.equal(coordinator.shouldYield('om_7412345678901234567', trigger), false)
+})

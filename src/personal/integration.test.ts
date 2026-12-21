@@ -62,15 +62,15 @@ const fixture = `
       }
       if (mode === 'yield' || mode === 'fallback') {
         if (mode === 'yield') {
-          const dm = {chat_type:'p2p',chat_id:'7450001'}
-          message({...dm,message_id:'71001',text:'/ANNA hi'})
-          message({...dm,message_id:'71002',text:'plain DM'})
-          message({...dm,message_id:'71003',text:'/anna'})
-          message({...dm,message_id:'71007',text:'/ai alias'})
-          message({...dm,message_id:'71008',text:'@Owner review',at_self:true,self_tags:['@Owner']})
-          message({chat_id:'7450002',message_id:'71004',text:' /anna：测试   一下 '})
-          message({chat_id:'7450003',message_id:'71005',text:'/anna unlisted'})
-          message({chat_id:'7450003',message_id:'71005',text:'/anna unlisted'})
+          const dm = {chat_type:'p2p',chat_id:'7412345678901234001'}
+          message({...dm,message_id:'7412345678901234101',text:'/ANNA hi'})
+          message({...dm,message_id:'7412345678901234102',text:'plain DM'})
+          message({...dm,message_id:'7412345678901234103',text:'/anna'})
+          message({...dm,message_id:'7412345678901234107',text:'/ai alias'})
+          message({...dm,message_id:'7412345678901234108',text:'@Owner review',at_self:true,self_tags:['@Owner']})
+          message({chat_id:'7412345678901234002',message_id:'7412345678901234104',text:' /anna：测试   一下 '})
+          message({chat_id:'7412345678901234003',message_id:'7412345678901234105',text:'/anna unlisted'})
+          message({chat_id:'7412345678901234003',message_id:'7412345678901234105',text:'/anna unlisted'})
         } else {
           message({chat_id:'7450004',message_id:'71006',root_id:'0',text:'/anna fallback'})
         }
@@ -317,6 +317,10 @@ for (const first of ['official', 'personal']) {
     assert.deepEqual(calls.map(c => c.payload.message_id),
       ['om_dm', 'om_plain', 'om_alias', 'om_self', 'om_oc_allow', 'om_oc_unl'])
     assert.ok(calls.every(c => c.payload.target_bot === 'anna' && !c.payload.request_id.startsWith('pweb_')))
+    // Cross-protocol contract: official om_/oc_ IDs and 19-digit Personal Web IDs never share a string,
+    // yet every personal duplicate yields (no missed yield) and no personal ID leaks into dispatches.
+    assert.ok(!JSON.stringify(calls).includes('74123456789012341'))
+    assert.ok(!JSON.stringify(calls).includes('74123456789012340'))
     assert.equal(calls[0].payload.text, 'hi')
     assert.equal(calls[1].payload.text, 'plain DM')
     await assert.rejects(access(join(dataDir, 'ledger.json')))
@@ -596,7 +600,106 @@ bridge.run()
   assert.equal(await readFile(join(dataDir, 'session.json'), 'utf8'), session)
   await worker.request('personalWeb.logout')
   assert.equal((await complete(calls[0].request_id)).code, 'unavailable')
+  // Contract: legal inline/omitted completes in abnormal states (reconnecting succeeded above;
+  // already_settled, unknown id, disconnected) report their real cause and never masquerade as forbidden.
+  for (const mode of ['inline', undefined]) {
+    for (const [id, code] of [[calls[1].request_id, 'unavailable'], ['pweb_unknown', 'unavailable']]) {
+      const outcome = await complete(id, mode)
+      assert.equal(outcome.code, code, String(mode))
+      assert.notEqual(outcome.code, 'forbidden')
+    }
+  }
+  assert.equal((await complete(calls[1].request_id, 'thread')).code, 'forbidden')
   await assert.rejects(access(join(dataDir, 'session.json')))
+})
+
+test('legal inline completes report the real cause in every abnormal state and never masquerade as forbidden', async () => {
+  const dataDir = await root()
+  await writeFile(join(dataDir, 'session.json'), JSON.stringify({ user_id: 'owner', cookies: { mock: 'drop' } }), {mode:0o600})
+  const calls: BotDispatchPayload[] = []
+  const script = `
+import sys, time, threading, pathlib, json
+sys.path.insert(0, 'sidecar/personal-web')
+from sidecar import Sidecar
+class Dropping:
+    def connect(self, session):
+        message = dict(message_id='m', chat_id='7412345678901234000', chat_type='p2p', sender_id='owner',
+                       sender_type='user', self_user_id='owner', create_time_ms=int(time.time()*1000),
+                       text='/ai test', is_backfill=False, at_self=False)
+        def push():
+            for i in range(4):
+                bridge.emit_message(dict(message, message_id='741234567890123456' + str(i)))
+            bridge._connection_changed('reconnecting')
+        threading.Timer(0.1, push).start()
+    def send_reply(self, chat_id, text, root_id, parent_id):
+        with (pathlib.Path(sys.argv[1])/'reply').open('a', encoding='utf8') as out:
+            print(json.dumps(parent_id), file=out)
+        return {'message_id':'7412345678901239999'}
+    def disconnect(self):
+        pass
+bridge = Sidecar(sys.argv[1], adapter=Dropping())
+bridge._install = lambda params: {'installed':True}
+def drop():
+    while not (pathlib.Path(sys.argv[1])/'drop').exists():
+        time.sleep(0.02)
+    bridge._connection_changed('disconnected')
+threading.Thread(target=drop, daemon=True).start()
+bridge.run()
+`
+  main.setWorkerTestOverrides({
+    personalWeb: { dataDir, spawn: () => spawn('python3', ['-B', '-u', '-c', script, dataDir]) },
+    runtimeFilePath: null,
+    createDispatcher: () => ({
+      async dispatch(payload) { calls.push(payload); return { accepted:true } }
+    })
+  })
+  const host = mockHost({settings: {
+    autoConnect:false, targetBot:'anna', webhookUrl:'https://bot.test/default',
+    personalWebEnabled:true, personalWebTriggerPrefix:'/ai'
+  }})
+  const worker = await mountWorker(main, { host })
+  await until(async () => calls.length === 4 && (await worker.request('personalWeb.status')).state === 'reconnecting')
+  const server = main.getActiveBridgeController()!.getCallbackServer()!
+  const headers = { Authorization:'Bearer ' + server.getToken(), 'Content-Type':'application/json' }
+  const complete = async (request_id: string, reply_mode?: string) => {
+    const response = await fetch(server.getCallbackUrl() + '/mcp', {
+      method: 'POST', headers,
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'lark_bridge_complete', arguments: { request_id, answer: 'contract answer', reply_mode } }
+      })
+    })
+    assert.equal(response.status, 200)
+    const { result } = await response.json() as { result: { content: { text: string }[] } }
+    return JSON.parse(result.content[0].text) as { ok: boolean, code?: string }
+  }
+  const legal = ['inline', undefined] as const
+  const expect = async (state: string, id: string, mode: string | undefined, code?: string) => {
+    const outcome = await complete(id, mode)
+    const label = state + '/' + String(mode)
+    assert.notEqual(outcome.code, 'forbidden', label)
+    if (code) assert.deepEqual([outcome.ok, outcome.code], [false, code], label)
+    else assert.deepEqual(outcome, { ok: true, reply_mode: 'inline' }, label)
+  }
+  const [a, b, c, d] = calls.map(call => call.request_id)
+  // reconnecting: the HTTP send path still answers inline.
+  for (const [i, mode] of legal.entries()) await expect('reconnecting', [a, b][i], mode)
+  assert.equal((await worker.request('personalWeb.status')).state, 'reconnecting')
+  // already_settled and unknown_id.
+  for (const [i, mode] of legal.entries()) {
+    await expect('already_settled', [a, b][i], mode, 'already_settled')
+    await expect('unknown_id', 'pweb_unknown', mode, 'not_found')
+  }
+  assert.equal((await complete(c, 'thread')).code, 'forbidden')
+  // disconnected: a genuine sidecar drop with c and d still in flight.
+  await writeFile(join(dataDir, 'drop'), '')
+  await until(async () => (await worker.request('personalWeb.status')).state === 'error')
+  assert.deepEqual(await worker.request('personalWeb.status'), { enabled: true, state: 'error', error: 'sidecar' })
+  for (const [i, mode] of legal.entries()) await expect('disconnected', [c, d][i], mode, 'unavailable')
+  for (const id of [c, d, a, 'pweb_unknown']) assert.equal((await complete(id, 'thread')).code, 'forbidden', id)
+  const replies = (await readFile(join(dataDir, 'reply'), 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(replies, ['7412345678901234560', '7412345678901234561'])
+  await worker.request('personalWeb.logout')
 })
 
 test('unanswered send command times out once and never writes a second command', async () => {
