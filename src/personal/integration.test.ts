@@ -62,15 +62,15 @@ const fixture = `
       }
       if (mode === 'yield' || mode === 'fallback') {
         if (mode === 'yield') {
-          const dm = {chat_type:'p2p',chat_id:'7450001'}
-          message({...dm,message_id:'71001',text:'/ANNA hi'})
-          message({...dm,message_id:'71002',text:'plain DM'})
-          message({...dm,message_id:'71003',text:'/anna'})
-          message({...dm,message_id:'71007',text:'/ai alias'})
-          message({...dm,message_id:'71008',text:'@Owner review',at_self:true,self_tags:['@Owner']})
-          message({chat_id:'7450002',message_id:'71004',text:' /anna：测试   一下 '})
-          message({chat_id:'7450003',message_id:'71005',text:'/anna unlisted'})
-          message({chat_id:'7450003',message_id:'71005',text:'/anna unlisted'})
+          const dm = {chat_type:'p2p',chat_id:'7412345678901234001'}
+          message({...dm,message_id:'7412345678901234101',text:'/ANNA hi'})
+          message({...dm,message_id:'7412345678901234102',text:'plain DM'})
+          message({...dm,message_id:'7412345678901234103',text:'/anna'})
+          message({...dm,message_id:'7412345678901234107',text:'/ai alias'})
+          message({...dm,message_id:'7412345678901234108',text:'@Owner review',at_self:true,self_tags:['@Owner']})
+          message({chat_id:'7412345678901234002',message_id:'7412345678901234104',text:' /anna：测试   一下 '})
+          message({chat_id:'7412345678901234003',message_id:'7412345678901234105',text:'/anna unlisted'})
+          message({chat_id:'7412345678901234003',message_id:'7412345678901234105',text:'/anna unlisted'})
         } else {
           message({chat_id:'7450004',message_id:'71006',root_id:'0',text:'/anna fallback'})
         }
@@ -317,6 +317,10 @@ for (const first of ['official', 'personal']) {
     assert.deepEqual(calls.map(c => c.payload.message_id),
       ['om_dm', 'om_plain', 'om_alias', 'om_self', 'om_oc_allow', 'om_oc_unl'])
     assert.ok(calls.every(c => c.payload.target_bot === 'anna' && !c.payload.request_id.startsWith('pweb_')))
+    // Cross-protocol contract: official om_/oc_ IDs and 19-digit Personal Web IDs never share a string,
+    // yet every personal duplicate yields (no missed yield) and no personal ID leaks into dispatches.
+    assert.ok(!JSON.stringify(calls).includes('74123456789012341'))
+    assert.ok(!JSON.stringify(calls).includes('74123456789012340'))
     assert.equal(calls[0].payload.text, 'hi')
     assert.equal(calls[1].payload.text, 'plain DM')
     await assert.rejects(access(join(dataDir, 'ledger.json')))
@@ -596,6 +600,16 @@ bridge.run()
   assert.equal(await readFile(join(dataDir, 'session.json'), 'utf8'), session)
   await worker.request('personalWeb.logout')
   assert.equal((await complete(calls[0].request_id)).code, 'unavailable')
+  // Contract: legal inline/omitted completes in abnormal states (reconnecting succeeded above;
+  // already_settled, unknown id, disconnected) report their real cause and never masquerade as forbidden.
+  for (const mode of ['inline', undefined]) {
+    for (const [id, code] of [[calls[1].request_id, 'unavailable'], ['pweb_unknown', 'unavailable']]) {
+      const outcome = await complete(id, mode)
+      assert.equal(outcome.code, code, String(mode))
+      assert.notEqual(outcome.code, 'forbidden')
+    }
+  }
+  assert.equal((await complete(calls[1].request_id, 'thread')).code, 'forbidden')
   await assert.rejects(access(join(dataDir, 'session.json')))
 })
 
