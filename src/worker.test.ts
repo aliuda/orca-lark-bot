@@ -1,9 +1,14 @@
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { BotDispatchOptions, BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
 import type { LarkIncomingMessage } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
+import type { PlanUsageOptions, PlanUsageSnapshot } from './plan-usage'
 import { buildSetupChecklist } from './setup-guide'
 import { STORAGE_KEYS } from './store'
 import * as main from './worker'
@@ -1326,4 +1331,144 @@ test('defaults requestTimeoutSec to 600s and validates/persists bridge.updateSet
   assert.equal((await worker.request('bridge.updateSettings', { requestTimeoutSec: 3600 })).requestTimeoutSec, 3600)
 
   await worker.deactivate()
+})
+
+test('/plan-usage answers the Owner DM without a Bot, off the ACK path, and nobody else reaches the lookup', async () => {
+  const transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
+  const { dispatcher, dispatched } = makeMockDispatcher()
+  const calls: PlanUsageOptions[] = []
+  let lookup: () => Promise<PlanUsageSnapshot> = async () => { throw new Error('unset') }
+  setWorkerTestOverrides({
+    createTransport: async () => transport,
+    createDispatcher: () => dispatcher,
+    startCallbackServer: false,
+    getPlanUsage: (options) => {
+      calls.push(options)
+      return lookup()
+    }
+  })
+  const host = mockHost({
+    settings: {
+      appId: 'cli_team_app', domain: 'https://open.feishu.cn', targetBot: 'MyBot',
+      webhookUrl: 'https://orca.local/webhook/mock', allowedChatIds: 'oc_team_group',
+      groupMemberChatIds: 'oc_team_group', allowOwnerInUnlistedGroups: true, autoConnect: true
+    },
+    secrets: { [SECRET_APP_SECRET]: 'sec_test_123' }
+  })
+  const worker = await mountWorker(main, { host })
+  const engine = getActiveBridgeController()!.engine
+  const { code } = await worker.request('bridge.generatePairingCode')
+  await engine.handleIncomingMessage(makeMessage({ messageId: 'om_pair', rawSenderType: 'user', text: `/pair ${code}` }))
+  const command = (messageId: string, extra: Partial<LarkIncomingMessage> = {}) =>
+    makeMessage({ messageId, rawSenderType: 'user', text: '/plan-usage', ...extra })
+
+  // Acceptance (what the ACK waits for) resolves while the lookup is still pending.
+  let release: (snapshot: PlanUsageSnapshot) => void = () => undefined
+  lookup = () => new Promise((resolve) => { release = resolve })
+  const snapshot: PlanUsageSnapshot = {
+    fetchedAt: Date.now(), cached: false, sourceErrors: [],
+    accounts: [{ id: 'a', provider: 'p', label: 'Plan A', windows: [{ usedPercent: 62, windowMinutes: 300 }] }]
+  }
+  const accepted = await engine.acceptIncomingMessage(command('om_usage_1'))
+  assert.equal(transport.cardReplies.length, 0)
+  release(snapshot)
+  assert.deepEqual(await accepted.completion, { handled: true, reason: 'plan_usage' })
+  assert.equal(transport.cardReplies.length, 1)
+  assert.equal(transport.cardReplies[0].targetMessageId, 'om_usage_1')
+  assert.match(cardText(transport.cardReplies[0].card), /Plan A[\s\S]*62%/)
+
+  // A redelivery is deduplicated; `refresh` is passed on.
+  assert.equal((await engine.handleIncomingMessage(command('om_usage_1'))).reason, 'duplicate_message')
+  lookup = async () => snapshot
+  await engine.handleIncomingMessage(command('om_usage_2', { text: '/plan-usage refresh' }))
+  assert.deepEqual(calls.map((c) => c.forceRefresh), [false, true])
+
+  // An unexpected failure becomes a fixed text that carries nothing of the error.
+  lookup = async () => { throw new Error('secret=abcdef123456 owner@example.com') }
+  await engine.handleIncomingMessage(command('om_usage_3'))
+  assert.equal(transport.textReplies.at(-1)?.text, '额度查询失败，请稍后重试。')
+  assert.equal(dispatched.length, 0)
+
+  // Nobody else gets there: other DMs, a mismatched DM chat, and every group variant.
+  const before = calls.length
+  const cards = transport.cardReplies.length
+  lookup = async () => snapshot
+  const at = { mentions: [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'MyBot' }], text: '@_user_1 /plan-usage' }
+  await engine.handleIncomingMessage(command('om_no_1', { senderOpenId: 'ou_peer', chatId: 'oc_dm_peer' }))
+  await engine.handleIncomingMessage(command('om_no_2', { chatId: 'oc_dm_other' }))
+  let index = 3
+  for (const chatId of ['oc_team_group', 'oc_unlisted']) {
+    for (const senderOpenId of ['ou_owner_1', 'ou_peer']) {
+      for (const extra of [{}, at]) {
+        await engine.handleIncomingMessage(
+          command(`om_no_${index++}`, { chatType: 'group', chatId, senderOpenId, ...extra })
+        )
+      }
+    }
+  }
+  assert.equal(calls.length, before)
+  assert.equal(transport.cardReplies.length, cards)
+
+  // The Owner is revoked while the lookup runs: the result is dropped.
+  lookup = () => new Promise((resolve) => { release = resolve })
+  const late = await engine.acceptIncomingMessage(command('om_usage_4'))
+  await worker.request('bridge.revokePairing')
+  release(snapshot)
+  await late.completion
+  assert.equal(transport.cardReplies.length, cards)
+  await worker.deactivate()
+})
+
+test('/plan-usage on the personal Web channel never reaches the lookup', async () => {
+  // Offline sidecar: the account itself sends the command in a DM and a group, bare and with @self.
+  const sidecar = `
+    const frame = (data) => console.log(JSON.stringify(data))
+    require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+      const { cmd, id } = JSON.parse(line)
+      frame({ id, ok: true, result: { installed: true, logged_in: true, connected: true, user_id: 'self' } })
+      if (cmd !== 'connect') return
+      let n = 0
+      const message = (data) => frame({ event: 'message', self_user_id: 'self', sender_type: 'user', sender_id: 'self',
+        is_backfill: false, chat_id: 'personal-chat', chat_type: 'group', create_time_ms: Date.now(), message_id: 'm' + n++, ...data })
+      for (const chat of [{}, { chat_type: 'p2p', chat_id: 'personal-dm' }]) {
+        message({ ...chat, text: '/plan-usage' })
+        message({ ...chat, text: '/plan-usage refresh' })
+        message({ ...chat, text: '@Me /plan-usage', at_self: true, self_tags: ['@Me'] })
+      }
+      message({ text: '/MyBot marker' })
+    })`
+  const dataDir = await mkdtemp(join(tmpdir(), 'plan-usage-pweb-'))
+  const { dispatcher, dispatched } = makeMockDispatcher()
+  let lookups = 0
+  setWorkerTestOverrides({
+    createTransport: async () => new MockLarkTransport({ botOpenId: 'ou_bot_demo' }),
+    createDispatcher: () => dispatcher,
+    startCallbackServer: false,
+    yieldWindowMs: 0,
+    personalWeb: { dataDir, spawn: () => spawn('node', ['-e', sidecar], { cwd: dataDir }) },
+    getPlanUsage: async () => {
+      lookups++
+      return { fetchedAt: 0, cached: false, accounts: [], sourceErrors: [] }
+    }
+  })
+  try {
+    const host = mockHost({
+      settings: {
+        appId: 'cli_team_app', targetBot: 'MyBot', webhookUrl: 'https://orca.local/webhook/mock',
+        personalWebEnabled: true, autoConnect: true
+      },
+      secrets: { [SECRET_APP_SECRET]: 'sec_test_123' }
+    })
+    const worker = await mountWorker(main, { host })
+    const deadline = Date.now() + 6000
+    while (!dispatched.some((d) => d.payload.text.includes('marker'))) {
+      assert.ok(Date.now() < deadline, 'the personal channel processed every message')
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    assert.equal(lookups, 0)
+    await worker.deactivate()
+  } finally {
+    await main.deactivate()
+    await rm(dataDir, { recursive: true, force: true })
+  }
 })

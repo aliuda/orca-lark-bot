@@ -6,6 +6,10 @@ declare const process: {
   readonly pid: number
   readonly env: Record<string, string | undefined>
   cwd(): string
+  /** Undefined on Windows. */
+  getuid?(): number
+  /** A negative pid signals the whole process group. Throws when it no longer exists. */
+  kill(pid: number, signal: string): boolean
 }
 
 type NodeBufferEncoding = 'utf8' | 'base64' | 'base64url' | 'hex'
@@ -94,11 +98,12 @@ declare module 'node:fs/promises' {
   }
   /** `flags`: a string mode, or a bitmask of `node:fs` `constants.O_*`. */
   export function open(path: string, flags: 'wx' | 'r' | number, mode?: number): Promise<FileHandle>
-  export function readdir(path: string): Promise<string[]>
+  export function readdir(path: string, options?: { recursive?: boolean }): Promise<string[]>
   export interface Stats {
     mtimeMs: number
     size: number
     mode: number
+    uid: number
     dev: number
     ino: number
     isFile(): boolean
@@ -151,6 +156,8 @@ declare module 'node:path' {
 
 declare module 'node:child_process' {
   export interface ChildProcessWithoutNullStreams {
+    /** Undefined when the process could not be spawned. */
+    readonly pid?: number
     stdin: { write(chunk: string): boolean; end(): void; on(event: 'error', listener: () => void): void }
     stdout: {
       on(event: 'error', listener: () => void): void
@@ -170,6 +177,6 @@ declare module 'node:child_process' {
   export function spawn(
     command: string,
     args: readonly string[],
-    options?: { env?: Record<string, string | undefined>; cwd?: string; stdio?: ['pipe', 'pipe', 'pipe'] }
+    options?: { env?: Record<string, string | undefined>; cwd?: string; detached?: boolean; stdio?: ['pipe', 'pipe', 'pipe'] }
   ): ChildProcessWithoutNullStreams
 }

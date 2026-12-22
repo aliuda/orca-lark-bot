@@ -45,6 +45,12 @@ export function isPairCommand(text: string): boolean {
   return /^\/pair(?=$|[\s:：])/i.test(text.trim())
 }
 
+/** Matches exactly `/plan-usage` or `/plan-usage refresh` (any case). */
+export function parsePlanUsageCommand(text: string): { forceRefresh: boolean } | null {
+  const match = /^\/plan-usage(\s+refresh)?$/i.exec(text.trim())
+  return match ? { forceRefresh: Boolean(match[1]) } : null
+}
+
 /** Matches `/pair 123456` or raw `123456` in a DM. */
 export function extractPairingAttempt(text: string): string | null {
   const clean = text.trim()
@@ -242,6 +248,12 @@ export type GuardDecision =
       replyText: string
       /** `code`: a valid `/pair` code; `prebound`: sender matched the one-click creator's open_id. */
       via: 'code' | 'prebound'
+    }
+  | {
+      /** Answered by the plugin itself in the paired Owner's DM; never reaches a Bot. */
+      action: 'plugin_command'
+      command: 'plan_usage'
+      forceRefresh: boolean
     }
   | {
       action: 'reply_only'
@@ -470,6 +482,27 @@ function evaluateUnpairedDm(msg: LarkIncomingMessage, ctx: GuardContext): GuardD
 }
 
 /**
+ * `/plan-usage` discloses account data, so it re-checks the whole pairing instead of relying on the
+ * caller's branch: the Owner, in the paired DM, under the paired app. A mismatch is refused here
+ * and never falls through to a Bot.
+ */
+function evaluatePlanUsage(forceRefresh: boolean, msg: LarkIncomingMessage, ctx: GuardContext): GuardDecision {
+  const { ownerOpenId, ownerDmChatId, pairingAppId } = ctx.ownerState
+  if (msg.rawSenderType !== undefined && msg.rawSenderType !== 'user') {
+    return { action: 'ignore', reason: 'non_user_sender' }
+  }
+  if (msg.chatType !== 'p2p' || !ownerOpenId || msg.senderOpenId !== ownerOpenId ||
+      (pairingAppId && pairingAppId !== ctx.appId) || (ownerDmChatId && ownerDmChatId !== msg.chatId)) {
+    return {
+      action: 'reply_only',
+      reason: 'unauthorized_sender',
+      replyText: '`/plan-usage` 只在已配对 Owner 的私聊中可用。当前私聊与配对记录不一致，请在 Orca 右侧「Lark Bot」面板重新配对。'
+    }
+  }
+  return { action: 'plugin_command', command: 'plan_usage', forceRefresh }
+}
+
+/**
  * Evaluates access control, 6-digit DM owner pairing, already-paired `/pair` interception,
  * DM direct passthrough + `/<BotName>` multi-bot routing, and opt-in group allowlist rules:
  * Owner `@bot <request>` (default Bot, or the thread's Bot) and `@bot /<BotName> ...`, Owner-only
@@ -518,6 +551,9 @@ export function evaluateIncomingMessage(
           '你的飞书账号已完成 Owner 配对，直接发消息即可与机器人对话；如需换绑请在 Orca 右侧「Lark Bot」面板撤销配对。'
       }
     }
+
+    const planUsage = parsePlanUsageCommand(msg.text)
+    if (planUsage) return evaluatePlanUsage(planUsage.forceRefresh, msg, ctx)
 
     // Paired Owner DM: match `/<BotName>` route if present, otherwise route to default `targetBot`.
     const routeMatch = extractBotRouteCommand(msg.text, routes)
