@@ -35,6 +35,7 @@ import {
 } from './lark/owner-watch'
 import type { LarkTransport, LarkTransportStatus } from './lark/types'
 import { currentModuleUrl, resolvePluginDir, UNRESOLVED_PLUGIN_DIR, type PluginDirInfo } from './plugin-dir'
+import { createPlanUsageCollector, type PlanUsageOptions, type PlanUsageSnapshot } from './plan-usage'
 import { SidecarManager, type SidecarOptions } from './personal/sidecar-manager'
 import { OfficialYield } from './personal/official-yield'
 import type { RouteEditResult, ScopeHelper, SettingsPatch } from './protocol'
@@ -101,6 +102,8 @@ export interface WorkerTestOverrides {
   watchProtectedDirs?: string[]
   /** Mock fetch/sleep/clock for the one-click app creation client. */
   registrationClient?: AppRegistrationClientOptions
+  /** Stands in for the `/plan-usage` sources (local HTTP, subprocess, session logs). */
+  getPlanUsage?: (options: PlanUsageOptions) => Promise<PlanUsageSnapshot>
   /** Skips on-disk plugin folder detection. */
   pluginDir?: PluginDirInfo
 }
@@ -296,6 +299,7 @@ export class BridgeWorkerController {
       getConnectionSnapshot: () => this.buildConnectionSnapshot(),
       getRegistrationSnapshot: () => this.registration,
       getSetupSnapshot: () => this.buildSetupSnapshot(),
+      getPlanUsage: overrides?.getPlanUsage ?? createPlanUsageCollector(),
       onSnapshotChanged: (snapshot) => {
         this.pushSnapshot(snapshot)
         void this.syncStatusBar(snapshot)

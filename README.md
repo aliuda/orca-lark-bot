@@ -304,6 +304,65 @@ lark-cli application +slash-command-create --command ayuta --description "Ask ay
 
 指令名需与 `targetBot` / `botRoutes` 中的 Bot 名一致。插件面板未内置注册按钮：这属于一次性的应用管理操作，且需额外的应用管理权限，放进常驻桥接里得不偿失。
 
+### 订阅额度查询 `/plan-usage`
+
+已配对 Owner 在机器人私聊里发送 `/plan-usage`，插件直接回一张额度卡：各账号已用比例、消耗进度（相对时间窗口超前 / 正常 / 偏慢）和重置时间。查询不唤醒 Bot，不消耗模型 token。结果缓存 45 秒，发送 `/plan-usage refresh` 强制刷新。群聊（包括 Owner 自己 `@机器人`）、非 Owner 私聊和个人账号 Web 通道都不会触发查询。
+
+内置来源都在本机读取，不需要凭证，也不读取任何登录文件：
+
+- 本机 Magpie 的额度接口（`127.0.0.1:3425`）
+- `agy usage --json`（未安装时跳过）
+- 最近的 Codex 会话日志（`~/.codex/sessions`，没有时跳过）
+
+其他来源可写进可选文件 `~/.orca-lark-bot-bridge/plan-usage-sources.json`，最多 8 个。文件须属于当前用户，且 group / other 不可写（`chmod 600`）：
+
+```json
+{
+  "sources": [
+    {
+      "type": "http_json",
+      "id": "my-api",
+      "name": "My API",
+      "url": "https://quota.example.com/usage",
+      "headers": { "Authorization": "Bearer <token>" },
+      "timeoutMs": 6000
+    },
+    {
+      "type": "command",
+      "id": "my-script",
+      "name": "My Script",
+      "command": "/Users/me/bin/usage.sh",
+      "args": ["--json"],
+      "envAllowlist": ["MY_API_KEY"]
+    }
+  ]
+}
+```
+
+- `timeoutMs` 默认 6000，最大 8000。返回内容不超过 1 MB。
+- `http_json` 发 GET 请求，拒绝重定向。
+- `command` 必须是绝对路径的可执行文件，属于当前用户，group / other 不可写，所在目录不能对所有人可写。它不经过 shell，只拿到 `PATH`、`HOME`、`USER`、`LANG`、`TZ` 和 `envAllowlist` 列出的变量，超时后整个进程组会被结束。
+
+两种来源都返回同样的 JSON。每个窗口可以写百分比（`usedPercent`，0–100），也可以写金额或用量（`usedAmount` / `limitAmount` / `unit`）。时间用 ISO 8601 或 Unix 时间戳，`packKind` 可选 `periodic` / `monthly` / `addon`：
+
+```json
+{
+  "accounts": [
+    {
+      "label": "Team plan",
+      "plan": "pro",
+      "sampledAt": "2026-01-01T08:00:00Z",
+      "windows": [
+        { "usedPercent": 62, "windowMinutes": 300, "resetsAt": "2026-01-01T10:00:00Z" },
+        { "usedAmount": 12.5, "limitAmount": 50, "unit": "USD", "packKind": "monthly" }
+      ]
+    }
+  ]
+}
+```
+
+某个来源失败或超时只在卡片上显示一行原因，不影响其他来源。邮箱、链接和密钥会在显示前去掉。
+
 ### 请求超时（可选）
 
 Bot 未通过 MCP 回调完成/失败时，桥接会在 **`requestTimeoutSec`** 秒后将请求标记为超时并更新飞书卡片。默认 **600 秒（10 分钟）**，可设范围 `5–3600`。可在 Orca 设置 → Plugins → **Lark Bot Bridge** → **Request Timeout (seconds)** 修改，或在右侧 `Lark Bot` 面板的 **Request Timeout (s)** 输入框中填写后点击「保存基础配置」（通过 `bridge.updateSettings` 校验并持久化，仅对新请求生效）。超时后 Bot 若仍调用 `lark_bridge_complete` / `lark_bridge_fail`，结果会以新消息发到原会话（同样受上述安全边界约束），Bot 也会在工具结果中得知是以新消息送达。

@@ -81,6 +81,7 @@ import type {
 import { isReplyTargetGone } from './lark/types'
 import { groupSanitizer, groupTargets, historyIdentity, mentionContent, validMentions, type GroupSelector, type NotifyInput } from './lark/group-targets'
 import { redactSecrets } from './lark/redact'
+import { buildPlanUsageCard, type PlanUsageOptions, type PlanUsageSnapshot } from './plan-usage'
 import { captionPayloadRefusal, imageMessageContent, readLocalImage } from './send-image'
 import {
   botTagColor,
@@ -272,6 +273,8 @@ export interface BridgeEngineOptions {
   getRegistrationSnapshot?: () => AppRegistrationSnapshot
   /** Setup wizard facts (plugin folder, MCP bridge liveness). */
   getSetupSnapshot?: () => SetupSnapshot
+  /** Quota lookup behind the Owner-DM `/plan-usage` command. */
+  getPlanUsage?: (options: PlanUsageOptions) => Promise<PlanUsageSnapshot>
   onSnapshotChanged?: (snapshot: BridgeSnapshot) => void
   onNotify?: (title: string, body: string) => void
   now?: () => number
@@ -570,6 +573,7 @@ export class BridgeEngine {
   private readonly getConnectionSnapshot: () => ConnectionSnapshot
   private readonly getRegistrationSnapshot: () => AppRegistrationSnapshot
   private readonly getSetupSnapshot: () => SetupSnapshot
+  private readonly getPlanUsage?: BridgeEngineOptions['getPlanUsage']
   private readonly onSnapshotChanged?: (snapshot: BridgeSnapshot) => void
   private readonly onNotify?: (title: string, body: string) => void
   private readonly now: () => number
@@ -590,6 +594,8 @@ export class BridgeEngine {
   private readonly progressThrottles = new Map<string, ProgressThrottle>()
   /** Set first thing in `dispose()`: no timer may be armed or fire, and no progress PATCH sent, after it. */
   private disposed = false
+  /** Aborted by `dispose()`, so a running quota lookup does not outlive the engine. */
+  private readonly planUsageAbort = new AbortController()
   /** Progress PATCHes still on the wire; `drainProgressFlushes()` waits for them on shutdown. */
   private readonly inFlightProgressPatches = new Set<Promise<void>>()
   private guardChain: Promise<unknown> = Promise.resolve()
@@ -651,6 +657,7 @@ export class BridgeEngine {
     this.getConnectionSnapshot = options.getConnectionSnapshot
     this.getRegistrationSnapshot = options.getRegistrationSnapshot ?? (() => IDLE_REGISTRATION)
     this.getSetupSnapshot = options.getSetupSnapshot ?? (() => UNRESOLVED_SETUP)
+    this.getPlanUsage = options.getPlanUsage
     this.onSnapshotChanged = options.onSnapshotChanged
     this.onNotify = options.onNotify
     this.now = options.now ?? (() => Date.now())
@@ -691,6 +698,7 @@ export class BridgeEngine {
 
   dispose(): void {
     this.disposed = true
+    this.planUsageAbort.abort()
     for (const timer of this.timers.values()) {
       clearTimeout(timer)
     }
@@ -1414,6 +1422,10 @@ export class BridgeEngine {
       }
     }
 
+    if (decision.action === 'plugin_command') {
+      return { completion: this.replyPlanUsage(msg, decision.forceRefresh, settings, ownerState, transport) }
+    }
+
     if (decision.action === 'reply_only') {
       this.emitSnapshot()
       return {
@@ -1503,6 +1515,37 @@ export class BridgeEngine {
       this.log(`group discovery write failed: ${errText(err)}`)
     })
     return { completion: Promise.all([dispatched, discovered]).then(([result]) => result) }
+  }
+
+  /** Phase 2 of `/plan-usage`: query the quotas and answer the Owner's DM. No Bot is involved. */
+  private async replyPlanUsage(
+    msg: LarkIncomingMessage,
+    forceRefresh: boolean,
+    settings: BridgeSettings,
+    ownerState: OwnerPairingState,
+    transport: LarkTransport | null
+  ): Promise<IncomingResult> {
+    const result: IncomingResult = { handled: true, reason: 'plan_usage' }
+    if (!transport || !this.getPlanUsage) return result
+    const pairing = ownerPairingRevision(settings, ownerState)
+    const target = { messageId: msg.messageId, replyInThread: false, uuid: `plan-${msg.messageId}`.slice(0, 50) }
+    try {
+      let card: Record<string, unknown> | undefined
+      try {
+        card = buildPlanUsageCard(
+          await this.getPlanUsage({ forceRefresh, signal: this.planUsageAbort.signal }), this.now()
+        )
+      } catch (err) {
+        this.log(`plan usage lookup failed: ${redactSecrets(errText(err)).slice(0, 200)}`)
+      }
+      // The lookup takes seconds: an Owner unpaired or replaced meanwhile gets no account data.
+      if (this.disposed || ownerPairingRevision(this.getSettings(), this.store.getOwnerState()) !== pairing) return result
+      if (card) await transport.replyCard({ ...target, card })
+      else await transport.replyText({ ...target, text: '额度查询失败，请稍后重试。' })
+    } catch (err) {
+      this.log(`plan usage reply failed for message_id=${msg.messageId}: ${redactSecrets(errText(err)).slice(0, 200)}`)
+    }
+    return result
   }
 
   /** Default route + `/<BotName>` routes, with the group's own webhook applied to the default Bot. */
