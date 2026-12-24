@@ -241,4 +241,4 @@ No network is needed. `RealSeatbeltDshTests` runs the real DSH under `/usr/bin/s
 - the real health-check acceptance releasing held rows;
 - one-deadline timeout reaping and `run_root` deletion.
 
-The suite expects the pinned stack on this Mac and reports 0 skipped.
+The suite expects the pinned stack on this Mac and reports 0 skipped. `npm run verify` runs it last (`npm run test:broker`), so the full gate needs that stack too: macOS, Node and DSH 0.2.2-rc.5 at the default Homebrew paths.
