@@ -24,7 +24,9 @@ Needs `orca`, Node 20.6+ and `python3`. This copies your change, committed or no
 ```sh
 T=$(mktemp -d); mkdir "$T/repo" "$T/home"; echo "copy: $T"
 echo "--- not committed:"; git status --short --ignored
-( export GIT_INDEX_FILE="$T/index"; git read-tree HEAD && git add -A && git archive "$(git write-tree)" ) | tar -x -C "$T/repo"
+cp -p "$(git rev-parse --git-path index)" "$T/index"
+TREE=$(export GIT_INDEX_FILE="$T/index"; git add -A && git write-tree); echo "checked tree: $TREE"
+git archive "$TREE" | tar -x -C "$T/repo"
 (
 cd "$T/repo" || exit 1
 orca plugin inspect . --json > "$T/inspect.json"; echo "inspect exit=$?"; grep '"message"' "$T/inspect.json"
@@ -34,7 +36,9 @@ grep -E '^ℹ (pass|fail|cancelled|skipped|todo)|# (SKIP|TODO)|"(scenario|issues
 )
 ```
 
-First read the "not committed" list. `!!` files are ignored by git and were **not** checked: if your change needs one, the result does not count. `??` files were checked but are missing from your commit until you `git add` them.
+First read the "not committed" list. `!!` files are ignored by git and were **not** checked: if your change needs one, the result does not count.
+
+After committing, run `git rev-parse 'HEAD^{tree}'`. It must equal `checked tree`; if not, the commit is not what was checked (for example a file left out, or staged content that differs from the working file). Commit or move aside what is left, then run the block again.
 
 Pass means all of these:
 
