@@ -19,7 +19,7 @@ A copy of this plugin may be running in Orca on this machine and serving real Fe
 
 ## Full gate (every change)
 
-Needs `orca`, Node 20.6+ and `python3`. This copies your change, committed or not, to a temporary folder and checks it there, so your own files, `node_modules` and screenshots are never touched. The temporary `HOME` keeps a faulty change from overwriting the live bridge state in `~/.orca-lark-bot-bridge`.
+Needs `orca`, Node 20.6+, `python3` and, for the triage broker suite, the [pinned macOS stack](../../../tools/lark-triage-broker/README.md#tests). Allow a few minutes before timing out. This copies your change, committed or not, to a temporary folder and checks it there, so your own files, `node_modules` and screenshots are never touched. The temporary `HOME` keeps a faulty change from overwriting the live bridge state in `~/.orca-lark-bot-bridge`.
 
 ```sh
 T=$(mktemp -d); mkdir "$T/repo" "$T/home"; echo "copy: $T"
@@ -32,7 +32,7 @@ cd "$T/repo" || exit 1
 orca plugin inspect . --json > "$T/inspect.json"; echo "inspect exit=$?"; grep '"message"' "$T/inspect.json"
 npm install --no-package-lock --no-audit --no-fund > "$T/install.log" 2>&1; echo "install exit=$?"
 HOME="$T/home" npm run verify > "$T/verify.log" 2>&1; echo "verify exit=$?"
-grep -E '^ℹ (pass|fail|cancelled|skipped|todo)|# (SKIP|TODO)|"(scenario|issues|warnings)":|^Ran |^OK|^FAILED|✖|error TS' "$T/verify.log"
+grep -E '^ℹ (pass|fail|cancelled|skipped|todo)|# (SKIP|TODO)|"(scenario|issues|warnings)":|^Ran |^OK|^FAILED|^(FAIL|ERROR):|✖|error TS' "$T/verify.log"
 )
 ```
 
@@ -43,7 +43,7 @@ After committing, run `git rev-parse 'HEAD^{tree}'`. It must equal `checked tree
 Pass means all of these:
 
 - All three exits are 0. `inspect` hashes files the way install does and rejects symlinks, which `validate` misses. The `verify` steps are chained, so a failure hides every later step.
-- `fail 0`, `cancelled 0`, `skipped 0` and `todo 0` for the TypeScript tests, and a bare `OK` for the sidecar tests. The gate exits 0 even when tests are skipped: report each `# SKIP`, `# TODO` or `OK (skipped=N)` as **not verified**, not as a pass.
+- `fail 0`, `cancelled 0`, `skipped 0` and `todo 0` for the TypeScript tests, and two `Ran N tests` lines, sidecar then broker, each followed by a bare `OK`. The gate exits 0 even when tests are skipped: report each `# SKIP`, `# TODO` or `OK (skipped=N)` as **not verified**, not as a pass.
 - Every panel scenario lists `"issues": []` and `"warnings": []`.
 
 After a fix, run the block again: the copy does not follow your edits. `package.json` lists the steps; to repeat one alone, run it inside `$T/repo`.
@@ -59,7 +59,6 @@ Run these from the repo root. They leave no files there.
 | `scripts/mcp-bridge.mjs`, `src/bot/` | Drive the MCP bridge |
 | `sidecar/personal-web/` | Drive the sidecar |
 | `scripts/personal-web.mjs` | Drive the personal-web CLI: the gate does **not** load it |
-| `tools/lark-triage-broker/` | Broker suite: `npm run verify` does **not** run it |
 | Docs only | Run any command you changed |
 
 ### Drive the MCP bridge
@@ -94,15 +93,6 @@ cat "$T/orca.log" "$T/python3.log"; rm -rf "$T"
 ```
 
 Pass: every exit is 0, each action prints `"state":"stub"`, and the logs show `personalWeb.status`, then `status` and `enable`, then `disable`, then `logout`, plus one `installer.py --prepare`. **Not verified** by this: `login` (needs a terminal and a QR scan) and the real worker's answers.
-
-### Broker suite
-
-```sh
-/usr/bin/python3 -B -m unittest discover -s tools/lark-triage-broker
-```
-
-It needs the pinned macOS stack described in [its README](../../../tools/lark-triage-broker/README.md#tests).
-Known failure on unmodified code: `test_selftest_privacy`. Its fixture timestamp in `selftest.py` is fixed at 2026-11-26 and the broker drops messages older than 25 days. Any other failure is yours. Delete this note once the fixture is fixed.
 
 ### Panel screenshot
 
