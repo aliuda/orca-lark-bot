@@ -314,8 +314,12 @@ class SchemaTests(unittest.TestCase):
         mixed["body"]["triggers"][0]["create_time_ms"] = T0 - 26 * broker_db.DAY_MS
         self.assertEqual(broker_db.admit_watch(self.conn, mixed, T0), "admitted")
         self.assertEqual([r[0] for r in self.conn.execute("SELECT entity_key FROM entity ORDER BY 1")], ["im:om_m_new"])
-        edge = make_envelope(["om_edge"], produced_at_ms=T0 - broker_db.STALE_IM_MS + 1000)
+        # The trigger is 1 s older than its envelope: exactly 25 days old is fresh, 1 ms more is stale.
+        limit = 25 * broker_db.DAY_MS
+        edge = make_envelope(["om_edge"], produced_at_ms=T0 - limit + 1000)
         self.assertEqual(broker_db.admit_watch(self.conn, edge, T0), "admitted")
+        past = make_envelope(["om_past"], produced_at_ms=T0 - limit + 999)
+        self.assertEqual(broker_db.admit_watch(self.conn, past, T0), "stale")
 
     def test_per_observation_retry_exhaustion(self) -> None:
         green(self.conn)

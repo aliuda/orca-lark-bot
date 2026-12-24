@@ -9,7 +9,8 @@
     "check": "orca plugin check . --json",
     "test": "orca plugin test . --json",
     "test:sidecar": "python3 -B -m unittest discover -s sidecar/personal-web",
-    "verify": "npm run types && npm run typecheck && npm run validate && npm run check && npm test && npm run test:sidecar",
+    "test:broker": "/usr/bin/python3 -B -m unittest discover -s tools/lark-triage-broker",
+    "verify": "npm run types && npm run typecheck && npm run validate && npm run check && npm test && npm run test:sidecar && npm run test:broker",
     "types": "orca plugin types ."
   },
   "devDependencies": {

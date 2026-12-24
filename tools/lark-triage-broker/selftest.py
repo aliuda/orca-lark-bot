@@ -30,6 +30,9 @@ APP_ID = "cli_selftest0000"
 EPOCH = "33333333-3333-4333-8333-333333333333"
 MOCK_HOST = "mock-messages.triage.test"
 MOCK_KEY = "selftest-key-not-a-secret"
+# The synthetic envelopes carry this fixed time, so a Broker that ingests one must run on a clock
+# pinned to it: on the wall clock the envelope would age past the stale-IM limit.
+T0_MS = 1_795_666_800_000
 
 SENTINELS = (
     "Bearer SENTINELbearer0123456789abcdef",
@@ -42,7 +45,7 @@ SENTINEL_MARKERS = ("SENTINELbearer", "hooks.sentinel.example", "ou_sentinel", "
 
 
 def make_envelope(message_ids: Sequence[str], text: str = "请帮忙看下合同", epoch: str = EPOCH, app_id: str = APP_ID,
-                  context_text: str = "上下文", text_mode: str = "full", produced_at_ms: int = 1_795_666_800_000) -> Dict[str, Any]:
+                  context_text: str = "上下文", text_mode: str = "full", produced_at_ms: int = T0_MS) -> Dict[str, Any]:
     delivery = "wch_" + hashlib.sha256(("|".join([app_id, "oc_selftest", "main", ",".join(sorted(message_ids))])).encode()).hexdigest()[:24]
     full = text_mode == "full"
     return {
@@ -77,7 +80,7 @@ def write_binding(root: str, app_id: str = APP_ID, epoch: Optional[str] = EPOCH,
     """The plugin's ``watch-binding.json`` (same shape as owner-watch.ts writeBindingDescriptor)."""
     path = os.path.join(root, "watch-binding.json")
     doc = {"schema_version": 1, "kind": "watch_binding", "active": active, "app_id": app_id, "paired": paired,
-           "pairing_epoch": epoch if paired else None, "watch_text_mode": text_mode, "updated_at_ms": 1_795_666_800_000}
+           "pairing_epoch": epoch if paired else None, "watch_text_mode": text_mode, "updated_at_ms": T0_MS}
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(doc, fh)
@@ -152,7 +155,8 @@ def privacy() -> bool:
             json.dump(dict(tb.DEFAULT_CONFIG, dsh={"base_url": "https://%s/anthropic" % MOCK_HOST, "model": dc.DEFAULT_MODEL,
                                                    "effort": "low", "keychain_service": "x", "keychain_account": "y"}), fh)
         fake = FakeClassifier({"om_priv_1": "needs_you"}, reason="审批 " + " ".join(SENTINELS))
-        b = tb.Broker(root, classifier_factory=lambda cfg, rubric: fake, key_loader=lambda cfg: MOCK_KEY, auto_probe=False)
+        b = tb.Broker(root, now=lambda: T0_MS / 1000.0, classifier_factory=lambda cfg, rubric: fake,
+                      key_loader=lambda cfg: MOCK_KEY, auto_probe=False)
         broker_db.set_health(b.conn, {"status": "green", "fingerprint": b.current_fingerprint(), "mode": "dsh",
                                       "context": b.context, "next_probe_ms": b.now_ms() + 10 ** 9})
         write_binding(root)
@@ -169,7 +173,7 @@ def privacy() -> bool:
 
 def retention() -> bool:
     conn = broker_db.connect_memory()
-    t0 = 1_795_666_800_000
+    t0 = T0_MS
     with broker_db.tx(conn):
         broker_db.set_health(conn, {"status": "green", "fingerprint": "fp", "mode": "dsh"})
     env = make_envelope(["om_ret_1"], text="SENTINELPEMBODY 合同")
