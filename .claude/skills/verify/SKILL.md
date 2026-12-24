@@ -13,37 +13,40 @@ A copy of this plugin may be running in Orca on this machine and serving real Fe
 
 - Work in a separate worktree, not in the folder Orca loaded the plugin from.
 - Do not run `orca plugin dev load|reload|unload|watch|request|emit|hook`, or `orca plugin restart|enable|disable|install|update|uninstall`.
-- Do not run `scripts/personal-web.mjs` with a real action: it calls the live worker.
+- Do not run `scripts/personal-web.mjs` with a real action, except against the stub below: it calls the live worker.
 - Do not start `scripts/mcp-bridge.mjs` without the `ORCA_LARK_BRIDGE_RUNTIME` override below: by default it connects to the live worker.
 - Do not send real Feishu messages. The tests use mock transports.
 
-## Set up
+## Full gate (every change)
 
-Needs `orca`, Node 20.6+ and `python3`. There is no lockfile, so stop npm from creating one:
-
-```sh
-npm install --no-package-lock --no-audit --no-fund
-```
-
-## Full gate (every code change)
-
-The temporary `HOME` keeps a faulty change from overwriting the live bridge state in `~/.orca-lark-bot-bridge`.
+Needs `orca`, Node 20.6+ and `python3`. This copies your change, committed or not, to a temporary folder and checks it there, so your own files, `node_modules` and screenshots are never touched. The temporary `HOME` keeps a faulty change from overwriting the live bridge state in `~/.orca-lark-bot-bridge`.
 
 ```sh
-T=$(mktemp -d); HOME="$T" npm run verify > "$T/verify.log" 2>&1; echo "exit=$?"
-grep -E '^ℹ (pass|fail|skipped)|"(scenario|issues|warnings)":|^Ran |^OK|^FAILED|✖|error TS' "$T/verify.log"
-echo "log: $T/verify.log"
+T=$(mktemp -d); mkdir "$T/repo" "$T/home"; echo "copy: $T"
+echo "--- not committed:"; git status --short --ignored
+( export GIT_INDEX_FILE="$T/index"; git read-tree HEAD && git add -A && git archive "$(git write-tree)" ) | tar -x -C "$T/repo"
+(
+cd "$T/repo" || exit 1
+orca plugin inspect . --json > "$T/inspect.json"; echo "inspect exit=$?"; grep '"message"' "$T/inspect.json"
+npm install --no-package-lock --no-audit --no-fund > "$T/install.log" 2>&1; echo "install exit=$?"
+HOME="$T/home" npm run verify > "$T/verify.log" 2>&1; echo "verify exit=$?"
+grep -E '^ℹ (pass|fail|cancelled|skipped|todo)|# (SKIP|TODO)|"(scenario|issues|warnings)":|^Ran |^OK|^FAILED|✖|error TS' "$T/verify.log"
+)
 ```
+
+First read the "not committed" list. `!!` files are ignored by git and were **not** checked: if your change needs one, the result does not count. `??` files were checked but are missing from your commit until you `git add` them.
 
 Pass means all of these:
 
-- `exit=0`. The steps are chained, so a failure hides every later step. `exit=127` with `tsc: command not found` means set-up was skipped.
-- `fail 0` for the TypeScript tests, and `OK` for the sidecar tests.
+- All three exits are 0. `inspect` hashes files the way install does and rejects symlinks, which `validate` misses. The `verify` steps are chained, so a failure hides every later step.
+- `fail 0`, `cancelled 0`, `skipped 0` and `todo 0` for the TypeScript tests, and a bare `OK` for the sidecar tests. The gate exits 0 even when tests are skipped: report each `# SKIP`, `# TODO` or `OK (skipped=N)` as **not verified**, not as a pass.
 - Every panel scenario lists `"issues": []` and `"warnings": []`.
 
-`package.json` lists the steps. After `npm run types` has run once, each can be run alone, for example `npm run typecheck`.
+After a fix, run the block again: the copy does not follow your edits. `package.json` lists the steps; to repeat one alone, run it inside `$T/repo`.
 
 ## Extra checks by kind of change
+
+Run these from the repo root. They leave no files there.
 
 | Changed | Also do |
 | --- | --- |
@@ -51,9 +54,9 @@ Pass means all of these:
 | `src/panel.tsx` | Cover the new state in `src/panel.check.ts`, read its `summary` in the log, then take a screenshot |
 | `scripts/mcp-bridge.mjs`, `src/bot/` | Drive the MCP bridge |
 | `sidecar/personal-web/` | Drive the sidecar |
+| `scripts/personal-web.mjs` | Drive the personal-web CLI: the gate does **not** load it |
 | `tools/lark-triage-broker/` | Broker suite: `npm run verify` does **not** run it |
-| `orca-plugin.json`, new or moved files | Package check |
-| Docs only | Package check; run any command you changed |
+| Docs only | Run any command you changed |
 
 ### Drive the MCP bridge
 
@@ -73,6 +76,21 @@ T=$(mktemp -d); printf '%s\n' '{"id":"1","command":"ping"}' '{"id":"2","command"
 
 Pass: a `ready` line, three responses with `"ok":true`, `exit=0`. This is offline; login and real messages need a personal account and are not covered.
 
+### Drive the personal-web CLI
+
+Fake `orca` and `python3` commands stand in, so nothing reaches the live worker or installs packages:
+
+```sh
+T=$(mktemp -d); N=$(command -v node)
+printf '%s\n' '#!/bin/sh' 'echo "$4 $5" >> "$0.log"' 'echo "{\"ok\":true,\"result\":{\"name\":\"$5\",\"result\":{\"enabled\":true,\"state\":\"stub\"}}}"' > "$T/orca"
+printf '%s\n' '#!/bin/sh' 'echo "$@" >> "$0.log"' > "$T/python3"; cp "$T/orca" "$T/orca-dev"; chmod +x "$T/orca" "$T/orca-dev" "$T/python3"
+node --check scripts/personal-web.mjs; echo "syntax exit=$?"
+for a in status enable disable logout; do HOME="$T" PATH="$T:/usr/bin:/bin" ORCA_CLI_COMMAND="$T/orca" "$N" scripts/personal-web.mjs $a; echo "$a exit=$?"; done
+cat "$T/orca.log" "$T/python3.log"; rm -rf "$T"
+```
+
+Pass: every exit is 0, each action prints `"state":"stub"`, and the logs show `personalWeb.status`, then `status` and `enable`, then `disable`, then `logout`, plus one `installer.py --prepare`. **Not verified** by this: `login` (needs a terminal and a QR scan) and the real worker's answers.
+
 ### Broker suite
 
 ```sh
@@ -82,33 +100,19 @@ Pass: a `ready` line, three responses with `"ok":true`, `exit=0`. This is offlin
 It needs the pinned macOS stack described in [its README](../../../tools/lark-triage-broker/README.md#tests).
 Known failure on unmodified code: `test_selftest_privacy`. Its fixture timestamp in `selftest.py` is fixed at 2026-11-26 and the broker drops messages older than 25 days. Any other failure is yours. Delete this note once the fixture is fixed.
 
-### Package check
-
-`orca plugin inspect` hashes files the way install does. It rejects symlinks that `validate` misses, including those in `node_modules`, so run it on a clean export of the **committed** tree:
-
-```sh
-T=$(mktemp -d); git archive HEAD | tar -x -C "$T"; orca plugin inspect "$T" --json > "$T.json"; echo "exit=$?"; rm -rf "$T" "$T.json"
-```
-
-Pass: `exit=0`. Do not commit symlinks.
-
 ### Panel screenshot
 
 **Not verified:** Orca refused this command because its window was visible. It only works while the window is hidden or minimized. Do not hide the window or take focus yourself; if it is refused, report the screenshot as not done and rely on the scenario `summary` in the gate log.
 
 ```sh
-orca plugin shot . --scenario paired_idle --json
+orca plugin shot . --scenario paired_idle --out "$(mktemp -d)/panel.png" --json
 ```
 
-It should write a PNG under `.orca/shots/`; open it and look. Always pass `--scenario`: without it the command captures the live panel, with real data.
+It should print the `path` of a PNG; open it and look. Always pass `--scenario`: without it the command captures the live panel, with real data.
 
 ## Clean up
 
-```sh
-rm -rf node_modules .orca; git status --short
-```
-
-Also delete the gate's `$T` folder. Only your intended files should remain in the status.
+Delete only the temporary folder printed as `copy:` (and the screenshot's, if any). Do not delete `node_modules` or `.orca` in the repo: they are not from this run.
 
 ## Report
 
