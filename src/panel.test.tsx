@@ -827,7 +827,7 @@ test('PR-UX2 routes zone: table with provenance/status and group overrides, issu
     hasAppSecret: true,
     routes: [
       { name: 'MyBot', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: true, provenance: '默认', verifiedAt: '2026-12-10T08:00:00.000Z' },
-      { name: 'Rotta', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: false, provenance: 'botRoutes 第 1 行' },
+      { name: 'DemoBot', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: false, provenance: 'botRoutes 第 1 行' },
       { name: 'ftp', webhookConfigured: true, webhookUrlPreview: 'ftp://x.test/…', isDefault: false, provenance: 'botRoutes 第 4 行', webhookInvalid: true }
     ],
     routeIssues: [
@@ -876,7 +876,7 @@ test('PR-UX2 routes zone: table with provenance/status and group overrides, issu
   const table = view.find({ type: 'Table', label: 'Bot 路由' })
   assert.ok(table)
   assert.equal(table.props.selectionMode, 'single')
-  assert.deepEqual(view.rowsOf(table), ['route:MyBot', 'route:Rotta', 'route:ftp', 'group:oc_team_1'])
+  assert.deepEqual(view.rowsOf(table), ['route:MyBot', 'route:DemoBot', 'route:ftp', 'group:oc_team_1'])
   const rows = table.props.rows as Array<{ key: string; cells: Record<string, unknown>; disabled?: boolean }>
   assert.deepEqual(rows[0].cells, { bot: 'MyBot ★', webhook: 'https://hooks.orca.test/…', source: '默认', status: '✓ 已验证' })
   assert.equal(rows[1].cells.status, '○ 待验证', 'a valid route without a delivered reply is pending, not a failure')
@@ -906,9 +906,9 @@ test('PR-UX2 routes zone: table with provenance/status and group overrides, issu
   await view.selectRows(table, ['route:MyBot'])
   assert.ok(view.find({ text: /✓ 已验证 · 最近一次回复送达/ }))
   // Select a row: the editor shows its name and provenance; the URL field is empty (never echoed).
-  await view.selectRows(table, ['route:Rotta'])
+  await view.selectRows(table, ['route:DemoBot'])
   assert.ok(view.find({ text: /○ 待验证：还没有经这个地址送达的 Bot 回复/ }))
-  assert.equal(view.valueOf({ type: 'Input', label: 'Bot 名' }), 'Rotta')
+  assert.equal(view.valueOf({ type: 'Input', label: 'Bot 名' }), 'DemoBot')
   assert.equal(view.valueOf({ type: 'Input', label: 'Webhook URL' }), '')
   assert.equal(view.find({ type: 'Input', label: 'Webhook URL' })?.props.type, 'password')
   assert.equal(view.find({ type: 'Input', label: 'Webhook URL' })?.props.placeholder, '粘贴新地址，留空不变')
@@ -923,16 +923,16 @@ test('PR-UX2 routes zone: table with provenance/status and group overrides, issu
 
   // Rename only: empty URL means "keep".
   await view.type({ type: 'Input', label: 'Webhook URL' }, '', { replace: true })
-  await view.type({ type: 'Input', label: 'Bot 名' }, 'Rotta2', { replace: true })
+  await view.type({ type: 'Input', label: 'Bot 名' }, 'DemoBot2', { replace: true })
   await view.press({ text: '保存' })
-  assert.deepEqual(calls.at(-1), { method: 'upsert', input: { originalName: 'Rotta', botName: 'Rotta2' } })
+  assert.deepEqual(calls.at(-1), { method: 'upsert', input: { originalName: 'DemoBot', botName: 'DemoBot2' } })
   assert.equal(view.find({ type: 'Field', label: 'Webhook URL' })?.props.error, undefined)
-  assert.ok(view.find({ text: /已保存 Rotta2/ }))
+  assert.ok(view.find({ text: /已保存 DemoBot2/ }))
 
   // Set as default.
   await view.press({ text: '设为默认' })
-  assert.deepEqual(calls.at(-1), { method: 'setDefault', input: { botName: 'Rotta2' } })
-  assert.ok(view.find({ text: /Rotta2 已设为默认 Bot/ }))
+  assert.deepEqual(calls.at(-1), { method: 'setDefault', input: { botName: 'DemoBot2' } })
+  assert.ok(view.find({ text: /DemoBot2 已设为默认 Bot/ }))
   assert.equal(view.find({ text: '设为默认' }), null, 'the default Bot has no 设为默认 / 删除')
   assert.equal(view.find({ text: '删除' }), null)
 
@@ -944,15 +944,15 @@ test('PR-UX2 routes zone: table with provenance/status and group overrides, issu
   await view.press({ text: '保存' })
   assert.equal(view.find({ type: 'Field', label: 'Bot 名' })?.props.error, 'Bot 名不能含空格')
   assert.equal(view.valueOf({ type: 'Input', label: 'Bot 名' }), 'Code Reviewer')
-  await view.type({ type: 'Input', label: 'Bot 名' }, 'ayuta', { replace: true })
+  await view.type({ type: 'Input', label: 'Bot 名' }, 'ReviewBot', { replace: true })
   await view.type({ type: 'Input', label: 'Webhook URL' }, 'https://hooks.orca.test/webhook/secret-key-123')
   await view.press({ text: '保存' })
   assert.deepEqual(calls.at(-1), {
     method: 'upsert',
-    input: { botName: 'ayuta', webhookUrl: 'https://hooks.orca.test/webhook/secret-key-123' }
+    input: { botName: 'ReviewBot', webhookUrl: 'https://hooks.orca.test/webhook/secret-key-123' }
   })
   assert.equal(view.valueOf({ type: 'Input', label: 'Webhook URL' }), '', 'the pasted URL is cleared after saving')
-  assert.ok(view.find({ text: /已添加 ayuta/ }))
+  assert.ok(view.find({ text: /已添加 ReviewBot/ }))
   assert.equal(JSON.stringify(view.tree()).includes('secret-key-123'), false)
 
   // Delete needs a second press (no dialogs in panels).
@@ -963,8 +963,8 @@ test('PR-UX2 routes zone: table with provenance/status and group overrides, issu
   assert.equal(armed.props.variant, 'solid')
   assert.equal(armed.props.tone, 'danger')
   await view.press(armed)
-  assert.deepEqual(calls.at(-1), { method: 'remove', input: { botName: 'ayuta' } })
-  assert.equal(view.rowsOf({ type: 'Table', label: 'Bot 路由' }).includes('route:ayuta'), false)
+  assert.deepEqual(calls.at(-1), { method: 'remove', input: { botName: 'ReviewBot' } })
+  assert.equal(view.rowsOf({ type: 'Table', label: 'Bot 路由' }).includes('route:ReviewBot'), false)
   assert.equal(view.find({ type: 'Input', label: 'Bot 名' }), null, 'editor closes after delete')
 
   assert.deepEqual(view.errors, [])
@@ -1073,11 +1073,11 @@ test('概览 status tiles: link + loopback, default Bot verification, card self-
 test('tabbed layout: header actions, 概览 / 配置 / 请求 / 使用说明 with bordered cards and no stray prose', async () => {
   const incomplete = makeSnapshot({
     routes: [
-      { name: 'anna', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: true, provenance: '默认' },
-      { name: 'ayuta', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: false, provenance: 'botRoutes 第 1 行' },
-      { name: 'Rotta', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: false, provenance: 'botRoutes 第 2 行' }
+      { name: 'HelperBot', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: true, provenance: '默认' },
+      { name: 'ReviewBot', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: false, provenance: 'botRoutes 第 1 行' },
+      { name: 'DemoBot', webhookConfigured: true, webhookUrlPreview: 'https://hooks.orca.test/…', isDefault: false, provenance: 'botRoutes 第 2 行' }
     ],
-    targetBot: 'anna'
+    targetBot: 'HelperBot'
   })
   view = await mount(panel, { host: mockHost({ requests: { 'bridge.getSnapshot': () => incomplete } }) })
 
@@ -1108,8 +1108,8 @@ test('tabbed layout: header actions, 概览 / 配置 / 请求 / 使用说明 wit
   await view.press({ text: '命令速查' })
   assert.equal(view.valueOf({ type: 'Tabs', label: 'Lark Bot' }), 'guide')
   const commands = markdownOf(view, 'card-commands')
-  assert.match(commands, /直接发消息：交给默认 Bot `anna`/)
-  assert.match(commands, /`\/ayuta …`、`\/Rotta …`/)
+  assert.match(commands, /直接发消息：交给默认 Bot `HelperBot`/)
+  assert.match(commands, /`\/ReviewBot …`、`\/DemoBot …`/)
   assert.match(commands, /`@机器人 \/<Bot名> <需求>`：指定 Bot/)
   assert.match(commands, /`\/pair <6位配对码>`/)
   assert.match(commands, /「概览 → 多 Bot 路由」点选一行/)
@@ -1217,14 +1217,14 @@ test('PR-UX2: the base-config Target Orca Bot draft follows a default swapped in
 })
 
 test('one compact JSON botRoutes line with several issues of the same kind mounts without duplicate keys', async () => {
-  const { issues } = resolveBotRoutes({ targetBot: 'MyBot', webhookUrl: 'https://hooks.orca.test/x', botRoutes: '{"ayuta":"","Rotta":""}' })
+  const { issues } = resolveBotRoutes({ targetBot: 'MyBot', webhookUrl: 'https://hooks.orca.test/x', botRoutes: '{"ReviewBot":"","DemoBot":""}' })
   assert.equal(issues.length, 2)
   assert.equal(`${issues[0].line}-${issues[0].kind}`, `${issues[1].line}-${issues[1].kind}`, 'same line and kind')
   view = await mount(panel, { host: mockHost({ requests: { 'bridge.getSnapshot': () => makeSnapshot({ routeIssues: issues }) } }) })
   const callout = view.find({ type: 'Callout', text: /botRoutes 有 2 行需要处理/ })
   assert.ok(callout)
-  assert.match(callout.text, /ayuta/)
-  assert.match(callout.text, /Rotta/)
+  assert.match(callout.text, /ReviewBot/)
+  assert.match(callout.text, /DemoBot/)
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.warnings, [])
 })

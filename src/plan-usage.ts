@@ -298,6 +298,7 @@ function minimalEnv(deps: PlanUsageDeps, allow: readonly string[] = []): Record<
 }
 
 // ---- Built-in sources ------------------------------------------------------------------------
+// Readers for optional external tools (Magpie, agy, Codex). None of them ships with the plugin.
 
 async function collectMagpie(deps: PlanUsageDeps, signal: AbortSignal): Promise<UsageAccount[]> {
   const body = await fetchJson(deps, {

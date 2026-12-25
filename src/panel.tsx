@@ -1537,7 +1537,7 @@ function renderRouteEditor(snap: BridgeSnapshot, editor: RouteEditor, busy: stri
         <Input
           label="Bot 名"
           labelHidden
-          placeholder="Rotta"
+          placeholder="DemoBot"
           value={read(routeNameDraftAtom)}
           invalid={Boolean(errors.botName)}
           onChange={(val) => set(routeNameDraftAtom, val)}

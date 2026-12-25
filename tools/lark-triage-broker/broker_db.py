@@ -2,7 +2,7 @@
 
 P0.1 runs in shadow mode: one isolated ``shadow-pilot.db`` (``role="shadow"``), Owner DM
 notifications OFF (outbox rows stay ``held``), and a hard refusal to open anything under
-``~/.orca`` (Anna's live state lives in ``~/.orca/bots/anna/``).
+``~/.orca`` (production Bots keep their live state in ``~/.orca/bots/``).
 """
 
 import contextlib
@@ -56,7 +56,7 @@ def guard_path(path: str, home: Optional[str] = None) -> str:
     absolute = os.path.abspath(os.path.expanduser(path))
     for root in _forbidden_roots(home):
         if absolute == root or absolute.startswith(root + os.sep):
-            raise ShadowGuardError("refusing a path under ~/.orca (live Anna / Orca state)")
+            raise ShadowGuardError("refusing a path under ~/.orca (live Bot / Orca state)")
     resolved = os.path.realpath(absolute)
     for root in _forbidden_roots(home):
         real_root = root

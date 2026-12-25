@@ -441,7 +441,7 @@ test('transports: image and post messages are created and replied with msg_type 
 // ---------------------------------------------------------------------------------------------
 // Engine: routing and guard (mock transport, worker mounted on a mock host)
 
-const BOT_MENTION = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'Rotta' }]
+const BOT_MENTION = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'DemoBot' }]
 
 function msg(overrides: Partial<LarkIncomingMessage> = {}): LarkIncomingMessage {
   return {
@@ -479,8 +479,8 @@ async function setup(settings: Record<string, string | number | boolean> = {}) {
     settings: {
       appId: 'cli_team_app',
       domain: 'https://open.feishu.cn',
-      targetBot: 'Rotta',
-      webhookUrl: 'https://orca.local/webhook/rotta',
+      targetBot: 'DemoBot',
+      webhookUrl: 'https://orca.local/webhook/demobot',
       allowedChatIds: 'oc_grp',
       requestTimeoutSec: 60,
       autoConnect: true,
@@ -545,7 +545,7 @@ test('send_image to the Owner DM: uploads once and creates one image message in 
 test('send_image to a group and into a bound thread follows notify routing; a caption makes one post message', async () => {
   const { transport, dispatched, engine, dir, shot } = await setup({ groupReplyMode: 'in-place' })
   try {
-    await transport.simulateIncoming(msg({ messageId: 'om_group', text: '@_user_1 /Rotta 出图', mentions: BOT_MENTION }))
+    await transport.simulateIncoming(msg({ messageId: 'om_group', text: '@_user_1 /DemoBot 出图', mentions: BOT_MENTION }))
     const groupKey = dispatched[0].conversation_key
     const inGroup = await engine.handleBotSendImage({ conversationKey: groupKey, imagePath: shot, caption: '构建耗时趋势' })
     assert.equal(inGroup.ok, true, inGroup.message)
@@ -586,7 +586,7 @@ test('send_image to a group and into a bound thread follows notify routing; a ca
 test('send_image with a private reply handle (owner-dm mode) goes to the paired Owner DM only', async () => {
   const { worker, transport, dispatched, engine, dir, shot } = await setup({ groupReplyMode: 'owner-dm' })
   try {
-    await transport.simulateIncoming(msg({ messageId: 'om_private', text: '@_user_1 /Rotta 私发截图', mentions: BOT_MENTION }))
+    await transport.simulateIncoming(msg({ messageId: 'om_private', text: '@_user_1 /DemoBot 私发截图', mentions: BOT_MENTION }))
     const handle = dispatched[0].conversation_key
     assert.match(handle, /^priv_/)
     const result = await engine.handleBotSendImage({ conversationKey: handle, imagePath: shot })
@@ -620,7 +620,7 @@ test('send_image guard: unknown keys, de-listed groups and owner-dm public write
       assert.match(unknown.message ?? '', /Unknown conversation_key/)
     }
 
-    await transport.simulateIncoming(msg({ messageId: 'om_group', text: '@_user_1 /Rotta 出图', mentions: BOT_MENTION }))
+    await transport.simulateIncoming(msg({ messageId: 'om_group', text: '@_user_1 /DemoBot 出图', mentions: BOT_MENTION }))
     const groupKey = dispatched[0].conversation_key
     await worker.request('bridge.updateSettings', { allowedChatIds: '' })
     const delisted = await engine.handleBotSendImage({ conversationKey: groupKey, imagePath: '/etc/x.png' })
@@ -1004,7 +1004,7 @@ test('reroute predicate: only an anchor that is gone (recalled / deleted) may be
 test('send_image re-checks the conversation after the upload: de-listing, owner-dm and revocation mid-upload stop the send', async () => {
   const { worker, transport, dispatched, engine, dir, shot } = await setup({ groupReplyMode: 'in-place' })
   try {
-    await transport.simulateIncoming(msg({ messageId: 'om_group', text: '@_user_1 /Rotta 出图', mentions: BOT_MENTION }))
+    await transport.simulateIncoming(msg({ messageId: 'om_group', text: '@_user_1 /DemoBot 出图', mentions: BOT_MENTION }))
     const groupKey = dispatched[0].conversation_key
 
     transport.onUploadImage = async () => {
@@ -1027,7 +1027,7 @@ test('send_image re-checks the conversation after the upload: de-listing, owner-
 
     // Private handle: the Owner revoked while uploading.
     transport.onUploadImage = undefined
-    await transport.simulateIncoming(msg({ messageId: 'om_private', text: '@_user_1 /Rotta 私发', mentions: BOT_MENTION }))
+    await transport.simulateIncoming(msg({ messageId: 'om_private', text: '@_user_1 /DemoBot 私发', mentions: BOT_MENTION }))
     const handle = dispatched.at(-1)!.conversation_key
     assert.match(handle, /^priv_/)
     transport.onUploadImage = async () => {
@@ -1066,7 +1066,7 @@ test('send_image budget and abort: a cancelled call never uploads or sends late'
 test('send_image routing: no duplicate on an ambiguous group reply; a person-opened thread stays strictly in the thread', async () => {
   const { transport, dispatched, engine, dir, shot } = await setup({ groupReplyMode: 'in-place' })
   try {
-    await transport.simulateIncoming(msg({ messageId: 'om_group', text: '@_user_1 /Rotta 出图', mentions: BOT_MENTION }))
+    await transport.simulateIncoming(msg({ messageId: 'om_group', text: '@_user_1 /DemoBot 出图', mentions: BOT_MENTION }))
     const groupKey = dispatched[0].conversation_key
     transport.ambiguousReplyFailForMessageIds.add('om_group')
     const ambiguous = await engine.handleBotSendImage({ conversationKey: groupKey, imagePath: shot })
@@ -1076,7 +1076,7 @@ test('send_image routing: no duplicate on an ambiguous group reply; a person-ope
 
     // A topic opened by a person (no Bot thread binding): its key is a thread key.
     await transport.simulateIncoming(
-      msg({ messageId: 'om_in_topic', threadId: 'omt_human', rootId: 'om_topic_root', text: '@_user_1 /Rotta 话题里出图', mentions: BOT_MENTION })
+      msg({ messageId: 'om_in_topic', threadId: 'omt_human', rootId: 'om_topic_root', text: '@_user_1 /DemoBot 话题里出图', mentions: BOT_MENTION })
     )
     const topicKey = dispatched.at(-1)!.conversation_key
     const inTopic = await engine.handleBotSendImage({ conversationKey: topicKey, imagePath: shot })
@@ -1161,7 +1161,7 @@ test('callback route: the handler signal aborts when the HTTP caller disconnects
 test('send_image: a policy change while the first reply is in flight stops the fallback; 230049 and refused threads fail closed', async () => {
   const { worker, transport, dispatched, engine, dir, shot } = await setup({ groupReplyMode: 'in-place' })
   try {
-    await transport.simulateIncoming(msg({ messageId: 'om_group', text: '@_user_1 /Rotta 出图', mentions: BOT_MENTION }))
+    await transport.simulateIncoming(msg({ messageId: 'om_group', text: '@_user_1 /DemoBot 出图', mentions: BOT_MENTION }))
     const groupKey = dispatched[0].conversation_key
 
     // The anchor is recalled (a reroutable answer), but the group is de-listed while that reply runs.

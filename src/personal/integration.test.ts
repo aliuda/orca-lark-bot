@@ -56,7 +56,7 @@ const fixture = `
       const message = (data) => frame({event:'message',
         self_user_id:'personal-owner',sender_type:'user',sender_id:'personal-owner',
         is_backfill:false,chat_id:'personal-chat',chat_type:'group',create_time_ms:Date.now(),
-        message_id:'original',text:'/rOtTa confidential request', ...data
+        message_id:'original',text:'/DemoBot confidential request', ...data
       })
       if (mode.startsWith('history')) {
         message({position:1501, parent_id:'quoted'})
@@ -66,16 +66,16 @@ const fixture = `
       if (mode === 'yield' || mode === 'fallback') {
         if (mode === 'yield') {
           const dm = {chat_type:'p2p',chat_id:'7412345678901234001'}
-          message({...dm,message_id:'7412345678901234101',text:'/ANNA hi'})
+          message({...dm,message_id:'7412345678901234101',text:'/HELPERBOT hi'})
           message({...dm,message_id:'7412345678901234102',text:'plain DM'})
-          message({...dm,message_id:'7412345678901234103',text:'/anna'})
+          message({...dm,message_id:'7412345678901234103',text:'/HelperBot'})
           message({...dm,message_id:'7412345678901234107',text:'/ai alias'})
           message({...dm,message_id:'7412345678901234108',text:'@Owner review',at_self:true,self_tags:['@Owner']})
-          message({chat_id:'7412345678901234002',message_id:'7412345678901234104',text:' /anna：测试   一下 '})
-          message({chat_id:'7412345678901234003',message_id:'7412345678901234105',text:'/anna unlisted'})
-          message({chat_id:'7412345678901234003',message_id:'7412345678901234105',text:'/anna unlisted'})
+          message({chat_id:'7412345678901234002',message_id:'7412345678901234104',text:' /HelperBot：测试   一下 '})
+          message({chat_id:'7412345678901234003',message_id:'7412345678901234105',text:'/HelperBot unlisted'})
+          message({chat_id:'7412345678901234003',message_id:'7412345678901234105',text:'/HelperBot unlisted'})
         } else {
-          message({chat_id:'7450004',message_id:'71006',root_id:'0',text:'/anna fallback'})
+          message({chat_id:'7450004',message_id:'71006',root_id:'0',text:'/HelperBot fallback'})
         }
         // Ordered wire marker, so tests know accept() has started for every frame.
         frame({event:'reconnecting'})
@@ -94,9 +94,9 @@ const fixture = `
       }
       if (mode === 'paired') {
         const dm = {chat_type:'p2p',chat_id:'oc_dm'}
-        message({...dm,message_id:'prefix',text:'/anna official'})
+        message({...dm,message_id:'prefix',text:'/HelperBot official'})
         message({...dm,message_id:'mention',at_self:true,self_tags:['@_user_1'],text:'@_user_1 review'})
-        message({chat_type:'p2p',chat_id:'oc_other',message_id:'other',text:'/anna another DM'})
+        message({chat_type:'p2p',chat_id:'oc_other',message_id:'other',text:'/HelperBot another DM'})
         return
       }
       message({message_id:'other',sender_id:'another'})
@@ -104,7 +104,7 @@ const fixture = `
       message({message_id:'fake',self_user_id:'another',sender_id:'another'})
       message({message_id:'replay',is_backfill:true})
       message({message_id:'unknown',is_backfill:null})
-      message({message_id:'echo',text:'/anna loop [AI回复]'})
+      message({message_id:'echo',text:'/HelperBot loop [AI回复]'})
       message({message_id:'typed',text:'@self plain'})
       message({message_id:'old',create_time_ms:Date.now()-601000})
       message({root_id:'existing-root'}); message({root_id:'existing-root'})
@@ -165,12 +165,12 @@ async function mount(mode = 'ok', enabled = false, dir?: string, yieldWindowMs?:
   })
   const host = mockHost({
     settings: {
-      appId: 'cli_app', autoConnect: true, targetBot: 'anna', webhookUrl: 'https://bot.test/default',
+      appId: 'cli_app', autoConnect: true, targetBot: 'HelperBot', webhookUrl: 'https://bot.test/default',
       ...(mode === 'yield' || mode === 'replay' ? {
         allowedChatIds: 'oc_allow', allowGroupPrefixWithoutMention: true, allowOwnerInUnlistedGroups: true,
         personalWebTriggerPrefix: '/ai'
       } : {}),
-      botRoutes: 'Rotta=https://bot.test/extra', ...(enabled ? { personalWebEnabled: true } : {})
+      botRoutes: 'DemoBot=https://bot.test/extra', ...(enabled ? { personalWebEnabled: true } : {})
     },
     secrets: { [main.SECRET_APP_SECRET]: 'official-credential' }
   })
@@ -301,16 +301,16 @@ for (const first of ['official', 'personal']) {
     const { code } = await worker.request('bridge.generatePairingCode')
     await officialDm(transport, 'om_pair', '/pair ' + code)
     async function official() {
-      await officialDm(transport, 'om_dm', '/anna hi')
+      await officialDm(transport, 'om_dm', '/HelperBot hi')
       await officialDm(transport, 'om_plain', 'plain DM')
-      await officialDm(transport, 'om_empty', '/anna')
+      await officialDm(transport, 'om_empty', '/HelperBot')
       await officialDm(transport, 'om_alias', '/ai alias')
       await transport.simulateIncoming({
         messageId: 'om_self', chatId: 'oc_dm', chatType: 'p2p', senderOpenId: 'ou_owner',
         senderType: 'user', messageType: 'text', text: '@_user_1 review', createTimeMs: Date.now(),
         mentions: [{ key: '@_user_1', openId: 'ou_owner' }], rawContent: '{}'
       })
-      for (const [chatId, text] of [['oc_allow', '/anna 测试\n一下'], ['oc_unl', '/anna unlisted']]) {
+      for (const [chatId, text] of [['oc_allow', '/HelperBot 测试\n一下'], ['oc_unl', '/HelperBot unlisted']]) {
         await transport.simulateIncoming({
           messageId: 'om_' + chatId, chatId, chatType: 'group', senderOpenId: 'ou_owner',
           senderType: 'user', rawSenderType: 'user', messageType: 'text', text, mentions: [],
@@ -330,7 +330,7 @@ for (const first of ['official', 'personal']) {
     await new Promise(resolve => setTimeout(resolve, 700))
     assert.deepEqual(calls.map(c => c.payload.message_id),
       ['om_dm', 'om_plain', 'om_alias', 'om_self', 'om_oc_allow', 'om_oc_unl'])
-    assert.ok(calls.every(c => c.payload.target_bot === 'anna' && !c.payload.request_id.startsWith('pweb_')))
+    assert.ok(calls.every(c => c.payload.target_bot === 'HelperBot' && !c.payload.request_id.startsWith('pweb_')))
     // Cross-protocol contract: official om_/oc_ IDs and 19-digit Personal Web IDs never share a string,
     // yet every personal duplicate yields (no missed yield) and no personal ID leaks into dispatches.
     assert.ok(!JSON.stringify(calls).includes('74123456789012341'))
@@ -349,11 +349,11 @@ test('a yielded group message stays with the official channel when re-pushed lat
   await until(async () => (await worker.request('personalWeb.status')).state === 'connected')
   const push = (frame: object) => appendFileSync(join(dataDir, 'frames'), JSON.stringify(frame) + '\n')
   const created = Date.now()
-  const original = { message_id: '7588001122334455667', chat_id: '7412345678901234002', create_time_ms: created, text: '/anna help 想哥 out' }
+  const original = { message_id: '7588001122334455667', chat_id: '7412345678901234002', create_time_ms: created, text: '/HelperBot help the demo team' }
   await transport.simulateIncoming({
-    messageId: 'om_x100b7dea4416e880b241c707c1f502b', chatId: 'oc_allow', chatType: 'group',
+    messageId: 'om_x1000000000000000000000000000001', chatId: 'oc_allow', chatType: 'group',
     senderOpenId: 'ou_owner', senderType: 'user', rawSenderType: 'user', messageType: 'text',
-    text: '/anna help 想哥 out', createTimeMs: created, rawContent: '{}', mentions: []
+    text: '/HelperBot help the demo team', createTimeMs: created, rawContent: '{}', mentions: []
   })
   push(original)
   const file = join(dataDir, 'yielded.json')
@@ -364,15 +364,15 @@ test('a yielded group message stays with the official channel when re-pushed lat
   advance(74_000)
   transport.simulateStatus('offline')
   push(original)
-  push({ ...original, message_id: '7588001122334455668', text: '/anna new while offline' })
+  push({ ...original, message_id: '7588001122334455668', text: '/HelperBot new while offline' })
   await until(() => calls.length === 2)
-  assert.equal(calls[0].payload.message_id, 'om_x100b7dea4416e880b241c707c1f502b')
+  assert.equal(calls[0].payload.message_id, 'om_x1000000000000000000000000000001')
   assert.ok(calls[1].payload.text.endsWith('new while offline'))
   await worker.deactivate()
 
   // The new process pushes every earlier frame again.
   const second = await mount('replay', true, dataDir, 0)
-  push({ ...original, message_id: '7588001122334455669', text: '/anna after restart' })
+  push({ ...original, message_id: '7588001122334455669', text: '/HelperBot after restart' })
   await until(() => second.calls.length > 0)
   assert.deepEqual(second.calls.map(c => c.payload.text.endsWith('after restart')), [true])
   assert.equal(await readFile(file, 'utf8'), saved)
@@ -387,7 +387,7 @@ for (const state of ['connected', 'offline'] as const) {
     // Mere receipt (bare prefix disallowed) must not suppress a matching trigger.
     await transport.simulateIncoming({
       messageId: 'om_ignored', chatId: 'oc_ignored', chatType: 'group', senderOpenId: 'ou_owner',
-      senderType: 'user', rawSenderType: 'user', messageType: 'text', text: '/anna fallback',
+      senderType: 'user', rawSenderType: 'user', messageType: 'text', text: '/HelperBot fallback',
       mentions: [], createTimeMs: Date.now(), rawContent: '{}'
     })
     transport.simulateStatus(state)
@@ -426,7 +426,7 @@ test('paired Bot DM belongs to the official channel for both prefixes and self m
   const { worker, calls, transport, dataDir } = await mount('paired')
   const { code } = await worker.request('bridge.generatePairingCode')
   await officialDm(transport, 'om_pair', '/pair ' + code)
-  await officialDm(transport, 'om_trigger', '/anna official')
+  await officialDm(transport, 'om_trigger', '/HelperBot official')
   assert.equal(calls.length, 1)
   assert.equal(calls[0].payload.message_id, 'om_trigger')
   await worker.request('personalWeb.enable')
@@ -457,8 +457,8 @@ test('personal enable, private QR, guarded webhooks, inline-only tools and coord
   assert.equal(host.data().settings.personalWebEnabled, true)
   await until(() => calls.length >= 2)
   assert.equal(calls.length, 2)
-  const route = calls.find(c => c.payload.target_bot === 'Rotta')!
-  const mention = calls.find(c => c.payload.target_bot === 'anna')!
+  const route = calls.find(c => c.payload.target_bot === 'DemoBot')!
+  const mention = calls.find(c => c.payload.target_bot === 'HelperBot')!
   assert.equal(route.url, 'https://bot.test/extra')
   assert.equal(mention.url, 'https://bot.test/default')
   assert.ok(mention.payload.text.endsWith('review'))
@@ -599,7 +599,7 @@ bridge.run()
     })
   })
   const host = mockHost({settings: {
-    autoConnect:false, targetBot:'anna', webhookUrl:'https://bot.test/default',
+    autoConnect:false, targetBot:'HelperBot', webhookUrl:'https://bot.test/default',
     personalWebEnabled:true, personalWebTriggerPrefix:'/ai'
   }})
   const worker = await mountWorker(main, { host })
@@ -704,7 +704,7 @@ bridge.run()
     })
   })
   const host = mockHost({settings: {
-    autoConnect:false, targetBot:'anna', webhookUrl:'https://bot.test/default',
+    autoConnect:false, targetBot:'HelperBot', webhookUrl:'https://bot.test/default',
     personalWebEnabled:true, personalWebTriggerPrefix:'/ai'
   }})
   const worker = await mountWorker(main, { host })

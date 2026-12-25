@@ -1496,7 +1496,9 @@ const udp = (k, family, host, port) => new Promise((res) => {
 });
 (async () => {
   await conn('loopback_other', '127.0.0.1', otherPort);
-  await conn('direct_remote', '17.253.144.10', 443);
+  // TEST-NET-1 (RFC 5737): never a real host. The policy must refuse the connect itself (EPERM);
+  // without the policy it would time out or be unreachable, which probe_ok also rejects.
+  await conn('direct_remote', '192.0.2.1', 443);
   await conn('ipv6_proxy_port', '::1', proxyPort);
   await udp('udp_proxy_port', 'udp4', '127.0.0.1', proxyPort);
   await udp('udp6_proxy_port', 'udp6', '::1', proxyPort);

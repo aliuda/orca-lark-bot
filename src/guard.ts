@@ -558,7 +558,7 @@ export function evaluateIncomingMessage(
     // Paired Owner DM: match `/<BotName>` route if present, otherwise route to default `targetBot`.
     const routeMatch = extractBotRouteCommand(msg.text, routes)
     if (!routeMatch.matched) {
-      // `/Rota hi` for `/Rotta`: point at the likely Bot instead of handing the typo to the default
+      // `/DemBot hi` for `/DemoBot`: point at the likely Bot instead of handing the typo to the default
       // Bot. File paths (`/Users/...`) and slash text far from every Bot name still pass through.
       const token = leadingSlashToken(routeMatch.prompt)
       const suggestion = token ? suggestBotRoute(token, routes) : undefined
@@ -603,7 +603,7 @@ export function evaluateIncomingMessage(
   const mentioned = messageMentionsBot(msg, ctx.botOpenId)
   const isOwner = Boolean(ownerState.ownerOpenId) && msg.senderOpenId === ownerState.ownerOpenId
   // Bare-prefix routing needs the original text itself to start with `/<BotName>`: stripping
-  // other people's leading mentions would turn `@Alice /Rotta ...` into a bot command.
+  // other people's leading mentions would turn `@Alice /DemoBot ...` into a bot command.
   const routeMatch = extractBotRouteCommand(msg.text, routes, { stripMentions: mentioned })
   const sticky = ctx.stickyThread
 

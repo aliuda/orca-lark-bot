@@ -14,7 +14,7 @@ import type { OwnerPairingState } from './types'
 import * as main from './worker'
 import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
 
-const BOT_MENTION = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'Rotta' }]
+const BOT_MENTION = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'DemoBot' }]
 const APPLINK = 'https://applink.feishu.cn/client/chat/open?openChatId=oc_grp'
 const ASK_ARGS = { question: '要继续吗？', options: [{ label: '继续' }, { label: '停止' }] }
 
@@ -69,9 +69,9 @@ async function setup(options: {
     settings: {
       appId: 'cli_team_app',
       domain: 'https://open.feishu.cn',
-      targetBot: 'Rotta',
-      webhookUrl: 'https://orca.local/webhook/rotta',
-      botRoutes: 'ayuta=https://orca.local/webhook/ayuta',
+      targetBot: 'DemoBot',
+      webhookUrl: 'https://orca.local/webhook/demobot',
+      botRoutes: 'ReviewBot=https://orca.local/webhook/ReviewBot',
       allowedChatIds: 'oc_grp',
       requestTimeoutSec: 30,
       autoConnect: true,
@@ -102,7 +102,7 @@ test('allowGroupPrefixWithoutMention: Owner /<BotName> works without @bot; every
 
   // Default (off): Owner prefix without @bot is ignored, and ignored chatter never touches dedupe storage.
   const before = (await worker.request('bridge.getSnapshot')).stats.dedupedMessages
-  await transport.simulateIncoming(msg({ messageId: 'om_off', text: '/Rotta 看下构建' }))
+  await transport.simulateIncoming(msg({ messageId: 'om_off', text: '/DemoBot 看下构建' }))
   assert.equal(dispatched.length, 0)
   assert.equal(transport.textReplies.length + transport.cardReplies.length, 0)
   assert.equal((await worker.request('bridge.getSnapshot')).stats.dedupedMessages, before)
@@ -117,42 +117,42 @@ test('allowGroupPrefixWithoutMention: Owner /<BotName> works without @bot; every
   assert.equal(host.data().settings.allowGroupPrefixWithoutMention, true)
 
   // Owner, no @bot: default bot and botRoutes entries, case-insensitive.
-  await transport.simulateIncoming(msg({ messageId: 'om_rotta', text: '/rotta 看下构建' }))
-  await transport.simulateIncoming(msg({ messageId: 'om_ayuta', text: '/AYUTA: 修一下 flaky test' }))
+  await transport.simulateIncoming(msg({ messageId: 'om_demobot', text: '/demobot 看下构建' }))
+  await transport.simulateIncoming(msg({ messageId: 'om_ReviewBot', text: '/REVIEWBOT: 修一下 flaky test' }))
   assert.equal(dispatched.length, 2)
-  assert.equal(dispatched[0].payload.target_bot, 'Rotta')
+  assert.equal(dispatched[0].payload.target_bot, 'DemoBot')
   assert.equal(dispatched[0].payload.text, '看下构建')
-  assert.equal(dispatched[1].payload.target_bot, 'ayuta')
-  assert.equal(dispatched[1].webhookUrl, 'https://orca.local/webhook/ayuta')
+  assert.equal(dispatched[1].payload.target_bot, 'ReviewBot')
+  assert.equal(dispatched[1].webhookUrl, 'https://orca.local/webhook/ReviewBot')
   // In-place group requests are acknowledged with the OnIt reaction only; the Bot picks inline / thread.
   assert.equal(transport.cardReplies.length, 0, 'no progress card in the group before the Bot answers')
   assert.deepEqual(
     transport.reactions.filter((r) => r.action === 'add').map((r) => [r.messageId, r.emojiType]),
     [
-      ['om_rotta', 'OnIt'],
-      ['om_ayuta', 'OnIt']
+      ['om_demobot', 'OnIt'],
+      ['om_ReviewBot', 'OnIt']
     ]
   )
 
   // Owner, no @bot, but not a configured route / no prefix / unlisted group -> silently ignored.
-  await transport.simulateIncoming(msg({ messageId: 'om_prefix_collision', text: '/Rottabot 不误匹配' }))
+  await transport.simulateIncoming(msg({ messageId: 'om_prefix_collision', text: '/DemoBotbot 不误匹配' }))
   await transport.simulateIncoming(msg({ messageId: 'om_plain', text: '大家好' }))
   await transport.simulateIncoming(msg({ messageId: 'om_pair', text: '/pair 123456' }))
-  await transport.simulateIncoming(msg({ messageId: 'om_unlisted', chatId: 'oc_other', text: '/Rotta hi' }))
+  await transport.simulateIncoming(msg({ messageId: 'om_unlisted', chatId: 'oc_other', text: '/DemoBot hi' }))
   // Non-owner without @bot -> silently ignored (no reply, no dispatch).
-  await transport.simulateIncoming(msg({ messageId: 'om_stranger', senderOpenId: 'ou_stranger', text: '/Rotta 删库' }))
+  await transport.simulateIncoming(msg({ messageId: 'om_stranger', senderOpenId: 'ou_stranger', text: '/DemoBot 删库' }))
   assert.equal(dispatched.length, 2)
   assert.equal(transport.textReplies.length, 0)
 
   // Non-owner WITH @bot keeps the existing explicit rejection.
   await transport.simulateIncoming(
-    msg({ messageId: 'om_stranger_at', senderOpenId: 'ou_stranger', text: '@_user_1 /Rotta 删库', mentions: BOT_MENTION })
+    msg({ messageId: 'om_stranger_at', senderOpenId: 'ou_stranger', text: '@_user_1 /DemoBot 删库', mentions: BOT_MENTION })
   )
   assert.match(transport.textReplies.at(-1)?.text ?? '', /仅已配对的本机 Owner/)
 
   // Owner prefix-only with empty prompt gets a hint without the @bot example.
-  await transport.simulateIncoming(msg({ messageId: 'om_empty', text: '/Rotta' }))
-  assert.match(transport.textReplies.at(-1)?.text ?? '', /例如：`\/Rotta 帮我看下/)
+  await transport.simulateIncoming(msg({ messageId: 'om_empty', text: '/DemoBot' }))
+  assert.match(transport.textReplies.at(-1)?.text ?? '', /例如：`\/DemoBot 帮我看下/)
   assert.equal(dispatched.length, 2)
   assert.deepEqual(worker.refusals, [])
 })
@@ -168,7 +168,7 @@ test('groupReplyMode owner-dm: cards go to the Owner DM with AppLink; the group 
     textItem('om_fw_2', '我先回滚', { createTimeMs: 2, senderId: 'ou_owner', upperMessageId: 'om_fw' })
   ])
   await transport.simulateIncoming(
-    msg({ messageId: 'om_req_1', parentId: 'om_fw', rootId: 'om_fw', text: '@_user_1 /Rotta 总结一下', mentions: BOT_MENTION })
+    msg({ messageId: 'om_req_1', parentId: 'om_fw', rootId: 'om_fw', text: '@_user_1 /DemoBot 总结一下', mentions: BOT_MENTION })
   )
   assert.equal(dispatched.length, 1)
   assert.equal(
@@ -198,7 +198,7 @@ test('groupReplyMode owner-dm: cards go to the Owner DM with AppLink; the group 
   assert.equal(controller.store.getRequest(req1)?.status, 'posted')
 
   // Request 2: DM card patch fails on terminal -> a fresh DM card, never a group reply.
-  await transport.simulateIncoming(msg({ messageId: 'om_req_2', text: '@_user_1 /ayuta 跑测试', mentions: BOT_MENTION }))
+  await transport.simulateIncoming(msg({ messageId: 'om_req_2', text: '@_user_1 /ReviewBot 跑测试', mentions: BOT_MENTION }))
   const req2 = dispatched[1].payload.request_id
   const req2Card = transport.sentCards.at(-1)!
   transport.failPatchForMessageIds.add(req2Card.messageId)
@@ -210,7 +210,7 @@ test('groupReplyMode owner-dm: cards go to the Owner DM with AppLink; the group 
   assert.equal(controller.store.getRequest(req2)?.replyMessageId, fallback.messageId)
 
   // Request 3: timeout is patched onto its DM card.
-  await transport.simulateIncoming(msg({ messageId: 'om_req_3', text: '@_user_1 /Rotta 慢任务', mentions: BOT_MENTION }))
+  await transport.simulateIncoming(msg({ messageId: 'om_req_3', text: '@_user_1 /DemoBot 慢任务', mentions: BOT_MENTION }))
   const req3Card = transport.sentCards.at(-1)!
   advance(31_000)
   const { timedOutIds } = await worker.request('bridge.sweepTimeouts')
@@ -219,14 +219,14 @@ test('groupReplyMode owner-dm: cards go to the Owner DM with AppLink; the group 
 
   // Owner guard hints (empty prompt) also stay private: DM notice card, nothing in the group.
   const textRepliesBefore = transport.textReplies.length
-  await transport.simulateIncoming(msg({ messageId: 'om_empty_dm_mode', text: '@_user_1 /Rotta', mentions: BOT_MENTION }))
+  await transport.simulateIncoming(msg({ messageId: 'om_empty_dm_mode', text: '@_user_1 /DemoBot', mentions: BOT_MENTION }))
   assert.equal(transport.textReplies.length, textRepliesBefore)
   assert.match(JSON.stringify(transport.sentCards.at(-1)!.card), /附带具体任务内容/)
   assert.match(JSON.stringify(transport.sentCards.at(-1)!.card), /applink\.feishu\.cn/)
   // ...and a non-owner's explicit @bot attempt is dropped silently: private mode never replies in the group.
   const cardsBefore = transport.sentCards.length
   await transport.simulateIncoming(
-    msg({ messageId: 'om_stranger_dm_mode', senderOpenId: 'ou_stranger', text: '@_user_1 /Rotta x', mentions: BOT_MENTION })
+    msg({ messageId: 'om_stranger_dm_mode', senderOpenId: 'ou_stranger', text: '@_user_1 /DemoBot x', mentions: BOT_MENTION })
   )
   assert.equal(transport.textReplies.length, textRepliesBefore)
   assert.equal(transport.cardReplies.length, 0)
@@ -246,7 +246,7 @@ test('groupReplyMode owner-dm: cards go to the Owner DM with AppLink; the group 
 test('owner-dm falls back to open_id when ownerDmChatId is missing (legacy state) or rejected', async () => {
   // Legacy owner state without ownerDmChatId.
   const legacy = await setup({ settings: { groupReplyMode: 'owner-dm' }, owner: { ownerOpenId: 'ou_owner', pairedAt: 1 } })
-  await legacy.transport.simulateIncoming(msg({ messageId: 'om_l1', text: '@_user_1 /Rotta hi', mentions: BOT_MENTION }))
+  await legacy.transport.simulateIncoming(msg({ messageId: 'om_l1', text: '@_user_1 /DemoBot hi', mentions: BOT_MENTION }))
   assert.deepEqual(legacy.transport.sentCards[0].target, { receiveIdType: 'open_id', receiveId: 'ou_owner' })
   assert.equal(legacy.transport.cardReplies.length, 0)
   await main.deactivate()
@@ -254,7 +254,7 @@ test('owner-dm falls back to open_id when ownerDmChatId is missing (legacy state
   // chat_id rejected -> retried via open_id with a distinct idempotency uuid.
   const rejected = await setup({ settings: { groupReplyMode: 'owner-dm' } })
   rejected.transport.failSendCardForReceiveIds.add('oc_owner_dm')
-  await rejected.transport.simulateIncoming(msg({ messageId: 'om_r1', text: '@_user_1 /Rotta hi', mentions: BOT_MENTION }))
+  await rejected.transport.simulateIncoming(msg({ messageId: 'om_r1', text: '@_user_1 /DemoBot hi', mentions: BOT_MENTION }))
   const sent = rejected.transport.sentCards[0]
   const reqId = rejected.dispatched[0].payload.request_id
   assert.deepEqual(sent.target, { receiveIdType: 'open_id', receiveId: 'ou_owner' })
@@ -297,13 +297,13 @@ test('group routing requires a verified @bot mention and a raw /<BotName> prefix
   const base = {
     ownerState: { ownerOpenId: 'ou_owner' },
     allowedChatIds: ['oc_grp'],
-    defaultRoute: { name: 'Rotta', webhookUrl: 'https://w/r', isDefault: true },
-    routes: [{ name: 'Rotta', webhookUrl: 'https://w/r', isDefault: true }],
+    defaultRoute: { name: 'DemoBot', webhookUrl: 'https://w/r', isDefault: true },
+    routes: [{ name: 'DemoBot', webhookUrl: 'https://w/r', isDefault: true }],
     botOpenId: undefined as string | undefined,
     now: 0
   }
-  const atAlice = msg({ text: '@_user_1 /Rotta hi', mentions: [{ key: '@_user_1', openId: 'ou_alice', name: 'Alice' }] })
-  const atBot = msg({ text: '@_user_1 /Rotta hi', mentions: BOT_MENTION })
+  const atAlice = msg({ text: '@_user_1 /DemoBot hi', mentions: [{ key: '@_user_1', openId: 'ou_alice', name: 'Alice' }] })
+  const atBot = msg({ text: '@_user_1 /DemoBot hi', mentions: BOT_MENTION })
   const opted = { ...base, allowGroupPrefixWithoutMention: true }
   const known = { ...base, botOpenId: 'ou_bot_demo' }
   const knownOpted = { ...known, allowGroupPrefixWithoutMention: true }
@@ -315,12 +315,12 @@ test('group routing requires a verified @bot mention and a raw /<BotName> prefix
   // Known bot id: only the verified self-mention routes.
   assert.equal(evaluateIncomingMessage(atBot, known).action, 'dispatch')
   assert.deepEqual(evaluateIncomingMessage(atAlice, known), ignored)
-  // Prefix-only: `@Alice /Rotta hi` is addressed to Alice, so it is not a bare command, even for the Owner.
+  // Prefix-only: `@Alice /DemoBot hi` is addressed to Alice, so it is not a bare command, even for the Owner.
   assert.deepEqual(evaluateIncomingMessage(atAlice, opted), ignored)
   assert.deepEqual(evaluateIncomingMessage(atAlice, knownOpted), ignored)
   assert.deepEqual(evaluateIncomingMessage({ ...atAlice, senderOpenId: 'ou_stranger' }, knownOpted), ignored)
   // ...while the raw prefix still works, and mentions inside the Owner's request are fine.
-  const bare = msg({ text: '/Rotta 问下 @_user_1 的意见', mentions: [{ key: '@_user_1', openId: 'ou_alice', name: 'Alice' }] })
+  const bare = msg({ text: '/DemoBot 问下 @_user_1 的意见', mentions: [{ key: '@_user_1', openId: 'ou_alice', name: 'Alice' }] })
   const decision = evaluateIncomingMessage(bare, opted)
   assert.equal(decision.action, 'dispatch')
   assert.equal(decision.action === 'dispatch' && decision.promptText, '问下 @_user_1 的意见')
@@ -357,7 +357,7 @@ test('ignored group chatter does not rebuild / broadcast the panel snapshot per 
 
 test('R2-P1-2: a transport-managed reconnect (error -> connected) flushes undelivered answers once', async () => {
   const { transport, dispatched, controller } = await setup({ settings: { groupReplyMode: 'owner-dm' } })
-  await transport.simulateIncoming(msg({ messageId: 'om_rc', text: '@_user_1 /Rotta hi', mentions: BOT_MENTION }))
+  await transport.simulateIncoming(msg({ messageId: 'om_rc', text: '@_user_1 /DemoBot hi', mentions: BOT_MENTION }))
   const reqId = dispatched[0].payload.request_id
   transport.failPatchForMessageIds.add(transport.sentCards[0].messageId)
   transport.failSendCardForReceiveIds.add('oc_owner_dm')
@@ -381,7 +381,7 @@ test('R3-P1-2: SDK publishes connected only at the real handshake (onReady), whi
   let ws: { onReady?: () => void; onReconnecting?: () => void; onReconnected?: () => void } = {}
   class Client {
     request = async (req: { method: string; url: string }) => {
-      if (req.url === '/open-apis/bot/v3/info') return { code: 0, bot: { open_id: 'ou_bot_demo', app_name: 'Rotta' } }
+      if (req.url === '/open-apis/bot/v3/info') return { code: 0, bot: { open_id: 'ou_bot_demo', app_name: 'DemoBot' } }
       if (req.url.endsWith('/reply')) {
         replies.push(req.url)
         return { code: 0, data: { message_id: `om_reply_${replies.length}` } }
@@ -420,7 +420,7 @@ test('R3-P1-2: SDK publishes connected only at the real handshake (onReady), whi
     senderOpenId: 'ou_owner',
     rawText: 'x',
     promptText: 'x',
-    targetBot: 'Rotta',
+    targetBot: 'DemoBot',
     status: 'completed',
     outcome: 'completed',
     finalAnswer: 'PENDING_ANSWER',
@@ -431,7 +431,7 @@ test('R3-P1-2: SDK publishes connected only at the real handshake (onReady), whi
     deadlineAt: now + 60_000
   })
   const host = mockHost({
-    settings: { appId: 'cli_team_app', domain: 'https://open.feishu.cn', targetBot: 'Rotta', webhookUrl: 'https://orca.local/webhook/rotta', autoConnect: true },
+    settings: { appId: 'cli_team_app', domain: 'https://open.feishu.cn', targetBot: 'DemoBot', webhookUrl: 'https://orca.local/webhook/demobot', autoConnect: true },
     secrets: { [SECRET_APP_SECRET]: 'sec_test_123' },
     storage: {
       'bridge:owner:v1': { ownerOpenId: 'ou_owner', ownerDmChatId: 'oc_owner_dm', pairedAt: now - 1000 },
@@ -463,7 +463,7 @@ test('R3-P1-2: SDK publishes connected only at the real handshake (onReady), whi
 
 test('sync: owner-dm late results stay in the Owner DM and clear a pending timeout delivery', async () => {
   const { worker, transport, dispatched, controller, advance } = await setup({ settings: { groupReplyMode: 'owner-dm' } })
-  await transport.simulateIncoming(msg({ messageId: 'om_late', text: '@_user_1 /Rotta 慢任务', mentions: BOT_MENTION }))
+  await transport.simulateIncoming(msg({ messageId: 'om_late', text: '@_user_1 /DemoBot 慢任务', mentions: BOT_MENTION }))
   const reqId = dispatched[0].payload.request_id
 
   // Timeout while Feishu is unreachable: the outcome is durable, delivery is pending.
@@ -501,9 +501,9 @@ test('sync: owner-dm late results stay in the Owner DM and clear a pending timeo
 
 test('owner-dm refuses proactive sends to group messages and threads with no Feishu writes', async () => {
   const { worker, transport, dispatched, controller } = await setup({ settings: { groupReplyMode: 'in-place' } })
-  await transport.simulateIncoming(msg({ messageId: 'om_group', text: '@_user_1 /Rotta 慢任务', mentions: BOT_MENTION }))
+  await transport.simulateIncoming(msg({ messageId: 'om_group', text: '@_user_1 /DemoBot 慢任务', mentions: BOT_MENTION }))
   await transport.simulateIncoming(
-    msg({ messageId: 'om_thread', threadId: 'omt_existing', text: '@_user_1 /Rotta 跟进', mentions: BOT_MENTION })
+    msg({ messageId: 'om_thread', threadId: 'omt_existing', text: '@_user_1 /DemoBot 跟进', mentions: BOT_MENTION })
   )
   assert.equal(dispatched.length, 2)
   assert.ok(dispatched.every(({ payload }) => payload.conversation_key.startsWith('conv_')))
@@ -540,14 +540,14 @@ test('private conversation keys are stable per group, thread and Bot and survive
   })
   const { host, transport, dispatched, controller, worker } = initial
   const send = (messageId: string, extra: Partial<LarkIncomingMessage> = {}) =>
-    transport.simulateIncoming(msg({ messageId, text: '@_user_1 /Rotta 测试', mentions: BOT_MENTION, ...extra }))
+    transport.simulateIncoming(msg({ messageId, text: '@_user_1 /DemoBot 测试', mentions: BOT_MENTION, ...extra }))
   await send('om_main_1')
   await send('om_main_2', { rootId: 'om_unrelated_quote' })
   await send('om_thread_1', { threadId: 'omt_a' })
   await send('om_thread_2', { threadId: 'omt_a', rootId: 'om_thread_1' })
   await send('om_thread_3', { threadId: 'omt_b' })
   await send('om_other', { chatId: 'oc_other' })
-  await send('om_other_bot', { text: '@_user_1 /ayuta 测试' })
+  await send('om_other_bot', { text: '@_user_1 /ReviewBot 测试' })
   const [key, main2, thread, thread2, otherThread, otherGroup, otherBot] =
     dispatched.map(({ payload }) => payload.conversation_key)
   for (const id of [key, main2, thread, thread2, otherThread, otherGroup, otherBot]) {
@@ -587,7 +587,7 @@ test('a private reply handle reads only its source history and expires with the 
   const { worker, transport, dispatched, controller } = await setup({ settings: { groupReplyMode: 'owner-dm' } })
   const { engine, store } = controller
   const trigger = (messageId: string, extra: Partial<LarkIncomingMessage> = {}) =>
-    transport.simulateIncoming(msg({ messageId, text: '@_user_1 /Rotta 查历史', mentions: BOT_MENTION, ...extra }))
+    transport.simulateIncoming(msg({ messageId, text: '@_user_1 /DemoBot 查历史', mentions: BOT_MENTION, ...extra }))
   await trigger('om_main')
   await trigger('om_thread', { threadId: 'omt_private' })
   const [group, thread] = dispatched.map(({ payload }) => payload)
@@ -650,7 +650,7 @@ test('a private reply handle reads only its source history and expires with the 
 
 test('evicting a private handle refuses proactive sends and preserves in-flight private delivery', async () => {
   const { worker, transport, controller, dispatched } = await setup({ settings: { groupReplyMode: 'owner-dm' } })
-  await transport.simulateIncoming(msg({ messageId: 'om_evict', text: '@_user_1 /Rotta 测试', mentions: BOT_MENTION }))
+  await transport.simulateIncoming(msg({ messageId: 'om_evict', text: '@_user_1 /DemoBot 测试', mentions: BOT_MENTION }))
   const { request_id: requestId, conversation_key: conversationKey } = dispatched[0].payload
   const { store, engine } = controller
   const original = store.getReplyHandle(conversationKey)!
@@ -699,7 +699,7 @@ test('owner-dm still allows notify and ask to the paired Owner DM key', async ()
 
 test('in-place allows public group notify and ask and keeps the recalled-anchor fallback', async () => {
   const { worker, transport, dispatched, controller } = await setup({ settings: { groupReplyMode: 'in-place' } })
-  await transport.simulateIncoming(msg({ messageId: 'om_group', text: '@_user_1 /Rotta 慢任务', mentions: BOT_MENTION }))
+  await transport.simulateIncoming(msg({ messageId: 'om_group', text: '@_user_1 /DemoBot 慢任务', mentions: BOT_MENTION }))
   const convKey = dispatched[0].payload.conversation_key
   await controller.engine.handleBotComplete({ requestId: dispatched[0].payload.request_id, answer: '已开工' })
 

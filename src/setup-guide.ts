@@ -124,7 +124,7 @@ export function buildMcpToolCommand(mcpBridgePath: string | null, botName: strin
 }
 
 /**
- * The Bot's `webhook.call` automation (README step 2), with the Bot name and, when the worker
+ * The Bot's `webhook.call` automation (README step 4), with the Bot name and, when the worker
  * verified it, the plugin folder (for the protocol reference path in the prompt) filled in.
  * Free-text arguments are single-quoted: inside double quotes `$`, backticks and (interactive
  * zsh/bash) `!` in a plugin path or group name would be expanded.

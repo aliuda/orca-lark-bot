@@ -96,7 +96,7 @@ function question(overrides: Partial<QuestionRecord> = {}): QuestionRecord {
     chatId: 'oc_grp',
     chatType: 'group',
     messageId: 'om_q',
-    targetBot: 'Rotta',
+    targetBot: 'DemoBot',
     question: '上线窗口选哪个？',
     options: [{ label: '今晚' }, { label: '明早' }],
     multi: false,
@@ -115,7 +115,7 @@ function allCards(): Array<{ name: string; card: Card }> {
         card: buildStageCard({
           stage,
           compact,
-          botName: 'Rotta',
+          botName: 'DemoBot',
           requestId: 'req_0f8e2c3a',
           promptPreview: NOISY_PROMPT,
           progressHistory: [{ at: 1, stage: '分析', text: '读日志 https://x.y/z' }],
@@ -126,12 +126,12 @@ function allCards(): Array<{ name: string; card: Card }> {
       })
     }
   }
-  out.push({ name: 'notify', card: buildNotifyCard({ botName: 'Rotta', notifyId: 'ntf_1', text: NOISY_PROMPT }) })
-  out.push({ name: 'notify compact', card: buildNotifyCard({ botName: 'Rotta', notifyId: 'ntf_1', text: NOISY_PROMPT, compact: true }) })
-  out.push({ name: 'notice', card: buildNoticeCard('https://x.y 请在 `/Rotta` 后附带具体任务内容。', SOURCE) })
+  out.push({ name: 'notify', card: buildNotifyCard({ botName: 'DemoBot', notifyId: 'ntf_1', text: NOISY_PROMPT }) })
+  out.push({ name: 'notify compact', card: buildNotifyCard({ botName: 'DemoBot', notifyId: 'ntf_1', text: NOISY_PROMPT, compact: true }) })
+  out.push({ name: 'notice', card: buildNoticeCard('https://x.y 请在 `/DemoBot` 后附带具体任务内容。', SOURCE) })
   const spec: ItemCardSpec = { title: '迁移计费表到新库 https://x.y req_1', status: 'in_progress' }
-  out.push({ name: 'item', card: buildItemCard({ spec, botName: 'Rotta' }) })
-  out.push({ name: 'question', card: buildQuestionCard({ record: question({ question: NOISY_PROMPT }), botName: 'Rotta' }) })
+  out.push({ name: 'item', card: buildItemCard({ spec, botName: 'DemoBot' }) })
+  out.push({ name: 'question', card: buildQuestionCard({ record: question({ question: NOISY_PROMPT }), botName: 'DemoBot' }) })
   return out
 }
 
@@ -151,26 +151,26 @@ test('every card builder writes a short, id-free config.summary, keeps update_mu
 
 test('summary templates read like the design: [状态] Bot：<摘要>', () => {
   const stage = (s: CardStage, extra: Partial<Parameters<typeof buildStageCard>[0]> = {}) =>
-    summaryOf(buildStageCard({ stage: s, botName: 'Rotta', requestId: 'req_1', promptPreview: '修复登录页 404', ...extra }))
-  assert.equal(stage('received'), '[处理中] Rotta：修复登录页 404')
-  assert.equal(stage('processing'), '[处理中] Rotta：修复登录页 404')
-  assert.equal(stage('completed', { finalAnswer: '根因是 nginx 少了 /app 前缀。已修复。' }), '[已完成] Rotta：根因是 nginx 少了 /app 前缀')
-  assert.equal(stage('completed', { finalAnswer: '好的', compact: true }), 'Rotta：好的')
-  assert.equal(stage('timeout'), '[超时] Rotta 还没回复：修复登录页 404')
-  assert.equal(stage('failed', { errorMessage: 'boom' }), '[失败] Rotta：修复登录页 404')
-  assert.equal(summaryOf(buildNotifyCard({ botName: 'ayuta', notifyId: 'ntf_1', text: '客户邮件草稿已写好。见附件' })), 'ayuta：客户邮件草稿已写好')
+    summaryOf(buildStageCard({ stage: s, botName: 'DemoBot', requestId: 'req_1', promptPreview: '修复登录页 404', ...extra }))
+  assert.equal(stage('received'), '[处理中] DemoBot：修复登录页 404')
+  assert.equal(stage('processing'), '[处理中] DemoBot：修复登录页 404')
+  assert.equal(stage('completed', { finalAnswer: '根因是 nginx 少了 /app 前缀。已修复。' }), '[已完成] DemoBot：根因是 nginx 少了 /app 前缀')
+  assert.equal(stage('completed', { finalAnswer: '好的', compact: true }), 'DemoBot：好的')
+  assert.equal(stage('timeout'), '[超时] DemoBot 还没回复：修复登录页 404')
+  assert.equal(stage('failed', { errorMessage: 'boom' }), '[失败] DemoBot：修复登录页 404')
+  assert.equal(summaryOf(buildNotifyCard({ botName: 'ReviewBot', notifyId: 'ntf_1', text: '客户邮件草稿已写好。见附件' })), 'ReviewBot：客户邮件草稿已写好')
   assert.equal(summaryOf(buildNoticeCard('请输入具体需求内容后再发送。', SOURCE)), 'Orca 助手：请输入具体需求内容后再发送')
   assert.equal(
-    summaryOf(buildQuestionCard({ record: question(), botName: 'Rotta' })),
-    '[需要你决定] Rotta：上线窗口选哪个'
+    summaryOf(buildQuestionCard({ record: question(), botName: 'DemoBot' })),
+    '[需要你决定] DemoBot：上线窗口选哪个'
   )
   assert.equal(
-    summaryOf(buildItemCard({ spec: { title: '迁移计费表', status: 'in_progress' }, botName: 'Rotta' })),
-    '[进行中] 迁移计费表 · Rotta'
+    summaryOf(buildItemCard({ spec: { title: '迁移计费表', status: 'in_progress' }, botName: 'DemoBot' })),
+    '[进行中] 迁移计费表 · DemoBot'
   )
   // Long inputs give way to the cap, never to the Bot name or the state tag.
-  const long = stage('timeout', { promptPreview: '很长的请求'.repeat(30), botName: 'ayuta' })
-  assert.ok(long.startsWith('[超时] ayuta 还没回复：'))
+  const long = stage('timeout', { promptPreview: '很长的请求'.repeat(30), botName: 'ReviewBot' })
+  assert.ok(long.startsWith('[超时] ReviewBot 还没回复：'))
   assert.ok(runes(long) <= SUMMARY_MAX_RUNES)
 })
 
@@ -185,7 +185,7 @@ test('full stage cards: conclusion-first title, meta subtitle, one Bot text_tag,
   for (const stage of STAGES) {
     const card = buildStageCard({
       stage,
-      botName: 'Rotta',
+      botName: 'DemoBot',
       botColor: 'violet',
       requestId: 'req_7c1',
       promptPreview: '修复登录页 404',
@@ -202,7 +202,7 @@ test('full stage cards: conclusion-first title, meta subtitle, one Bot text_tag,
     else assert.equal(h.subtitle, undefined)
     if (stage === 'completed') assert.match(JSON.stringify(panels(card)), /用时 3 分 12 秒/)
     if (stage === 'processing') assert.equal(JSON.stringify(card).split('分析').length, 2)
-    assert.deepEqual(h.text_tag_list, [{ tag: 'text_tag', text: { tag: 'plain_text', content: 'Rotta' }, color: 'violet' }])
+    assert.deepEqual(h.text_tag_list, [{ tag: 'text_tag', text: { tag: 'plain_text', content: 'DemoBot' }, color: 'violet' }])
     // No noisy grey footer on the first screen: request id lives in the collapsed 运行详情 panel.
     assert.equal(firstScreen(card).includes('req_7c1'), false, `${stage}: request id off the first screen`)
     const details = panels(card).find((p) => panelTitle(p).includes('运行详情'))
@@ -215,7 +215,7 @@ test('full stage cards: conclusion-first title, meta subtitle, one Bot text_tag,
 })
 
 test('notify cards use the neutral default template (not indigo) and keep the notify id off the first screen', () => {
-  const card = buildNotifyCard({ botName: 'Rotta', notifyId: 'ntf_42', text: '部署完成。详情见下', botColor: 'violet' })
+  const card = buildNotifyCard({ botName: 'DemoBot', notifyId: 'ntf_42', text: '部署完成。详情见下', botColor: 'violet' })
   assert.equal(header(card).template, 'default')
   assert.equal(((header(card).title as Node).content), '消息')
   assert.equal(header(card).subtitle, undefined)
@@ -230,37 +230,37 @@ test('compact cards lead with an inline Bot text_tag and carry no request id or 
   const answer = buildStageCard({
     stage: 'completed',
     compact: true,
-    botName: 'Rotta',
+    botName: 'DemoBot',
     botColor: 'violet',
     requestId: 'req_7c1',
     promptPreview: 'p',
     finalAnswer: '路由前缀少了 /app'
   })
   assert.equal(answer.header, undefined)
-  assert.equal(firstScreen(answer), "<text_tag color='violet'>Rotta</text_tag> 路由前缀少了 /app")
+  assert.equal(firstScreen(answer), "<text_tag color='violet'>DemoBot</text_tag> 路由前缀少了 /app")
   assert.equal(JSON.stringify(answer).includes('req_7c1'), false)
 
   // Block markdown keeps its own line so the fence / list still renders.
-  const block = buildStageCard({ stage: 'completed', compact: true, botName: 'ayuta', requestId: 'r', promptPreview: 'p', finalAnswer: '```js\nx()\n```' })
-  assert.ok(firstScreen(block).startsWith("<text_tag color='indigo'>ayuta</text_tag>\n```js"))
+  const block = buildStageCard({ stage: 'completed', compact: true, botName: 'ReviewBot', requestId: 'r', promptPreview: 'p', finalAnswer: '```js\nx()\n```' })
+  assert.ok(firstScreen(block).startsWith("<text_tag color='indigo'>ReviewBot</text_tag>\n```js"))
 
-  const progress = buildStageCard({ stage: 'processing', compact: true, botName: 'Rotta', botColor: 'violet', requestId: 'req_7c1', promptPreview: 'p' })
-  assert.ok(firstScreen(progress).startsWith("<text_tag color='violet'>Rotta</text_tag> <font color=\"grey\">处理中</font>"))
+  const progress = buildStageCard({ stage: 'processing', compact: true, botName: 'DemoBot', botColor: 'violet', requestId: 'req_7c1', promptPreview: 'p' })
+  assert.ok(firstScreen(progress).startsWith("<text_tag color='violet'>DemoBot</text_tag> <font color=\"grey\">处理中</font>"))
   assert.equal(JSON.stringify(progress).includes('req_7c1'), false)
 
-  const notify = buildNotifyCard({ botName: 'Rotta', notifyId: 'ntf_1', text: '已建事项', compact: true, botColor: 'lime' })
-  assert.equal(firstScreen(notify), "<text_tag color='lime'>Rotta</text_tag> 已建事项")
+  const notify = buildNotifyCard({ botName: 'DemoBot', notifyId: 'ntf_1', text: '已建事项', compact: true, botColor: 'lime' })
+  assert.equal(firstScreen(notify), "<text_tag color='lime'>DemoBot</text_tag> 已建事项")
   assert.equal(JSON.stringify(notify).includes('ntf_1'), false)
 })
 
 test('Bot colors: default Bot indigo, botRoutes in order violet / turquoise / lime (cycling), unknown indigo', () => {
   const { routes } = resolveBotRoutes({
-    targetBot: 'anna',
+    targetBot: 'HelperBot',
     webhookUrl: 'https://w/a',
-    botRoutes: 'Rotta=https://w/r\nayuta=https://w/y\nfour=https://w/4\nfive=https://w/5'
+    botRoutes: 'DemoBot=https://w/r\nReviewBot=https://w/y\nfour=https://w/4\nfive=https://w/5'
   })
   assert.deepEqual(
-    ['anna', 'rotta', 'AYUTA', 'four', 'five', 'ghost'].map((name) => botTagColor(routes, name)),
+    ['HelperBot', 'demobot', 'REVIEWBOT', 'four', 'five', 'ghost'].map((name) => botTagColor(routes, name)),
     ['indigo', 'violet', 'turquoise', 'lime', 'violet', 'indigo']
   )
 })
@@ -268,7 +268,7 @@ test('Bot colors: default Bot indigo, botRoutes in order violet / turquoise / li
 test('long bodies show only the lead paragraph first and fold the rest; the lead never splits a code block', () => {
   const paragraph = '结论：根因是 nginx 少了 /app 前缀，已在 PR #212 修复并通过回归。'
   const long = `${paragraph}\n\n${'背景说明。'.repeat(200)}`
-  const card = buildStageCard({ stage: 'completed', botName: 'Rotta', requestId: 'r', promptPreview: 'p', finalAnswer: long })
+  const card = buildStageCard({ stage: 'completed', botName: 'DemoBot', requestId: 'r', promptPreview: 'p', finalAnswer: long })
   assert.equal(firstScreen(card), paragraph)
   const full = panels(card).find((p) => panelTitle(p).includes('更多细节'))
   assert.ok(full)
@@ -578,16 +578,16 @@ test('field and byte limits retreat before a table, reclose code, and disable ex
 })
 
 test('decision card: Bot tag, decision title, folded long context, form never inside a collapsible_panel', () => {
-  const card = buildQuestionCard({ record: question(), botName: 'Rotta', botColor: 'violet' })
+  const card = buildQuestionCard({ record: question(), botName: 'DemoBot', botColor: 'violet' })
   assert.equal(((header(card).title as Node).content), '需要你决定')
   assert.match(String((header(card).subtitle as Node).content), /2 个选项/)
-  assert.deepEqual((header(card).text_tag_list as Node[])[0], { tag: 'text_tag', text: { tag: 'plain_text', content: 'Rotta' }, color: 'violet' })
+  assert.deepEqual((header(card).text_tag_list as Node[])[0], { tag: 'text_tag', text: { tag: 'plain_text', content: 'DemoBot' }, color: 'violet' })
   assert.equal(header(card).template, 'orange')
   // The question id only travels in callback values, never in visible text (no grey footer).
   assert.equal(firstScreen(card).includes('q_1') || JSON.stringify(card.header).includes('q_1'), false)
 
   const context = '上线窗口选哪个？\n今晚流量低\n但值班只有一人\n明早全员但流量高\n下周一与版本窗口对齐\n5\n6\n7\n8'
-  const long = buildQuestionCard({ record: question({ question: context, multi: true }), botName: 'Rotta' })
+  const long = buildQuestionCard({ record: question({ question: context, multi: true }), botName: 'DemoBot' })
   const panel = panels(long).find((p) => panelTitle(p).includes('背景'))
   assert.ok(panel)
   // Only the trailing context goes below the form.
@@ -606,10 +606,10 @@ test('decision card: Bot tag, decision title, folded long context, form never in
 
   const answered = buildQuestionCard({
     record: question({ answered: { at: 0, indexes: [0], labels: ['今晚'] } }),
-    botName: 'Rotta'
+    botName: 'DemoBot'
   })
   assert.equal(header(answered).template, 'green')
-  assert.match(summaryOf(answered), /^\[已回答\] Rotta：/)
+  assert.match(summaryOf(answered), /^\[已回答\] DemoBot：/)
 })
 
 test('decision buttons: recommended is primary medium; > 3 options or labels > 6 runes stack full width, else flow row', () => {
@@ -643,10 +643,10 @@ test('item card: Bot + status tags (≤ 3), question on top, medium primary acti
     question: '周末能停写 30 分钟吗？',
     links: Array.from({ length: 5 }, (_, i) => ({ label: `链接${i}`, url: `https://x.y/${i}` }))
   }
-  const card = buildItemCard({ spec, botName: 'Rotta', botColor: 'violet' })
+  const card = buildItemCard({ spec, botName: 'DemoBot', botColor: 'violet' })
   const tags = header(card).text_tag_list as Node[]
   assert.ok(tags.length <= 3)
-  assert.deepEqual(tags.map((t) => [(t.text as Node).content, t.color]), [['Rotta', 'violet'], ['需要你', 'orange']])
+  assert.deepEqual(tags.map((t) => [(t.text as Node).content, t.color]), [['DemoBot', 'violet'], ['需要你', 'orange']])
   assert.equal(((header(card).subtitle as Node).content), '完成标准：新旧库对账 0 差异')
   assert.match(firstScreen(card), /等你回答.*\n周末能停写/)
   assert.ok(firstScreen(card).includes('计划分步迁移。'))
@@ -662,7 +662,7 @@ test('item card: Bot + status tags (≤ 3), question on top, medium primary acti
     ['暂缓', 'small'],
     ['取消', 'small']
   ])
-  assert.equal(summaryOf(card), '[需要你] 迁移计费表到新库 · Rotta')
+  assert.equal(summaryOf(card), '[需要你] 迁移计费表到新库 · DemoBot')
   // No bottom grey footer repeating the Bot name.
   assert.equal(screen.includes('事项卡 ·'), false)
 })
@@ -789,7 +789,7 @@ test('item fields preserve blocks, show the first description block, and keep al
 })
 
 test('quoted cards: extractCardText skips buttons, grey footers and config, and renders inline Bot tags', () => {
-  const item = buildItemCard({ spec: { title: '修复 flaky 测试', status: 'in_progress', question: '要不要重跑？' }, botName: 'Rotta' })
+  const item = buildItemCard({ spec: { title: '修复 flaky 测试', status: 'in_progress', question: '要不要重跑？' }, botName: 'DemoBot' })
   const text = describeMessageContent('interactive', JSON.stringify(item))
   assert.ok(text.startsWith('[卡片]'))
   assert.match(text, /修复 flaky 测试/)
@@ -797,15 +797,15 @@ test('quoted cards: extractCardText skips buttons, grey footers and config, and 
   const lines = text.split('\n')
   for (const label of ['完成', '暂缓', '取消', '取消这个事项？']) assert.equal(lines.includes(label), false, label)
 
-  const result = buildStageCard({ stage: 'completed', botName: 'Rotta', requestId: 'req_9', promptPreview: '修复登录页', finalAnswer: '根因是 nginx。' })
+  const result = buildStageCard({ stage: 'completed', botName: 'DemoBot', requestId: 'req_9', promptPreview: '修复登录页', finalAnswer: '根因是 nginx。' })
   const quoted = describeMessageContent('interactive', JSON.stringify(result))
   assert.match(quoted, /已完成 · 修复登录页/)
   assert.match(quoted, /根因是 nginx/)
   assert.equal(quoted.includes('req_9'), false, 'grey run details are metadata')
-  assert.equal(quoted.includes('[已完成] Rotta'), false, 'config.summary is not repeated')
+  assert.equal(quoted.includes('[已完成] DemoBot'), false, 'config.summary is not repeated')
 
-  const compact = buildStageCard({ stage: 'completed', compact: true, botName: 'Rotta', requestId: 'r', promptPreview: 'p', finalAnswer: '好的' })
-  assert.match(describeMessageContent('interactive', JSON.stringify(compact)), /\[Rotta\] 好的/)
+  const compact = buildStageCard({ stage: 'completed', compact: true, botName: 'DemoBot', requestId: 'r', promptPreview: 'p', finalAnswer: '好的' })
+  assert.match(describeMessageContent('interactive', JSON.stringify(compact)), /\[DemoBot\] 好的/)
 
   const legacy = { elements: [{ tag: 'markdown', content: '正文' }, { tag: 'markdown', content: '<font color="grey">Bot: X · Request: `req_1`</font>' }] }
   assert.equal(describeMessageContent('interactive', JSON.stringify(legacy)), '[卡片]\n正文')
@@ -849,9 +849,9 @@ const NOW = 1_795_666_800_000
 const SETTINGS: BridgeSettings = {
   appId: 'cli_fixture',
   domain: 'https://open.feishu.cn',
-  targetBot: 'anna',
-  webhookUrl: 'https://example.com/anna',
-  botRoutes: 'Rotta=https://example.com/rotta',
+  targetBot: 'HelperBot',
+  webhookUrl: 'https://example.com/HelperBot',
+  botRoutes: 'DemoBot=https://example.com/demobot',
   allowedChatIds: '',
   transportMode: 'direct',
   callbackPort: 0,
@@ -875,7 +875,7 @@ function dmRequest(id: string): BridgeRequestRecord {
     senderOpenId: 'ou_owner',
     rawText: '修复登录页 404',
     promptText: '修复登录页 404',
-    targetBot: 'Rotta',
+    targetBot: 'DemoBot',
     status: 'dispatched',
     progressMessageId: `card_${id}`,
     progressHistory: [],
@@ -925,7 +925,7 @@ test('progress PATCHes are throttled to one per 2 s per request: first at once, 
   assert.equal(h.transport.cardPatches.length, 1, 'first progress patches immediately')
   const first = h.patchTexts()[0]
   assert.match(first, /step-1/)
-  assert.match(first, /"color":"violet"/, 'Rotta (first botRoutes entry) is violet')
+  assert.match(first, /"color":"violet"/, 'DemoBot (first botRoutes entry) is violet')
   h.clock.now += 500
   await h.engine.handleBotProgress({ requestId: 'req_a', text: 'step-2' })
   h.clock.now += 1499
@@ -992,11 +992,11 @@ test('dispose cancels pending progress flushes', async () => {
 const GUARD_CTX: GuardContext = {
   ownerState: { ownerOpenId: 'ou_owner' },
   allowedChatIds: ['oc_grp'],
-  defaultRoute: { name: 'anna', webhookUrl: 'https://w/anna', isDefault: true },
+  defaultRoute: { name: 'HelperBot', webhookUrl: 'https://w/HelperBot', isDefault: true },
   routes: [
-    { name: 'anna', webhookUrl: 'https://w/anna', isDefault: true },
-    { name: 'Rotta', webhookUrl: 'https://w/rotta', isDefault: false },
-    { name: 'ayuta', webhookUrl: 'https://w/ayuta', isDefault: false }
+    { name: 'HelperBot', webhookUrl: 'https://w/HelperBot', isDefault: true },
+    { name: 'DemoBot', webhookUrl: 'https://w/demobot', isDefault: false },
+    { name: 'ReviewBot', webhookUrl: 'https://w/ReviewBot', isDefault: false }
   ],
   botOpenId: 'ou_bot',
   now: 0
@@ -1019,16 +1019,16 @@ function dm(text: string): LarkIncomingMessage {
 
 test('DM /typo: a near-miss Bot name gets a suggestion instead of reaching the default Bot', () => {
   const cases: Array<[string, string, string]> = [
-    ['/Rota hi', 'Rota', 'Rotta'],
-    ['/ayut 写邮件', 'ayut', 'ayuta'],
-    ['/ana: 谁接', 'ana', 'anna']
+    ['/DemBot hi', 'DemBot', 'DemoBot'],
+    ['/ReviewBo 写邮件', 'ReviewBo', 'ReviewBot'],
+    ['/HelerBot: 谁接', 'HelerBot', 'HelperBot']
   ]
   for (const [text, token, closest] of cases) {
     const decision = evaluateIncomingMessage(dm(text), GUARD_CTX)
     assert.equal(decision.action, 'reply_only', text)
     assert.equal(
       decision.action === 'reply_only' && decision.replyText,
-      `没有 /${token}。你是不是想找 /${closest}？可用：/anna /Rotta /ayuta`
+      `没有 /${token}。你是不是想找 /${closest}？可用：/HelperBot /DemoBot /ReviewBot`
     )
   }
 })
@@ -1037,11 +1037,11 @@ test('DM pass-through: file paths and unrelated slash text still reach the defau
   for (const text of ['/Users/foo/bar', '/tmp/x.log 帮我看下', '/compact', '/review 这个 PR', '/ 空格']) {
     const decision = evaluateIncomingMessage(dm(text), GUARD_CTX)
     assert.equal(decision.action, 'dispatch', text)
-    assert.equal(decision.action === 'dispatch' && decision.targetBot, 'anna')
+    assert.equal(decision.action === 'dispatch' && decision.targetBot, 'HelperBot')
     assert.equal(decision.action === 'dispatch' && decision.promptText, text.trim())
   }
-  const routed = evaluateIncomingMessage(dm('/rotta 修一下'), GUARD_CTX)
-  assert.equal(routed.action === 'dispatch' && routed.targetBot, 'Rotta')
+  const routed = evaluateIncomingMessage(dm('/demobot 修一下'), GUARD_CTX)
+  assert.equal(routed.action === 'dispatch' && routed.targetBot, 'DemoBot')
 })
 
 test('group @bot /unknown refusal suggests the closest Bot only for near misses', () => {
@@ -1051,9 +1051,9 @@ test('group @bot /unknown refusal suggests the closest Bot only for near misses'
     chatType: 'group',
     mentions: [{ key: '@_user_1', openId: 'ou_bot', name: 'Orca 助手' }]
   })
-  const near = evaluateIncomingMessage(at('/Rota 登录页为什么 404'), GUARD_CTX)
+  const near = evaluateIncomingMessage(at('/DemBot 登录页为什么 404'), GUARD_CTX)
   assert.equal(near.action, 'reply_only')
-  assert.match(near.action === 'reply_only' ? near.replyText : '', /^没有名为 `\/Rota` 的 Orca Bot。你是不是想找 `\/Rotta`？可用：/)
+  assert.match(near.action === 'reply_only' ? near.replyText : '', /^没有名为 `\/DemBot` 的 Orca Bot。你是不是想找 `\/DemoBot`？可用：/)
   const far = evaluateIncomingMessage(at('/Deploy 上线'), GUARD_CTX)
   assert.equal(far.action === 'reply_only' && far.replyText.includes('你是不是想找'), false)
 })
@@ -1097,7 +1097,7 @@ test('R1-2: oversized item and decision cards fit 28 KB and keep links, buttons 
       doneMeans: '\u0000'.repeat(5000),
       links
     },
-    botName: 'Rotta'
+    botName: 'DemoBot'
   })
   assert.ok(jsonByteLength(item) <= MAX_CARD_BYTES, `item card ${jsonByteLength(item)} bytes`)
   const itemJson = JSON.stringify(item)
@@ -1115,7 +1115,7 @@ test('R1-2: oversized item and decision cards fit 28 KB and keep links, buttons 
   for (const multi of [false, true]) {
     const card = buildQuestionCard({
       record: question({ question: `😀"\u0000\n${'界'.repeat(20000)}`, options, recommendedIndex: 2, multi }),
-      botName: 'Rotta'
+      botName: 'DemoBot'
     })
     assert.ok(jsonByteLength(card) <= MAX_CARD_BYTES, `decision card (multi=${multi}) ${jsonByteLength(card)} bytes`)
     if (multi) {
@@ -1138,14 +1138,14 @@ test('R1-2: oversized item and decision cards fit 28 KB and keep links, buttons 
 test('R1-3: summaries fall back to a constant label, never to a raw URL / open_id prompt', () => {
   const codeOnly = '```sh\nrm -rf build\n```'
   for (const prompt of ['https://example.com/a?b=1', 'ou_8f3a2c9d', '<at user_id="ou_1"></at>']) {
-    const full = buildStageCard({ stage: 'completed', botName: 'Rotta', requestId: 'r', promptPreview: prompt, finalAnswer: codeOnly })
-    assert.equal(summaryOf(full), '[已完成] Rotta：处理完成', prompt)
-    const compact = buildStageCard({ stage: 'completed', compact: true, botName: 'Rotta', requestId: 'r', promptPreview: prompt, finalAnswer: codeOnly })
-    assert.equal(summaryOf(compact), 'Rotta：处理完成', prompt)
-    const timeout = buildStageCard({ stage: 'timeout', botName: 'Rotta', requestId: 'r', promptPreview: prompt })
-    assert.equal(summaryOf(timeout), '[超时] Rotta 还没回复：你的请求', prompt)
+    const full = buildStageCard({ stage: 'completed', botName: 'DemoBot', requestId: 'r', promptPreview: prompt, finalAnswer: codeOnly })
+    assert.equal(summaryOf(full), '[已完成] DemoBot：处理完成', prompt)
+    const compact = buildStageCard({ stage: 'completed', compact: true, botName: 'DemoBot', requestId: 'r', promptPreview: prompt, finalAnswer: codeOnly })
+    assert.equal(summaryOf(compact), 'DemoBot：处理完成', prompt)
+    const timeout = buildStageCard({ stage: 'timeout', botName: 'DemoBot', requestId: 'r', promptPreview: prompt })
+    assert.equal(summaryOf(timeout), '[超时] DemoBot 还没回复：你的请求', prompt)
   }
-  assert.equal(summaryOf(buildNotifyCard({ botName: 'Rotta', notifyId: 'n', text: codeOnly })), 'Rotta：新消息')
+  assert.equal(summaryOf(buildNotifyCard({ botName: 'DemoBot', notifyId: 'n', text: codeOnly })), 'DemoBot：新消息')
   assert.equal(summaryOf(buildNoticeCard('https://x.y', SOURCE)), 'Orca 助手：提示')
 })
 
@@ -1181,20 +1181,20 @@ test('R1-4: folding tracks fence length, never splits a link, folds intact witho
 })
 
 test('R1-5: quoting an item card keeps its description (inline and folded); only generated footers are dropped', () => {
-  const inline = buildItemCard({ spec: { title: '迁移', status: 'in_progress', description: '保留历史账单' }, botName: 'Rotta' })
+  const inline = buildItemCard({ spec: { title: '迁移', status: 'in_progress', description: '保留历史账单' }, botName: 'DemoBot' })
   assert.match(describeMessageContent('interactive', JSON.stringify(inline)), /保留历史账单/)
   const longDescription = '背景摘要\n' + '把 billing_v1 迁到 pg-17，保留历史账单。'.repeat(9)
-  const folded = buildItemCard({ spec: { title: '迁移', status: 'in_progress', description: longDescription.replace('\n', '\n\n') }, botName: 'Rotta' })
+  const folded = buildItemCard({ spec: { title: '迁移', status: 'in_progress', description: longDescription.replace('\n', '\n\n') }, botName: 'DemoBot' })
   assert.ok(panels(folded).length > 0, 'description is folded')
   assert.ok(describeMessageContent('interactive', JSON.stringify(folded)).includes(longDescription))
 
   const legacy = {
     elements: [
       { tag: 'markdown', content: '正文' },
-      { tag: 'markdown', content: '<font color="grey">事项卡 · Rotta · 进行中</font>' },
-      { tag: 'markdown', content: '<font color="grey">Rotta · 点一个选项；也可以直接回复文字 · q_8f3a2c</font>' },
-      { tag: 'markdown', content: '<font color="grey">Rotta · 正在处理中 · `req_7c1`</font>' },
-      { tag: 'markdown', content: '<font color="grey">Bot: Rotta · Notify: `ntf_1` · Status: NOTIFY</font>' },
+      { tag: 'markdown', content: '<font color="grey">事项卡 · DemoBot · 进行中</font>' },
+      { tag: 'markdown', content: '<font color="grey">DemoBot · 点一个选项；也可以直接回复文字 · q_8f3a2c</font>' },
+      { tag: 'markdown', content: '<font color="grey">DemoBot · 正在处理中 · `req_7c1`</font>' },
+      { tag: 'markdown', content: '<font color="grey">Bot: DemoBot · Notify: `ntf_1` · Status: NOTIFY</font>' },
       { tag: 'markdown', content: '<font color="grey">该请求此前已等待超时，以下是稍后送达的结果</font>' }
     ]
   }
@@ -1210,7 +1210,7 @@ test('R1-6: typo hints need distance < half the Bot name (2-letter names never c
   const ctx: GuardContext = {
     ...GUARD_CTX,
     defaultRoute: route('OS', true),
-    routes: [route('OS', true), route('abc'), route('anna'), route('Rotta')]
+    routes: [route('OS', true), route('abc'), route('demo'), route('Coder')]
   }
   const reply = (text: string) => {
     const d = evaluateIncomingMessage(dm(text), ctx)
@@ -1219,9 +1219,9 @@ test('R1-6: typo hints need distance < half the Bot name (2-letter names never c
   assert.equal(reply('/ls -la'), 'dispatch:OS', '2-letter name: no distance-1 hint')
   assert.equal(reply('/OX hi'), 'dispatch:OS')
   assert.match(reply('/abd hi'), /想找 \/abc/, '3 letters: distance 1')
-  assert.equal(reply('/an hi'), 'dispatch:OS', '4 letters: distance 2 is too far')
-  assert.match(reply('/ana hi'), /想找 \/anna/)
-  assert.match(reply('/Rot hi'), /想找 \/Rotta/, '5 letters: distance 2')
+  assert.equal(reply('/de hi'), 'dispatch:OS', '4 letters: distance 2 is too far')
+  assert.match(reply('/dmo hi'), /想找 \/demo/)
+  assert.match(reply('/Cod hi'), /想找 \/Coder/, '5 letters: distance 2')
 })
 
 // ---- Round 2 review regressions ------------------------------------------------------------
@@ -1299,7 +1299,7 @@ test('R2-3: CRLF code blocks fold as one block, and "运行详情…" prose surv
   const screen = firstScreen(buildStageCard({ stage: 'completed', botName: 'B', requestId: 'r', promptPreview: 'p', finalAnswer: crlf }))
   assert.ok(screen.includes('\r\nb\r\n```'), `the blank line inside the CRLF block does not split it: ${JSON.stringify(screen)}`)
 
-  const item = buildItemCard({ spec: { title: '迁移', status: 'in_progress', description: '运行详情见工单 239' }, botName: 'Rotta' })
+  const item = buildItemCard({ spec: { title: '迁移', status: 'in_progress', description: '运行详情见工单 239' }, botName: 'DemoBot' })
   assert.match(describeMessageContent('interactive', JSON.stringify(item)), /运行详情见工单 239/)
   const legacy = { elements: [{ tag: 'markdown', content: '正文' }, { tag: 'markdown', content: '<font color="grey">运行详情 · 5 步 · req_7c</font>' }] }
   assert.equal(describeMessageContent('interactive', JSON.stringify(legacy)), '[卡片]\n正文')
