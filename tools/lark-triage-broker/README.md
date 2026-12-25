@@ -43,6 +43,8 @@ ROOT="$HOME/Library/Application Support/orca-lark-events"   # same folder as the
   --daily-launch-cap 400 --hourly-launch-cap 60
 ```
 
+`--model` is required and has no default: pass the model ID your endpoint has approved. It is saved in `broker.json`, which the LaunchAgent reads, so the plist needs no model setting. An existing `broker.json` keeps its saved model.
+
 `configure-dsh` validates the Keychain identifiers with the same rule the loader uses (`[A-Za-z0-9][A-Za-z0-9._-]*`; the account may also contain `@`). It saves only non-secret settings to `broker.json` (mode 0600), including the Node and DSH paths it will execute. It then prints the one-line, `shlex`-quoted command to store the scoped key:
 
 ```sh

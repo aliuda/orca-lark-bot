@@ -50,7 +50,6 @@ def read_json(path: str) -> Any:
 DEFAULT_NODE = "/opt/homebrew/bin/node"
 DEFAULT_DSH_ROOT = "/opt/homebrew/lib/node_modules/@deepseek-ai/dsh"
 EXPECTED_DSH_VERSION = "0.2.2-rc.5"
-DEFAULT_MODEL = "DeepSeek-V4.1-Flash-1017-Cadk"
 ADAPTER_VERSION = "dsh-native-zero-tool/2"
 API_KEY_ENV = "PILOT_DSH_API_KEY"
 # DSH needs a non-empty credential variable; the real key is added by the trusted forwarder.
@@ -1056,7 +1055,7 @@ def recover_orphans(run_parent: str, kill: Callable[[int], None] = lambda pgid: 
 
 
 class DshClassifier:
-    def __init__(self, base_url: str, model: str = DEFAULT_MODEL, effort: str = "low", rubric: str = "",
+    def __init__(self, base_url: str, model: str, effort: str = "low", rubric: str = "",
                  run_parent: str = "", deny_paths: Sequence[str] = (), node_path: str = DEFAULT_NODE,
                  dsh_root: str = DEFAULT_DSH_ROOT, wall_ms: int = LIMITS["wall_ms"],
                  # Test-only hooks (never set from broker.json): a resolve map, permission for a

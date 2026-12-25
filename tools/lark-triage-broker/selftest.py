@@ -25,6 +25,7 @@ if HERE not in sys.path:
 import broker_db  # noqa: E402
 import dsh_classifier as dc  # noqa: E402
 from dsh_classifier import read_json, read_text  # noqa: E402
+from mock_messages import MOCK_MODEL  # noqa: E402
 
 APP_ID = "cli_selftest0000"
 EPOCH = "33333333-3333-4333-8333-333333333333"
@@ -152,7 +153,7 @@ def privacy() -> bool:
     try:
         tb.init_shadow(root)
         with open(os.path.join(root, "broker.json"), "w") as fh:
-            json.dump(dict(tb.DEFAULT_CONFIG, dsh={"base_url": "https://%s/anthropic" % MOCK_HOST, "model": dc.DEFAULT_MODEL,
+            json.dump(dict(tb.DEFAULT_CONFIG, dsh={"base_url": "https://%s/anthropic" % MOCK_HOST, "model": MOCK_MODEL,
                                                    "effort": "low", "keychain_service": "x", "keychain_account": "y"}), fh)
         fake = FakeClassifier({"om_priv_1": "needs_you"}, reason="审批 " + " ".join(SENTINELS))
         b = tb.Broker(root, now=lambda: T0_MS / 1000.0, classifier_factory=lambda cfg, rubric: fake,
@@ -226,7 +227,7 @@ def mock_wire_run(mode: str, answer: Dict[str, Any], rubric: str) -> Dict[str, A
         port = mock.start()
         db = os.path.join(work, broker_db.SHADOW_DB_NAME)
         broker_db.connect(db).close()
-        cl = dc.DshClassifier("https://%s/anthropic" % MOCK_HOST, rubric=rubric, run_parent=os.path.join(work, "run"),
+        cl = dc.DshClassifier("https://%s/anthropic" % MOCK_HOST, MOCK_MODEL, rubric=rubric, run_parent=os.path.join(work, "run"),
                               deny_paths=dc.default_deny_paths(os.path.expanduser("~"), work, db),
                               _resolve_override={(MOCK_HOST, 443): ("127.0.0.1", port)}, _allow_private=True,
                               _cafile=cert["cert"], _inspect_run_root=inspect)
@@ -250,7 +251,7 @@ def mock_wire() -> bool:
     good = mock_wire_run("answer", ok_answer, rubric)
     body = good["requests"][0]["body"] if good.get("requests") else {}
     good_ok = ("decisions" in good and "tools" not in body and body.get("system") == rubric
-               and body.get("model") == dc.DEFAULT_MODEL and body.get("output_config") == {"effort": "low"}
+               and body.get("model") == MOCK_MODEL and body.get("output_config") == {"effort": "low"}
                and good["requests"][0]["key_ok"] and not good["requests"][0]["has_authorization"]
                and good["report"]["run_root_deleted"]
                and [tuple(a[:3]) for a in good["report"]["proxy_audit"]] == [("allow", "approved", 200)])
