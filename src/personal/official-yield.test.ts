@@ -2,7 +2,7 @@ import { assert, test } from 'orca/testing'
 import { OfficialYield } from './official-yield'
 
 const now = 1_790_000_000_123
-const trigger = { chatType: 'group' as const, targetBot: 'anna', promptText: '请 测试', createTimeMs: now }
+const trigger = { chatType: 'group' as const, targetBot: 'DemoBot', promptText: '请 测试', createTimeMs: now }
 
 test('official match is synchronous, survives personal replay, and covers only one distinct message', () => {
   const coordinator = new OfficialYield(() => true, () => now, 0)

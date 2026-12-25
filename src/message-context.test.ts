@@ -266,7 +266,7 @@ test('stage card adds source note + localized AppLink button only for owner-DM r
     buildChatAppLink('https://open.larksuite.com', 'oc_g'),
     'https://applink.larksuite.com/client/chat/open?openChatId=oc_g'
   )
-  const base = { stage: 'completed' as const, botName: 'Rotta', requestId: 'req_1', promptPreview: 'p', finalAnswer: 'done' }
+  const base = { stage: 'completed' as const, botName: 'DemoBot', requestId: 'req_1', promptPreview: 'p', finalAnswer: 'done' }
   const plain = JSON.stringify(buildStageCard(base))
   assert.equal(/applink|open_url/.test(plain), false)
   const dm = buildStageCard({ ...base, source: { chatId: 'oc_grp', domain: 'https://open.feishu.cn' } })

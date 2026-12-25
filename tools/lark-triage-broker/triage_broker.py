@@ -1260,7 +1260,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("init-shadow")
     cfg = sub.add_parser("configure-dsh")
     cfg.add_argument("--base-url", required=True)
-    cfg.add_argument("--model", default=dc.DEFAULT_MODEL)
+    cfg.add_argument("--model", required=True)
     cfg.add_argument("--effort", default="low")
     cfg.add_argument("--keychain-service", default="orca-lark-triage-dsh")
     cfg.add_argument("--keychain-account", default="pilot")

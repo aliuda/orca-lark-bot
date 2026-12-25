@@ -1,4 +1,4 @@
-// Read-only @Owner watch (Item 232, P0.1 shadow pilot).
+// Read-only @Owner watch (P0.1 shadow pilot).
 //
 // Observes group messages in which SOMEONE ELSE explicitly @-mentions the paired Owner, batches
 // them per conversation, reads one bounded page of history for context, sanitizes / redacts the

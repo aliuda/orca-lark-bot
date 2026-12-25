@@ -37,7 +37,7 @@ import proxy as proxy_mod  # noqa: E402
 import schema  # noqa: E402
 import selftest  # noqa: E402
 import triage_broker as tb  # noqa: E402
-from mock_messages import MockMessagesServer, make_test_cert  # noqa: E402
+from mock_messages import MOCK_MODEL, MockMessagesServer, make_test_cert  # noqa: E402
 from selftest import APP_ID, EPOCH, FakeClassifier, make_envelope, write_binding, write_inbox  # noqa: E402
 
 T0 = 1_795_666_800_000
@@ -119,14 +119,22 @@ class SchemaTests(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             c.execute("INSERT INTO duty(entity_key, revision_id, recipient_scope, purpose, status) VALUES ('x','r0','s','classified','pending')")
 
+    def test_configure_dsh_requires_an_explicit_model(self) -> None:
+        with mock.patch.object(tb, "configure_dsh") as configure, mock.patch("sys.stderr") as err:
+            with self.assertRaises(SystemExit) as raised:
+                tb.main(["configure-dsh", "--base-url", "https://api.example.com/anthropic"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("--model", "".join(str(c.args[0]) for c in err.write.call_args_list))
+        configure.assert_not_called()
+
     def test_shadow_guard_refuses_orca_paths_without_touching_them(self) -> None:
-        anna = os.path.join(os.path.expanduser("~"), ".orca", "bots", "anna", "shadow-pilot.db")
-        existed = os.path.exists(anna)
+        live_db = os.path.join(os.path.expanduser("~"), ".orca", "bots", "DemoBot", "shadow-pilot.db")
+        existed = os.path.exists(live_db)
         with self.assertRaises(broker_db.ShadowGuardError):
-            broker_db.connect(anna)
-        self.assertEqual(os.path.exists(anna), existed)
+            broker_db.connect(live_db)
+        self.assertEqual(os.path.exists(live_db), existed)
         with self.assertRaises(broker_db.ShadowGuardError):
-            tb.Paths(os.path.join(os.path.expanduser("~"), ".orca", "bots", "anna"))
+            tb.Paths(os.path.join(os.path.expanduser("~"), ".orca", "bots", "DemoBot"))
         fake_home = real_tmp("home-")
         try:
             os.makedirs(os.path.join(fake_home, "elsewhere"))
@@ -594,7 +602,7 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(cm.exception.kind, "stream_malformed", name)
 
     def test_patch_is_the_exact_12_row_lean_composition(self) -> None:
-        patch = dc.render_patch("https://api.example.com/anthropic", dc.DEFAULT_MODEL, "low", RUBRIC)
+        patch = dc.render_patch("https://api.example.com/anthropic", MOCK_MODEL, "low", RUBRIC)
         self.assertEqual(tuple(dc.patch_rows(patch)), dc.PLUGIN_ROWS)
         self.assertEqual(len(dc.PLUGIN_ROWS), 12)
         for line in ("apiKeyEnv: PILOT_DSH_API_KEY", "reasoningEffort: low", "includeHarnessIdentity: false",
@@ -607,14 +615,14 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(dc.PROFILE_PACKAGE["dsh"]["profile"]["bundles"], [])
         for bad in ("Hello {{name}}", "{% if %}", ""):
             with self.assertRaises(dc.ClassifierError):
-                dc.render_patch("https://api.example.com/anthropic", dc.DEFAULT_MODEL, "low", bad)
+                dc.render_patch("https://api.example.com/anthropic", MOCK_MODEL, "low", bad)
         for url in ("http://api.example.com", "https://127.0.0.1/x", "https://u:p@api.example.com", "https://api.example.com/?k=1",
                     "https://localhost/x", "https://api.example.com/a%2e%2e/"):
             with self.assertRaises(ValueError, msg=url):
                 proxy_mod.host_port_from_base_url(url) if "%" not in url else proxy_mod.messages_path(url)
 
     def test_installed_dsh_resolves_every_row(self) -> None:
-        dc.verify_composition(dc.DEFAULT_DSH_ROOT, dc.render_patch("https://api.example.com/anthropic", dc.DEFAULT_MODEL, "low", RUBRIC))
+        dc.verify_composition(dc.DEFAULT_DSH_ROOT, dc.render_patch("https://api.example.com/anthropic", MOCK_MODEL, "low", RUBRIC))
         self.assertEqual(read_json(os.path.join(dc.DEFAULT_DSH_ROOT, "package.json"))["version"], dc.EXPECTED_DSH_VERSION)
 
     def test_policy_shape_is_narrow(self) -> None:
@@ -674,7 +682,7 @@ class ValidationTests(unittest.TestCase):
                                                     os.path.basename(os.path.dirname(kw["cwd"])) + ".pid"))
             raise OSError("synthetic")
         try:
-            cl = dc.DshClassifier("https://api.example.com/anthropic", rubric="Classify. JSON only.", run_parent=os.path.join(work, "run"))
+            cl = dc.DshClassifier("https://api.example.com/anthropic", MOCK_MODEL, rubric="Classify. JSON only.", run_parent=os.path.join(work, "run"))
             with mock.patch.dict(os.environ, {"NODE_OPTIONS": "--inspect", "ALL_PROXY": "x", "OPENAI_API_KEY": "y", "ORCA_X": "z"}):
                 with mock.patch.object(dc.subprocess, "Popen", fake_popen):
                     with self.assertRaises(dc.ClassifierError) as cm:
@@ -921,7 +929,7 @@ OBSERVATION = "UNTRUSTED_OBSERVATION_ONLY\nsynthetic"
 
 
 def good_body(**over: Any) -> Dict[str, Any]:
-    body = {"model": dc.DEFAULT_MODEL, "system": RUBRIC, "max_tokens": dc.MAX_OUTPUT_TOKENS, "stream": True,
+    body = {"model": MOCK_MODEL, "system": RUBRIC, "max_tokens": dc.MAX_OUTPUT_TOKENS, "stream": True,
             "output_config": {"effort": "low"},
             "messages": [{"role": "user", "content": [{"type": "text", "text": OBSERVATION}]}]}
     body.update(over)
@@ -937,7 +945,7 @@ class ForwarderTests(unittest.TestCase):
         cls.cert = make_test_cert(cls.work, HOST)
         cls.mock = MockMessagesServer(cls.cert["cert"], cls.cert["key"], cls.KEY, answer_text='{"decisions":[]}')
         cls.port = cls.mock.start()
-        cls.policy = proxy_mod.Policy("https://%s/anthropic" % HOST, dc.DEFAULT_MODEL, "low", RUBRIC).bound(
+        cls.policy = proxy_mod.Policy("https://%s/anthropic" % HOST, MOCK_MODEL, "low", RUBRIC).bound(
             OBSERVATION, dc.MAX_OUTPUT_TOKENS)
 
     @classmethod
@@ -1188,7 +1196,7 @@ class ForwarderTests(unittest.TestCase):
         sent = good_body(thinking={"type": "enabled"}, messages=[{"role": "user", "content": OBSERVATION}])
         self.assertTrue(self.post(f.address[1], sent, extra=b"x-deepseek-harness-user-id: u-1\r\n").startswith(b"HTTP/1.1 200"))
         req = self.mock.requests[before]
-        self.assertEqual(req["body"], {"model": dc.DEFAULT_MODEL, "max_tokens": dc.MAX_OUTPUT_TOKENS, "system": RUBRIC,
+        self.assertEqual(req["body"], {"model": MOCK_MODEL, "max_tokens": dc.MAX_OUTPUT_TOKENS, "system": RUBRIC,
                                        "messages": [{"role": "user", "content": [block]}], "stream": True,
                                        "thinking": {"type": "enabled"}, "output_config": {"effort": "low"}})
         self.assertEqual(req["anthropic_version"], proxy_mod.ANTHROPIC_VERSION)
@@ -1304,7 +1312,7 @@ class BrokerTests(unittest.TestCase):
         shutil.rmtree(self.fake_dsh, ignore_errors=True)
 
     def configure(self, **limits: int) -> None:
-        tb.configure_dsh(self.root, "https://%s/anthropic" % HOST, dc.DEFAULT_MODEL, "low",
+        tb.configure_dsh(self.root, "https://%s/anthropic" % HOST, MOCK_MODEL, "low",
                          "orca-lark-triage-dsh", "pilot", limits.get("daily", 400), limits.get("hourly", 60))
         cfg = read_json(os.path.join(self.root, "broker.json"))
         cfg["dsh"]["dsh_root"] = self.fake_dsh
@@ -1563,7 +1571,7 @@ class BrokerTests(unittest.TestCase):
         cfg["dsh"] = {"base_url": "https://%s/anthropic" % HOST}  # incomplete: repairable
         tb.atomic_write(path, json.dumps(cfg))
         self.configure()
-        self.assertEqual(read_json(path)["dsh"]["model"], dc.DEFAULT_MODEL)
+        self.assertEqual(read_json(path)["dsh"]["model"], MOCK_MODEL)
         for bad in ('{"role": "primary", "notify": "off"}', '{"role": "shadow", "notify": "on"}', "[1, 2]", "{broken"):
             tb.atomic_write(path, bad)
             with self.assertRaises(tb.ConfigUnsafe):
@@ -1640,7 +1648,7 @@ class BrokerTests(unittest.TestCase):
             self.assertEqual(broker_db.reserve_launch(conn, T0, *caps), (False, None))
         for hourly, daily in ((0, 400), (60, 0), (-5, 400)):
             with self.assertRaises(SystemExit):
-                tb.configure_dsh(self.root, "https://%s/anthropic" % HOST, dc.DEFAULT_MODEL, "low", "svc", "pilot",
+                tb.configure_dsh(self.root, "https://%s/anthropic" % HOST, MOCK_MODEL, "low", "svc", "pilot",
                                  daily, hourly)
         self.configure()
         b = self.broker()
@@ -1697,19 +1705,19 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(sorted(statuses.values()), ["decided", "failed"])
 
     def test_configure_dsh_saves_no_secret_validates_ids_and_quotes(self) -> None:
-        cmd = tb.configure_dsh(self.root, "https://api.example.com/anthropic", dc.DEFAULT_MODEL, "low",
+        cmd = tb.configure_dsh(self.root, "https://api.example.com/anthropic", MOCK_MODEL, "low",
                                "orca-lark-triage-dsh", "pilot", 400, 60)
         self.assertEqual(cmd, "security add-generic-password -U -s orca-lark-triage-dsh -a pilot -w")
         cfg = read_json(os.path.join(self.root, "broker.json"))
-        self.assertEqual(cfg["dsh"]["model"], dc.DEFAULT_MODEL)
+        self.assertEqual(cfg["dsh"]["model"], MOCK_MODEL)
         self.assertEqual(cfg["dsh"]["node"], dc.DEFAULT_NODE)
         self.assertEqual(cfg["notify"], "off")
         self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.root, "broker.json")).st_mode), 0o600)
         self.assertFalse(any("key" in k.lower() and "keychain" not in k.lower() for k in cfg["dsh"]))
         for service, account in (("svc; rm -rf ~", "pilot"), ("svc", "a b"), ("svc", "$(id)"), ("-U", "pilot")):
             with self.assertRaises(SystemExit):
-                tb.configure_dsh(self.root, "https://api.example.com/anthropic", dc.DEFAULT_MODEL, "low", service, account, 400, 60)
-        self.assertEqual(tb.configure_dsh(self.root, "https://api.example.com/anthropic", dc.DEFAULT_MODEL, "low",
+                tb.configure_dsh(self.root, "https://api.example.com/anthropic", MOCK_MODEL, "low", service, account, 400, 60)
+        self.assertEqual(tb.configure_dsh(self.root, "https://api.example.com/anthropic", MOCK_MODEL, "low",
                                           "svc", "pilot@team", 400, 60),
                          "security add-generic-password -U -s svc -a pilot@team -w")
 
@@ -2297,7 +2305,7 @@ class RealSeatbeltDshTests(unittest.TestCase):
                    inspect: Any = None, cls: Any = dc.DshClassifier) -> dc.DshClassifier:
         base = root or self.work
         db = os.path.join(base, broker_db.SHADOW_DB_NAME)
-        return cls("https://%s/anthropic" % HOST, rubric=RUBRIC, run_parent=os.path.join(base, "run"),
+        return cls("https://%s/anthropic" % HOST, MOCK_MODEL, rubric=RUBRIC, run_parent=os.path.join(base, "run"),
                    deny_paths=dc.default_deny_paths(os.path.expanduser("~"), base, db), wall_ms=wall_ms,
                    _resolve_override={(HOST, 443): ("127.0.0.1", port)}, _allow_private=True, _cafile=self.cert["cert"],
                    _inspect_run_root=inspect or self.scan_root)
@@ -2335,7 +2343,7 @@ class RealSeatbeltDshTests(unittest.TestCase):
         self.assertEqual(self.leaks, [], "the key never entered the sandbox")
         self.assertNotIn("tools", body)
         self.assertEqual(body["system"], RUBRIC)
-        self.assertEqual(body["model"], dc.DEFAULT_MODEL)
+        self.assertEqual(body["model"], MOCK_MODEL)
         self.assertEqual(body["output_config"], {"effort": "low"})
         self.assertEqual(body["messages"], [{"role": "user", "content": [{"type": "text", "text": observation}]}])
         rep = cl.last_report
@@ -2368,7 +2376,7 @@ class RealSeatbeltDshTests(unittest.TestCase):
     def broker_root(self) -> str:
         root = os.path.join(self.work, "broker")
         tb.init_shadow(root)
-        tb.configure_dsh(root, "https://%s/anthropic" % HOST, dc.DEFAULT_MODEL, "low", "orca-lark-triage-dsh", "pilot", 400, 60)
+        tb.configure_dsh(root, "https://%s/anthropic" % HOST, MOCK_MODEL, "low", "orca-lark-triage-dsh", "pilot", 400, 60)
         return root
 
     def test_d_end_to_end_inbox_to_shadow_db_with_the_real_classifier(self) -> None:

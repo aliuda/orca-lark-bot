@@ -1,12 +1,14 @@
 # Lark Triage Broker · P0.1 shadow pilot
 
-Item 232, P0.1. The plugin's read-only `@Owner` watch writes batched envelopes into a local inbox. This Broker ingests them into an isolated `shadow-pilot.db` and classifies each trigger as `needs_you`, `fyi` or `ignore`.
+This is an optional, separately installed companion to the plugin. It is not needed for the Feishu bridge, and the plugin never installs or starts it. The plugin's read-only `@Owner` watch writes batched envelopes into a local inbox. This Broker ingests them into an isolated `shadow-pilot.db` and classifies each trigger as `needs_you`, `fyi` or `ignore`.
 
-Classification runs on the installed native **DSH 0.2.2-rc.5**, with a zero-tool, empty-bundle headless profile. DSH runs inside a macOS Seatbelt `(deny default)` sandbox. The child can reach exactly one TCP port: the Broker's **trusted forwarder** on loopback. The forwarder holds the credential and enforces the approved request shape.
+Classification runs on a native **DSH 0.2.2-rc.5** installation, with a zero-tool, empty-bundle headless profile. DSH runs inside a macOS Seatbelt `(deny default)` sandbox. The child can reach exactly one TCP port: the Broker's **trusted forwarder** on loopback. The forwarder holds the credential and enforces the approved request shape.
+
+External requirements, none of which ship with this repository: macOS, Node, DSH at that exact version, and your own access to an approved Messages-compatible endpoint. Without them, leave the Broker uninstalled. If the plugin's watch is on while no Broker runs, envelopes simply stay in the local inbox.
 
 P0.1 boundaries:
 
-- **Shadow only.** The DB is always `shadow-pilot.db` with `role = shadow`. The Broker refuses any root inside a protected tree such as `~/.orca`. It checks this by physical identity, so it never touches `~/.orca/bots/anna/` or Anna's hourly poll.
+- **Shadow only.** The DB is always `shadow-pilot.db` with `role = shadow`. The Broker refuses any root inside a protected tree such as `~/.orca`. It checks this by physical identity, so it never touches a production Bot's live directory or its existing scheduled jobs.
 - **No notifications.** Owner DM notifications are off (`notify: off`), and every outbox row stays `held`. There is no `/callback/notify-owner`, no migration and no supervisor. Those belong to P0.2 / P1.
 - **The key never enters the sandbox.** The DSH API key lives in the login Keychain. The Broker reads it at classification time and hands it only to its own in-process forwarder, which adds `x-api-key` upstream. The child's `PILOT_DSH_API_KEY` is the fixed placeholder `broker-injected-credential`. The key never appears in argv, the child environment, any file, the plist, the policy or the logs.
 
@@ -36,10 +38,12 @@ ROOT="$HOME/Library/Application Support/orca-lark-events"   # same folder as the
 /usr/bin/python3 -I triage_broker.py --root "$ROOT" init-shadow
 /usr/bin/python3 -I triage_broker.py --root "$ROOT" configure-dsh \
   --base-url https://<approved-messages-origin>/anthropic \
-  --model DeepSeek-V4.1-Flash-1017-Cadk --effort low \
+  --model <approved-model-id> --effort low \
   --keychain-service orca-lark-triage-dsh --keychain-account pilot \
   --daily-launch-cap 400 --hourly-launch-cap 60
 ```
+
+`--model` is required and has no default: pass the model ID your endpoint has approved. It is saved in `broker.json`, which the LaunchAgent reads, so the plist needs no model setting. An existing `broker.json` keeps its saved model.
 
 `configure-dsh` validates the Keychain identifiers with the same rule the loader uses (`[A-Za-z0-9][A-Za-z0-9._-]*`; the account may also contain `@`). It saves only non-secret settings to `broker.json` (mode 0600), including the Node and DSH paths it will execute. It then prints the one-line, `shlex`-quoted command to store the scoped key:
 
@@ -189,7 +193,7 @@ No `mach-lookup`, IPC or generic network grants are needed. The denial probe (`s
 - `EPERM` for:
   - an out-of-root read, the `~/.orca` listing, a DB read and an out-of-root write;
   - spawning `/bin/echo`;
-  - another loopback port and a direct remote connection;
+  - another loopback port and a direct remote connection (to `192.0.2.1`, an RFC 5737 documentation address, so no real host is contacted even if the policy failed);
   - UDP and UDP6 to the forwarder port.
 - `EPERM` or `ECONNREFUSED` for IPv6 loopback to the forwarder port (nothing listens there).
 - The forwarder itself: allowed.

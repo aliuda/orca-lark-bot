@@ -16,6 +16,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional
 
+MOCK_MODEL = "mock-triage-model"
+
 
 def make_test_cert(directory: str, hostname: str) -> Dict[str, str]:
     """Self-signed cert/key for ``hostname`` (LibreSSL ``openssl req -addext``)."""

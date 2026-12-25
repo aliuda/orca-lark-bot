@@ -24,9 +24,9 @@ import { JsonPersonalLedgerStore, PersonalDeliveryLedger } from './ledger'
 
 const NOW = 1_760_000_000_000
 const routes = [
-  { name: 'anna', isDefault: true, webhookUrl: '' },
-  { name: 'ayuta', isDefault: false, webhookUrl: '' },
-  { name: 'Rotta', isDefault: false, webhookUrl: '' }
+  { name: 'HelperBot', isDefault: true, webhookUrl: '' },
+  { name: 'ReviewBot', isDefault: false, webhookUrl: '' },
+  { name: 'DemoBot', isDefault: false, webhookUrl: '' }
 ]
 
 function event(patch: Partial<PersonalIncomingEvent> = {}): PersonalIncomingEvent {
@@ -35,7 +35,7 @@ function event(patch: Partial<PersonalIncomingEvent> = {}): PersonalIncomingEven
     senderType: 'user',
     senderId: 'ou_self',
     createTimeMs: NOW,
-    text: '/anna hi',
+    text: '/HelperBot hi',
     ...patch
   }
 }
@@ -44,7 +44,7 @@ function config(patch: Partial<PersonalGuardConfig> = {}): PersonalGuardConfig {
   return {
     enabled: true,
     selfUserId: 'ou_self',
-    defaultBot: 'anna',
+    defaultBot: 'HelperBot',
     routes,
     nowMs: NOW,
     ...patch
@@ -63,33 +63,33 @@ function rejected(input: PersonalIncomingEvent, reason: string, settings?: Parti
 }
 
 test('personal guard accepts exact case-insensitive route prefixes and extracts clean prompts', () => {
-  assert.deepEqual(accepted(event({ text: '/anna hi' })), {
+  assert.deepEqual(accepted(event({ text: '/HelperBot hi' })), {
     accepted: true,
-    targetBot: 'anna',
+    targetBot: 'HelperBot',
     promptText: 'hi',
     triggerKind: 'prefix'
   })
-  assert.deepEqual(accepted(event({ text: '/ayuta fix the parser' })), {
+  assert.deepEqual(accepted(event({ text: '/ReviewBot fix the parser' })), {
     accepted: true,
-    targetBot: 'ayuta',
+    targetBot: 'ReviewBot',
     promptText: 'fix the parser',
     triggerKind: 'prefix'
   })
-  assert.equal(accepted(event({ text: '/rOtTa: inspect this' })).targetBot, 'Rotta')
-  assert.equal(accepted(event({ text: '/ANNA：hello world' })).promptText, 'hello world')
-  assert.equal(accepted(event({ text: '/anna\nsecond line' })).promptText, 'second line')
+  assert.equal(accepted(event({ text: '/DemoBot: inspect this' })).targetBot, 'DemoBot')
+  assert.equal(accepted(event({ text: '/HELPERBOT：hello world' })).promptText, 'hello world')
+  assert.equal(accepted(event({ text: '/HelperBot\nsecond line' })).promptText, 'second line')
 })
 
 test('personal guard accepts custom /ai and verified rich-text @self only', () => {
   assert.deepEqual(accepted(event({ text: '/ai summarize this' }), { triggerPrefix: '/ai' }), {
     accepted: true,
-    targetBot: 'anna',
+    targetBot: 'HelperBot',
     promptText: 'summarize this',
     triggerKind: 'prefix'
   })
   assert.deepEqual(
     accepted(event({ text: '@_user_1 please review', atSelf: true, selfTags: ['@_user_1'] }), { triggerPrefix: '/ai' }),
-    { accepted: true, targetBot: 'anna', promptText: 'please review', triggerKind: 'at_self' }
+    { accepted: true, targetBot: 'HelperBot', promptText: 'please review', triggerKind: 'at_self' }
   )
   assert.equal(accepted(event({ text: '@Bot hello', atSelf: true, selfTags: ['@Bot'] })).promptText, 'hello')
   assert.equal(
@@ -123,16 +123,16 @@ test('personal guard blocks AI echoes, plain @name text and ordinary self chat',
   rejected(event({ text: '@self please do this', atSelf: false }), 'no_trigger')
   rejected(event({ text: '@self please do this', atSelf: true }), 'no_trigger')
   rejected(event({ text: '@self please do this', atSelf: true, selfTags: ['@other'] }), 'no_trigger')
-  rejected(event({ text: '@anna /anna hi' }), 'no_trigger')
+  rejected(event({ text: '@HelperBot /HelperBot hi' }), 'no_trigger')
   rejected(event({ text: 'ordinary self chat' }), 'no_trigger')
   rejected(event({ text: '/unknown hi' }), 'no_trigger')
-  rejected(event({ text: '/annabelle hi' }), 'no_trigger')
+  rejected(event({ text: '/HelperBotany hi' }), 'no_trigger')
   rejected(event({ text: '/ai hi' }), 'no_trigger')
 })
 
 test('personal guard rejects empty prefix and mention prompts and missing default route', () => {
-  rejected(event({ text: '/anna' }), 'empty_prompt')
-  rejected(event({ text: '/ayuta:   ' }), 'empty_prompt')
+  rejected(event({ text: '/HelperBot' }), 'empty_prompt')
+  rejected(event({ text: '/ReviewBot:   ' }), 'empty_prompt')
   rejected(event({ text: '@_user_1', atSelf: true, selfTags: ['@_user_1'] }), 'empty_prompt')
   rejected(event({ text: '/ai   ' }), 'empty_prompt', { triggerPrefix: '/ai' })
   rejected(event({ text: '/ai hello' }), 'route_missing', {

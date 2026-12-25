@@ -33,7 +33,7 @@ import * as main from './worker'
 import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
 
 const NOW = 1_795_666_800_000
-const BOT = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'Rotta' }]
+const BOT = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'DemoBot' }]
 const OWNER: OwnerPairingState = { ownerOpenId: 'ou_owner', ownerDmChatId: 'oc_owner_dm', pairedAt: NOW - 1000 }
 
 function msg(overrides: Partial<LarkIncomingMessage> = {}): LarkIncomingMessage {
@@ -57,7 +57,7 @@ function at(text: string, overrides: Partial<LarkIncomingMessage> = {}): LarkInc
   return msg({ text: `@_user_1 ${text}`, mentions: BOT, ...overrides })
 }
 
-function threadKey(threadId: string, targetBot = 'Rotta', chatId = 'oc_grp'): string {
+function threadKey(threadId: string, targetBot = 'DemoBot', chatId = 'oc_grp'): string {
   return buildConversationKey({
     domain: 'https://open.feishu.cn',
     appId: 'cli_team_app',
@@ -124,9 +124,9 @@ async function setup(options: {
       settings: {
         appId: 'cli_team_app',
         domain: 'https://open.feishu.cn',
-        targetBot: 'Rotta',
-        webhookUrl: 'https://orca.local/webhook/rotta',
-        botRoutes: 'ayuta=https://orca.local/webhook/ayuta',
+        targetBot: 'DemoBot',
+        webhookUrl: 'https://orca.local/webhook/demobot',
+        botRoutes: 'ReviewBot=https://orca.local/webhook/ReviewBot',
         allowedChatIds: 'oc_grp',
         requestTimeoutSec: 60,
         autoConnect: true,
@@ -176,20 +176,20 @@ test('step 1: guard — Owner @bot goes to the default Bot (or the thread Bot); 
   const ctx = {
     ownerState: { ownerOpenId: 'ou_owner' },
     allowedChatIds: ['oc_grp'],
-    defaultRoute: { name: 'Rotta', webhookUrl: 'https://w/r', isDefault: true },
+    defaultRoute: { name: 'DemoBot', webhookUrl: 'https://w/r', isDefault: true },
     routes: [
-      { name: 'Rotta', webhookUrl: 'https://w/r', isDefault: true },
-      { name: 'ayuta', webhookUrl: 'https://w/a', isDefault: false }
+      { name: 'DemoBot', webhookUrl: 'https://w/r', isDefault: true },
+      { name: 'ReviewBot', webhookUrl: 'https://w/a', isDefault: false }
     ],
     botOpenId: 'ou_bot_demo',
     now: 0
   }
-  const sticky = { ...ctx, stickyThread: { targetBot: 'ayuta' } }
+  const sticky = { ...ctx, stickyThread: { targetBot: 'ReviewBot' } }
   const ignored = { action: 'ignore', reason: 'group_missing_mention_or_prefix' }
 
   const plain = evaluateIncomingMessage(at('帮我看下构建'), ctx)
   assert.equal(plain.action, 'dispatch')
-  assert.equal(plain.action === 'dispatch' && plain.targetBot, 'Rotta')
+  assert.equal(plain.action === 'dispatch' && plain.targetBot, 'DemoBot')
   assert.equal(plain.action === 'dispatch' && plain.promptText, '帮我看下构建')
   // The bot's own mention placeholder is dropped anywhere in the text; others are kept.
   const mid = evaluateIncomingMessage(
@@ -198,29 +198,29 @@ test('step 1: guard — Owner @bot goes to the default Bot (or the thread Bot); 
   )
   assert.equal(mid.action === 'dispatch' && mid.promptText, '看下 @_user_2 的 PR')
   // Explicit routes still win; unknown routes get a hint instead of reaching another Bot.
-  const routed = evaluateIncomingMessage(at('/AYUTA 修 flaky'), ctx)
-  assert.equal(routed.action === 'dispatch' && routed.targetBot, 'ayuta')
+  const routed = evaluateIncomingMessage(at('/REVIEWBOT 修 flaky'), ctx)
+  assert.equal(routed.action === 'dispatch' && routed.targetBot, 'ReviewBot')
   const unknown = evaluateIncomingMessage(at('/MyBot2 不误匹配'), ctx)
   assert.equal(unknown.action, 'reply_only')
   assert.match(unknown.action === 'reply_only' ? unknown.replyText : '', /没有名为 `\/MyBot2`/)
   assert.equal(evaluateIncomingMessage(at(''), ctx).action, 'reply_only')
   // Non-owner: plain @bot is silent, explicit @bot /<BotName> is refused.
   assert.deepEqual(evaluateIncomingMessage(at('帮我', { senderOpenId: 'ou_peer' }), ctx), ignored)
-  assert.equal(evaluateIncomingMessage(at('/Rotta 删库', { senderOpenId: 'ou_peer' }), ctx).action, 'reply_only')
+  assert.equal(evaluateIncomingMessage(at('/DemoBot 删库', { senderOpenId: 'ou_peer' }), ctx).action, 'reply_only')
   // Not allowlisted: ignored.
   assert.deepEqual(evaluateIncomingMessage(at('hi', { chatId: 'oc_other' }), ctx), { action: 'ignore', reason: 'group_not_allowed' })
 
   // Thread stickiness: Owner replies without @bot go to the thread's Bot; nobody else, nowhere else.
   const reply = evaluateIncomingMessage(msg({ text: '这个方案可以' }), sticky)
-  assert.equal(reply.action === 'dispatch' && reply.targetBot, 'ayuta')
+  assert.equal(reply.action === 'dispatch' && reply.targetBot, 'ReviewBot')
   assert.equal(reply.action === 'dispatch' && reply.webhookUrl, 'https://w/a')
   assert.deepEqual(evaluateIncomingMessage(msg({ text: '这个方案可以' }), ctx), ignored)
   assert.deepEqual(evaluateIncomingMessage(msg({ text: '我也觉得', senderOpenId: 'ou_peer' }), sticky), ignored)
-  // In the thread, `@bot <text>` also goes to the thread's Bot, and `/Rotta` (no @) is an explicit route.
+  // In the thread, `@bot <text>` also goes to the thread's Bot, and `/DemoBot` (no @) is an explicit route.
   const mentioned = evaluateIncomingMessage(at('继续'), sticky)
-  assert.equal(mentioned.action === 'dispatch' && mentioned.targetBot, 'ayuta')
-  const explicit = evaluateIncomingMessage(msg({ text: '/Rotta 换你来' }), sticky)
-  assert.equal(explicit.action === 'dispatch' && explicit.targetBot, 'Rotta')
+  assert.equal(mentioned.action === 'dispatch' && mentioned.targetBot, 'ReviewBot')
+  const explicit = evaluateIncomingMessage(msg({ text: '/DemoBot 换你来' }), sticky)
+  assert.equal(explicit.action === 'dispatch' && explicit.targetBot, 'DemoBot')
   // A thread whose Bot left the route table says so instead of misrouting.
   const gone = evaluateIncomingMessage(msg({ text: '继续' }), { ...ctx, stickyThread: { targetBot: 'Removed' } })
   assert.equal(gone.action === 'reply_only' && gone.reason, 'route_missing')
@@ -231,14 +231,14 @@ test('step 1: a group @-message only gets OnIt; progress stays in the panel; DMs
   await transport.simulateIncoming(at('帮我查一下今天的构建', { messageId: 'om_g1' }))
   assert.equal(dispatched.length, 1)
   const payload = dispatched[0].payload
-  assert.equal(payload.target_bot, 'Rotta')
+  assert.equal(payload.target_bot, 'DemoBot')
   assert.equal(payload.text, '帮我查一下今天的构建')
   assert.equal(payload.chat_type, 'group')
   assert.equal(payload.chat_name, '')
   assert.equal(payload.message_id, 'om_g1')
   assert.equal(payload.source, 'message')
   assert.equal(payload.thread_bound, undefined)
-  assert.equal(dispatched[0].webhookUrl, 'https://orca.local/webhook/rotta')
+  assert.equal(dispatched[0].webhookUrl, 'https://orca.local/webhook/demobot')
   assert.deepEqual(
     transport.reactions.map((r) => [r.action, r.messageId, r.emojiType]),
     [['add', 'om_g1', 'OnIt']]
@@ -529,9 +529,9 @@ test('steps 3+4: thread binding survives a restart; only the Owner is sticky; no
   assert.equal(dispatched.length, 2)
   assert.equal(transport.textReplies.length + transport.cardReplies.length, repliesBefore)
 
-  // `@bot /ayuta` inside the thread routes explicitly, with ayuta's own key.
-  await transport.simulateIncoming(at('/ayuta 你也看看', { messageId: 'om_t2', threadId }))
-  assert.equal(dispatched[2].payload.target_bot, 'ayuta')
+  // `@bot /ReviewBot` inside the thread routes explicitly, with ReviewBot's own key.
+  await transport.simulateIncoming(at('/ReviewBot 你也看看', { messageId: 'om_t2', threadId }))
+  assert.equal(dispatched[2].payload.target_bot, 'ReviewBot')
   assert.notEqual(dispatched[2].payload.conversation_key, key)
   assert.equal(dispatched[2].payload.thread_bound, undefined)
 
@@ -681,11 +681,11 @@ test('step 6: decision card — Owner-only, answered once, dispatched as [按钮
 
   const chosen = await transport.simulateCardAction(action({ messageId: asked.message_id, value: value(0) }))
   // Beat 1 (ACK): only "submitting"; the webhook accepted it afterwards (Beat 2 PATCH).
-  assert.deepEqual(chosen.toast, { type: 'info', content: '收到，正在交给 Rotta' })
+  assert.deepEqual(chosen.toast, { type: 'info', content: '收到，正在交给 DemoBot' })
   assert.match(JSON.stringify(chosen.card), /提交中/)
   const answeredCard = JSON.stringify(transport.cardPatches.filter((p) => p.messageId === asked.message_id).at(-1)?.card)
   assert.match(answeredCard, /Owner 于 .* 选择了：\*\*方案A\*\*/)
-  assert.match(answeredCard, /已交给 Rotta/)
+  assert.match(answeredCard, /已交给 DemoBot/)
   assert.equal(buttons(JSON.parse(answeredCard)).length, 0, 'answered cards have no buttons')
   assert.equal(dispatched.length, 2)
   const press = dispatched[1].payload
@@ -697,7 +697,7 @@ test('step 6: decision card — Owner-only, answered once, dispatched as [按钮
   assert.equal(press.conversation_key, key)
   assert.equal(press.thread_bound, true)
   assert.equal(press.thread_id, threadId)
-  assert.equal(dispatched[1].webhookUrl, 'https://orca.local/webhook/rotta')
+  assert.equal(dispatched[1].webhookUrl, 'https://orca.local/webhook/demobot')
 
   const twice = await transport.simulateCardAction(action({ messageId: asked.message_id, value: value(1) }))
   assert.equal(twice.toast?.type, 'info')
@@ -753,7 +753,7 @@ test('step 6: multi-select decision cards and item card buttons go through the s
   const press = (a: string, messageId = itemMessageId): Promise<LarkCardActionResponse> =>
     transport.simulateCardAction(action({ messageId, value: { lbb: 1, kind: 'item', action: a } }))
   const done = await press('done')
-  assert.deepEqual(done.toast, { type: 'info', content: '收到，正在交给 Rotta：完成' })
+  assert.deepEqual(done.toast, { type: 'info', content: '收到，正在交给 DemoBot：完成' })
   assert.match(JSON.stringify(done.card), /正在提交：完成/)
   const doneReq = dispatched.at(-1)!.payload
   assert.equal(doneReq.text, '[按钮] 完成')
@@ -867,7 +867,7 @@ test('step 6: both transports deliver card.action.trigger and answer in the ACK'
   // Node SDK transport: a `card.action.trigger` handler is registered and returns the response.
   const registered: Record<string, (data: unknown) => Promise<unknown>> = {}
   class Client {
-    request = async () => ({ code: 0, bot: { open_id: 'ou_bot_demo', app_name: 'Rotta' }, data: {} })
+    request = async () => ({ code: 0, bot: { open_id: 'ou_bot_demo', app_name: 'DemoBot' }, data: {} })
   }
   class EventDispatcher {
     register(handlers: Record<string, (data: unknown) => Promise<unknown>>) {
@@ -906,15 +906,15 @@ test('step 7: allowedChatIds accepts "oc_xxx = <webhook url>" per line and route
   assert.equal(appendAllowedChatId('oc_a = https://x', 'oc_a'), 'oc_a = https://x')
   assert.equal(appendAllowedChatId('', 'oc_a'), 'oc_a')
   const base = {
-    defaultRoute: { name: 'Rotta', webhookUrl: 'https://w/default', isDefault: true },
+    defaultRoute: { name: 'DemoBot', webhookUrl: 'https://w/default', isDefault: true },
     routes: [
-      { name: 'Rotta', webhookUrl: 'https://w/default', isDefault: true },
-      { name: 'ayuta', webhookUrl: 'https://w/ayuta', isDefault: false }
+      { name: 'DemoBot', webhookUrl: 'https://w/default', isDefault: true },
+      { name: 'ReviewBot', webhookUrl: 'https://w/ReviewBot', isDefault: false }
     ]
   }
   const routed = routesForChat(base, 'https://w/group')
   assert.equal(routed.defaultRoute.webhookUrl, 'https://w/group')
-  assert.deepEqual(routed.routes.map((r) => r.webhookUrl), ['https://w/group', 'https://w/ayuta'])
+  assert.deepEqual(routed.routes.map((r) => r.webhookUrl), ['https://w/group', 'https://w/ReviewBot'])
   assert.equal(routesForChat(base, undefined), base)
 
   // Names are scripted before connecting: the worker reads allowlisted group names on connect.
@@ -930,16 +930,16 @@ test('step 7: allowedChatIds accepts "oc_xxx = <webhook url>" per line and route
   })
   const { transport, dispatched } = ctx
   await transport.simulateIncoming(at('帮忙看下', { messageId: 'om_team', chatId: 'oc_team' }))
-  await transport.simulateIncoming(at('/ayuta 你来', { messageId: 'om_team_ayuta', chatId: 'oc_team' }))
+  await transport.simulateIncoming(at('/ReviewBot 你来', { messageId: 'om_team_ReviewBot', chatId: 'oc_team' }))
   await transport.simulateIncoming(at('默认群', { messageId: 'om_grp' }))
   await transport.simulateIncoming(msg({ messageId: 'om_dm', chatId: 'oc_owner_dm', chatType: 'p2p', text: '私聊' }))
   assert.deepEqual(
     dispatched.map((d) => [d.payload.message_id, d.payload.target_bot, d.webhookUrl, d.payload.chat_name]),
     [
-      ['om_team', 'Rotta', 'https://orca.local/webhook/team-chat', '项目群'],
-      ['om_team_ayuta', 'ayuta', 'https://orca.local/webhook/ayuta', '项目群'],
-      ['om_grp', 'Rotta', 'https://orca.local/webhook/rotta', ''],
-      ['om_dm', 'Rotta', 'https://orca.local/webhook/rotta', '私聊']
+      ['om_team', 'DemoBot', 'https://orca.local/webhook/team-chat', '项目群'],
+      ['om_team_ReviewBot', 'ReviewBot', 'https://orca.local/webhook/ReviewBot', '项目群'],
+      ['om_grp', 'DemoBot', 'https://orca.local/webhook/demobot', ''],
+      ['om_dm', 'DemoBot', 'https://orca.local/webhook/demobot', '私聊']
     ]
   )
   // Names are cached: the second oc_team request did not ask Feishu again.
@@ -1056,7 +1056,7 @@ test('item card / ask inputs are validated and bounded', () => {
   const card = JSON.stringify(
     buildItemCard({
       spec: { title: 't', status: 'in_progress', links: [{ label: 'a[b]', url: 'https://e.example/x_(y)' }, { label: 'local', url: 'orca://item/1' }] },
-      botName: 'Rotta'
+      botName: 'DemoBot'
     })
   )
   assert.match(card, /\[a［b］\]\(https:\/\/e\.example\/x_%28y%29\)/)
@@ -1173,7 +1173,7 @@ function flagValue(argv: string[], flag: string): string | undefined {
 
 test('setup guide: generated commands reach orca with the exact argv, whatever the plugin path or group name', () => {
   const dirs = [
-    '/Users/dev/Library/Application Support/Orca/plugins/lark-bot-bridge',
+    '/Users/YOUR_USER/Library/Application Support/Orca/plugins/lark-bot-bridge',
     "/tmp/it's here!/$HOME/`id`",
     '/a b/!!/c\\d'
   ]
@@ -1361,7 +1361,7 @@ test('step 6: presses are tied to their card message and chat; a failed dispatch
   const restored = transport.cardPatches.filter((p) => p.messageId === asked.message_id).at(-1)
   assert.ok(restored, 'the decision card is patched back to unanswered')
   assert.deepEqual(buttons(restored.card).map((b) => b.text), ['甲', '乙'])
-  assert.match(JSON.stringify(restored.card), /没能交给 Rotta（Orca Webhook 返回 HTTP 503/)
+  assert.match(JSON.stringify(restored.card), /没能交给 DemoBot（Orca Webhook 返回 HTTP 503/)
   assert.match(JSON.stringify(transport.cardReplies.at(-1)?.card), /执行出错/)
 
   const pressDone = await transport.simulateCardAction(action({ messageId: itemMessageId, value: { lbb: 1, kind: 'item', action: 'done' } }))
@@ -1369,7 +1369,7 @@ test('step 6: presses are tied to their card message and chat; a failed dispatch
   assert.equal(controller.store.getThread(key)?.itemCard?.pendingAction, undefined)
   const itemAfter = JSON.stringify(transport.cardPatches.filter((p) => p.messageId === itemMessageId).at(-1)?.card)
   assert.equal(/正在提交|已交给/.test(itemAfter), false)
-  assert.match(itemAfter, /没能交给 Rotta/)
+  assert.match(itemAfter, /没能交给 DemoBot/)
 
   ctx.webhook.down = false
   const retried = await transport.simulateCardAction(action({ messageId: asked.message_id, value }))
@@ -1379,26 +1379,26 @@ test('step 6: presses are tied to their card message and chat; a failed dispatch
 })
 
 test('PR-UX1: notify, thread intro and decision cards (asked and answered) carry the real Bot text_tag color', async () => {
-  // Default Bot `anna` is indigo; `Rotta` is the first botRoutes entry, so violet.
+  // Default Bot `HelperBot` is indigo; `DemoBot` is the first botRoutes entry, so violet.
   const ctx = await setup({
     settings: {
-      targetBot: 'anna',
-      webhookUrl: 'https://orca.local/webhook/anna',
-      botRoutes: 'Rotta=https://orca.local/webhook/rotta\nayuta=https://orca.local/webhook/ayuta'
+      targetBot: 'HelperBot',
+      webhookUrl: 'https://orca.local/webhook/HelperBot',
+      botRoutes: 'DemoBot=https://orca.local/webhook/demobot\nReviewBot=https://orca.local/webhook/ReviewBot'
     }
   })
   const { transport, engine } = ctx
   const headerTagColor = (card: unknown) =>
     ((card as { header: { text_tag_list: Array<{ text: { content: string }; color: string }> } }).header.text_tag_list)[0]
 
-  await transport.simulateIncoming(at('/Rotta 建个事项跟进', { messageId: 'om_color' }))
+  await transport.simulateIncoming(at('/DemoBot 建个事项跟进', { messageId: 'om_color' }))
   const requestId = ctx.dispatched.at(-1)!.payload.request_id
-  assert.equal(ctx.dispatched.at(-1)!.payload.target_bot, 'Rotta')
+  assert.equal(ctx.dispatched.at(-1)!.payload.target_bot, 'DemoBot')
   const opened = await engine.handleBotOpenThread({ requestId, introMarkdown: '已建事项', itemCard: { title: '迁移计费表', status: 'in progress' } })
   assert.equal(opened.ok, true, opened.message)
   const [itemCard, intro] = transport.cardReplies.slice(-2)
-  assert.deepEqual(headerTagColor(itemCard.card), { tag: 'text_tag', text: { tag: 'plain_text', content: 'Rotta' }, color: 'violet' })
-  assert.match(JSON.stringify(intro.card), /<text_tag color='violet'>Rotta<\/text_tag>/, 'compact thread intro')
+  assert.deepEqual(headerTagColor(itemCard.card), { tag: 'text_tag', text: { tag: 'plain_text', content: 'DemoBot' }, color: 'violet' })
+  assert.match(JSON.stringify(intro.card), /<text_tag color='violet'>DemoBot<\/text_tag>/, 'compact thread intro')
 
   const notify = await engine.handleBotNotify({ conversationKey: opened.conversation_key!, text: '发版完成。' })
   assert.equal(notify.ok, true, notify.message)
@@ -1491,37 +1491,37 @@ test('T0.2: decision card 3-beat receipt — submitting (disabled) -> handed to 
   // Beat 1: ACK before the webhook answered. Nothing claims the Bot has it yet.
   const release = holdWebhook(ctx)
   const accepted = await engine.acceptCardAction(press)
-  assert.deepEqual(accepted.response.toast, { type: 'info', content: '收到，正在交给 Rotta' })
+  assert.deepEqual(accepted.response.toast, { type: 'info', content: '收到，正在交给 DemoBot' })
   const ack = accepted.response.card!.data as CardJson
   assert.equal(ack.header?.template, 'orange')
   assert.equal(ack.header?.subtitle?.content, '提交中')
-  assert.match(JSON.stringify(ack), /⏳ 正在交给 Rotta…/)
+  assert.match(JSON.stringify(ack), /⏳ 正在交给 DemoBot…/)
   assert.equal(/已提交给|已回答|已交给/.test(JSON.stringify(ack)), false)
   const ackButtons = buttonNodes(ack)
   assert.deepEqual(ackButtons.map((b) => [(b.text as { content: string }).content, b.type, b.disabled]), [
     ['今晚', 'default', true],
     ['明早', 'primary_filled', true]
   ])
-  assert.equal(ack.header?.text_tag_list[0].text.content, 'Rotta')
-  assert.match(ack.config.summary.content, /^\[提交中\] Rotta：/)
+  assert.equal(ack.header?.text_tag_list[0].text.content, 'DemoBot')
+  assert.match(ack.config.summary.content, /^\[提交中\] DemoBot：/)
   assert.equal(controller.store.getQuestion(asked.question_id!)?.answered?.stage, 'submitting')
 
   // Pressing again while submitting: a calm "still handing it over", no second dispatch.
   const again = await engine.acceptCardAction({ ...press, value: { ...press.value, i: 0 } })
-  assert.deepEqual(again.response.toast, { type: 'info', content: '正在交给 Rotta，请稍候' })
+  assert.deepEqual(again.response.toast, { type: 'info', content: '正在交给 DemoBot，请稍候' })
   assert.equal(again.completion, undefined)
 
-  // Beat 2: the webhook accepted it -> wathet "已交给 Rotta".
+  // Beat 2: the webhook accepted it -> wathet "已交给 DemoBot".
   release()
   await accepted.completion
   assert.equal(dispatched.filter((d) => d.payload.source === 'card_action').length, 1)
   const handedOver = lastPatch(transport, asked.message_id!)
   assert.equal(handedOver.header?.template, 'wathet')
-  assert.equal(handedOver.header?.title.content, '已交给 Rotta')
+  assert.equal(handedOver.header?.title.content, '已交给 DemoBot')
   assert.equal(handedOver.header?.subtitle, undefined)
   assert.match(JSON.stringify(handedOver), /Owner 于 \d{2}-\d{2} \d{2}:\d{2} 选择了：\*\*明早\*\*/)
   assert.equal(handedOver.header?.text_tag_list[0].color, 'indigo')
-  assert.match(handedOver.config.summary.content, /^\[已提交\] Rotta：上线窗口选哪个/)
+  assert.match(handedOver.config.summary.content, /^\[已提交\] DemoBot：上线窗口选哪个/)
   assert.equal(buttonNodes(handedOver).length, 0)
   assert.equal((await transport.simulateCardAction(press)).toast?.content, '这个问题已经回答过了')
 
@@ -1530,9 +1530,9 @@ test('T0.2: decision card 3-beat receipt — submitting (disabled) -> handed to 
   assert.equal((await engine.handleBotComplete({ requestId, answer: '好，明早 9 点上线' })).ok, true)
   const handled = lastPatch(transport, asked.message_id!)
   assert.equal(handled.header?.template, 'green')
-  assert.equal(handled.header?.title.content, '已决定 · Rotta 已处理')
-  assert.equal(handled.header?.text_tag_list[0].text.content, 'Rotta')
-  assert.match(handled.config.summary.content, /^\[已回答\] Rotta：/)
+  assert.equal(handled.header?.title.content, '已决定 · DemoBot 已处理')
+  assert.equal(handled.header?.text_tag_list[0].text.content, 'DemoBot')
+  assert.match(handled.config.summary.content, /^\[已回答\] DemoBot：/)
   assert.equal(controller.store.getQuestion(asked.question_id!)?.answered?.stage, 'handled')
 
   // A button request that fails never leaves the card claiming success.
@@ -1542,8 +1542,8 @@ test('T0.2: decision card 3-beat receipt — submitting (disabled) -> handed to 
   await engine.handleBotFail({ requestId: dispatched.at(-1)!.payload.request_id, error: '回滚脚本缺少权限' })
   const failed = lastPatch(transport, second.message_id!)
   assert.equal(failed.header?.template, 'red')
-  assert.equal(failed.header?.title.content, '已选择 · Rotta 处理失败')
-  assert.match(JSON.stringify(failed), /<font color=\\"red\\">⚠️ Rotta 没能处理完这个选择（回滚脚本缺少权限）/)
+  assert.equal(failed.header?.title.content, '已选择 · DemoBot 处理失败')
+  assert.match(JSON.stringify(failed), /<font color=\\"red\\">⚠️ DemoBot 没能处理完这个选择（回滚脚本缺少权限）/)
 })
 
 test('T0.2: a failed hand-off re-enables the decision card with a red reason; a multi-select press disables the form', async () => {
@@ -1565,7 +1565,7 @@ test('T0.2: a failed hand-off re-enables the decision card with a red reason; a 
 
   const reopened = lastPatch(transport, multi.message_id!)
   assert.equal(reopened.header?.template, 'orange')
-  assert.match(JSON.stringify(reopened), /<font color=\\"red\\">⚠️ 没能交给 Rotta（Orca Webhook 返回 HTTP 503（已重试 3 次）），请再点一次<\/font>/)
+  assert.match(JSON.stringify(reopened), /<font color=\\"red\\">⚠️ 没能交给 DemoBot（Orca Webhook 返回 HTTP 503（已重试 3 次）），请再点一次<\/font>/)
   assert.equal(buttonNodes(reopened)[0].disabled, undefined, 'submit button usable again')
   assert.match(JSON.stringify(reopened), /"name":"lbb_opt_1","checked":false/)
   const q = controller.store.getQuestion(multi.question_id!)
@@ -1589,20 +1589,20 @@ test('T0.2: item card — honest ACK, handed-over note, explicit failure lines, 
 
   const release = holdWebhook(ctx)
   const accepted = await engine.acceptCardAction(press('done'))
-  assert.deepEqual(accepted.response.toast, { type: 'info', content: '收到，正在交给 Rotta：完成' })
+  assert.deepEqual(accepted.response.toast, { type: 'info', content: '收到，正在交给 DemoBot：完成' })
   const ack = JSON.stringify(accepted.response.card?.data)
   assert.match(ack, /⏳ 正在提交：完成…/)
   assert.equal(/已通知|已交给/.test(ack), false)
   release()
   await accepted.completion
-  assert.match(JSON.stringify(lastPatch(transport, itemMessageId)), /已交给 Rotta 处理：完成…/)
+  assert.match(JSON.stringify(lastPatch(transport, itemMessageId)), /已交给 DemoBot 处理：完成…/)
   assert.equal(controller.store.getThread(key)?.itemCard?.pendingAction?.stage, 'dispatched')
 
   // The Bot reports failure: the pending note gives way to a red line (never stuck on 「已交给」).
   await engine.handleBotFail({ requestId: dispatched.at(-1)!.payload.request_id, error: '对账脚本报错' })
   const failedCard = JSON.stringify(lastPatch(transport, itemMessageId))
-  assert.equal(/已交给 Rotta 处理/.test(failedCard), false)
-  assert.match(failedCard, /<font color=\\"red\\">⚠️ 「完成」没处理成：Rotta 报告失败（对账脚本报错），可以再点一次<\/font>/)
+  assert.equal(/已交给 DemoBot 处理/.test(failedCard), false)
+  assert.match(failedCard, /<font color=\\"red\\">⚠️ 「完成」没处理成：DemoBot 报告失败（对账脚本报错），可以再点一次<\/font>/)
   assert.equal(controller.store.getThread(key)?.itemCard?.pendingAction, undefined)
   assert.equal(controller.store.getThread(key)?.itemCard?.actionIssue?.kind, 'failed')
 
@@ -1613,7 +1613,7 @@ test('T0.2: item card — honest ACK, handed-over note, explicit failure lines, 
   ctx.advance(61_000)
   assert.ok((await engine.sweepTimeouts()).includes(snoozeId))
   const timedOut = JSON.stringify(lastPatch(transport, itemMessageId))
-  assert.match(timedOut, /⚠️ 「暂缓」还没等到 Rotta 回复（已超时）/)
+  assert.match(timedOut, /⚠️ 「暂缓」还没等到 DemoBot 回复（已超时）/)
   assert.equal(controller.store.getThread(key)?.itemCard?.pendingAction, undefined)
   // ...and a late answer clears that note again.
   await engine.handleBotComplete({ requestId: snoozeId, answer: '已暂缓' })
@@ -1623,7 +1623,7 @@ test('T0.2: item card — honest ACK, handed-over note, explicit failure lines, 
   // A failed hand-off says so on the card, with the reason.
   ctx.webhook.down = true
   await transport.simulateCardAction(press('done'))
-  assert.match(JSON.stringify(lastPatch(transport, itemMessageId)), /⚠️ 没能交给 Rotta（Orca Webhook 返回 HTTP 503（已重试 3 次）），请再点一次/)
+  assert.match(JSON.stringify(lastPatch(transport, itemMessageId)), /⚠️ 没能交给 DemoBot（Orca Webhook 返回 HTTP 503（已重试 3 次）），请再点一次/)
   assert.equal(controller.store.getThread(key)?.itemCard?.actionIssue?.kind, 'dispatch_failed')
 })
 
@@ -1658,7 +1658,7 @@ test('T0.2: a request keeps its own timeout window after the setting changes; a 
   assert.equal(settled.header?.title.content, '晚到 4 分钟 · 已完成 · 修复登录页 404')
   assert.equal(settled.header?.subtitle?.content, '结果见下一条 ↓')
   assert.equal(JSON.stringify(settled).split('见下一条').length, 2)
-  assert.equal(settled.header?.text_tag_list[0].text.content, 'Rotta')
+  assert.equal(settled.header?.text_tag_list[0].text.content, 'DemoBot')
   assert.equal(/还没等到回复/.test(JSON.stringify(settled)), false)
 
   // A late failure in a group (compact cards): red pointer to the next message.
@@ -1695,7 +1695,7 @@ test('T0.2: a Bot answer during the hand-off never PATCHes ahead of the ACK; the
   await accepted.completion
   const patches = transport.cardPatches.filter((p) => p.messageId === asked.message_id)
   assert.equal(patches.length, 1)
-  assert.equal((patches[0].card as CardJson).header?.title.content, '已决定 · Rotta 已处理')
+  assert.equal((patches[0].card as CardJson).header?.title.content, '已决定 · DemoBot 已处理')
 })
 
 /** Polls (bounded) until `check` holds. */
@@ -1746,9 +1746,9 @@ test('T0.2 R1: startup recovers presses left submitting by a restart (decision c
   assert.equal(card?.pendingAction, undefined)
   assert.equal(card?.actionIssue?.kind, 'dispatch_failed')
   await until(() => transport.cardPatches.some((p) => p.messageId === asked.message_id), 'decision card PATCHed after the restart')
-  assert.match(JSON.stringify(lastPatch(transport, asked.message_id!)), /已交给 Rotta.*选择了：\*\*发\*\*/)
+  assert.match(JSON.stringify(lastPatch(transport, asked.message_id!)), /已交给 DemoBot.*选择了：\*\*发\*\*/)
   await until(() => transport.cardPatches.some((p) => p.messageId === itemMessageId), 'item card PATCHed after the restart')
-  assert.match(JSON.stringify(lastPatch(transport, itemMessageId)), /没能交给 Rotta/)
+  assert.match(JSON.stringify(lastPatch(transport, itemMessageId)), /没能交给 DemoBot/)
 })
 
 test('T0.2 R1: a reopen PATCH that failed is retried on reconnect, so the buttons do not stay disabled', async () => {
@@ -1770,7 +1770,7 @@ test('T0.2 R1: a reopen PATCH that failed is retried on reconnect, so the button
   await until(() => transport.cardPatches.some((p) => p.messageId === asked.message_id), 'reopen PATCH retried')
   const reopened = lastPatch(transport, asked.message_id!)
   assert.deepEqual(buttonNodes(reopened).map((b) => b.disabled), [undefined, undefined])
-  assert.match(JSON.stringify(reopened), /没能交给 Rotta/)
+  assert.match(JSON.stringify(reopened), /没能交给 DemoBot/)
   await until(() => controller.store.getQuestion(asked.question_id!)?.receiptPatchPending === undefined, 'flag cleared')
 })
 
@@ -1788,5 +1788,5 @@ test('T0.2 R1: a late failure after a timeout turns the item timeout note into a
   const card = controller.store.getThread(key)?.itemCard
   assert.equal(card?.pendingAction, undefined)
   assert.equal(card?.actionIssue?.kind, 'failed')
-  assert.match(JSON.stringify(lastPatch(transport, itemMessageId)), /「完成」没处理成：Rotta 报告失败（对账失败）/)
+  assert.match(JSON.stringify(lastPatch(transport, itemMessageId)), /「完成」没处理成：DemoBot 报告失败（对账失败）/)
 })

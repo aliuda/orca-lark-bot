@@ -23,7 +23,7 @@ import * as main from './worker'
 import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
 
 const NOW = 1_795_666_800_000
-const BOT = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'Rotta' }]
+const BOT = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'DemoBot' }]
 const OWNER: OwnerPairingState = { ownerOpenId: 'ou_owner', ownerDmChatId: 'oc_owner_dm', pairedAt: NOW - 1000 }
 // Distinct last 4 characters: the masked snapshot form (`ou_…1111`) still tells them apart.
 const ALICE = 'ou_alice_1111'
@@ -51,15 +51,15 @@ function memberAt(text: string, overrides: Partial<LarkIncomingMessage> = {}): L
   return msg({ senderOpenId: ALICE, text: `@_user_1 ${text}`, mentions: BOT, ...overrides })
 }
 
-const DEFAULT_ROUTE: BotRouteEntry = { name: 'Rotta', webhookUrl: 'https://orca.local/webhook/rotta', isDefault: true }
-const AYUTA: BotRouteEntry = { name: 'ayuta', webhookUrl: 'https://orca.local/webhook/ayuta', isDefault: false }
+const DEFAULT_ROUTE: BotRouteEntry = { name: 'DemoBot', webhookUrl: 'https://orca.local/webhook/demobot', isDefault: true }
+const REVIEWBOT: BotRouteEntry = { name: 'ReviewBot', webhookUrl: 'https://orca.local/webhook/ReviewBot', isDefault: false }
 
 function guardCtx(overrides: Partial<GuardContext> = {}): GuardContext {
   return {
     ownerState: OWNER,
     allowedChatIds: ['oc_grp', 'oc_other'],
     defaultRoute: DEFAULT_ROUTE,
-    routes: [DEFAULT_ROUTE, AYUTA],
+    routes: [DEFAULT_ROUTE, REVIEWBOT],
     botOpenId: 'ou_bot_demo',
     appId: 'cli_team_app',
     groupMemberChatIds: [],
@@ -99,9 +99,9 @@ async function setup(options: { settings?: Record<string, string | number | bool
       settings: {
         appId: 'cli_team_app',
         domain: 'https://open.feishu.cn',
-        targetBot: 'Rotta',
-        webhookUrl: 'https://orca.local/webhook/rotta',
-        botRoutes: 'ayuta=https://orca.local/webhook/ayuta',
+        targetBot: 'DemoBot',
+        webhookUrl: 'https://orca.local/webhook/demobot',
+        botRoutes: 'ReviewBot=https://orca.local/webhook/ReviewBot',
         allowedChatIds: 'oc_grp\noc_other',
         groupRecentContextMessages: 0,
         requestTimeoutSec: 60,
@@ -220,21 +220,21 @@ test('guard: whole-group groupMemberChatIds behaves exactly as before; per-membe
   const ctx = guardCtx()
   assert.deepEqual(evaluateIncomingMessage(memberAt('帮我看下 CI'), ctx), {
     action: 'dispatch',
-    targetBot: 'Rotta',
-    webhookUrl: 'https://orca.local/webhook/rotta',
+    targetBot: 'DemoBot',
+    webhookUrl: 'https://orca.local/webhook/demobot',
     promptText: '帮我看下 CI',
     replyInThreadPreferred: true,
     senderRole: 'group_member'
   })
   // A listed member never routes by /<BotName>: the default entry Bot only.
-  const routed = evaluateIncomingMessage(memberAt('/ayuta 部署'), ctx)
-  assert.equal(routed.action === 'dispatch' && routed.targetBot, 'Rotta')
+  const routed = evaluateIncomingMessage(memberAt('/ReviewBot 部署'), ctx)
+  assert.equal(routed.action === 'dispatch' && routed.targetBot, 'DemoBot')
 
   // An unlisted human is treated exactly like a member of a group that is not opted in.
   assert.deepEqual(evaluateIncomingMessage(memberAt('帮我看下', { senderOpenId: BOB }), ctx), {
     action: 'ignore', reason: 'group_missing_mention_or_prefix'
   })
-  assert.equal(evaluateIncomingMessage(memberAt('/Rotta 帮我看下', { senderOpenId: BOB }), ctx).action, 'reply_only')
+  assert.equal(evaluateIncomingMessage(memberAt('/DemoBot 帮我看下', { senderOpenId: BOB }), ctx).action, 'reply_only')
   assert.equal(groupMemberGate(memberAt('x', { senderOpenId: BOB }), ctx), false)
   // Another group's list never leaks across groups.
   assert.equal(evaluateIncomingMessage(memberAt('帮我看下', { chatId: 'oc_other' }), ctx).action, 'ignore')
@@ -279,9 +279,9 @@ test('guard: bots / apps / unknown sender types are refused even when their open
 
 test('guard: the paired Owner is never downgraded to a member, even when listed', () => {
   const ctx = guardCtx({ groupMemberAllowlist: { oc_grp: ['ou_owner', ALICE] } })
-  const owner = evaluateIncomingMessage(msg({ text: '@_user_1 /ayuta 部署', mentions: BOT }), ctx)
+  const owner = evaluateIncomingMessage(msg({ text: '@_user_1 /ReviewBot 部署', mentions: BOT }), ctx)
   assert.equal(owner.action === 'dispatch' && owner.senderRole, 'owner')
-  assert.equal(owner.action === 'dispatch' && owner.targetBot, 'ayuta')
+  assert.equal(owner.action === 'dispatch' && owner.targetBot, 'ReviewBot')
   assert.equal(groupMemberGate(msg({ text: '@_user_1 x', mentions: BOT }), ctx), false)
 })
 
@@ -629,11 +629,11 @@ test('containment: an allowlisted member gets the unchanged mem_ read-only frami
   const { worker, transport, dispatched, engine } = await setup()
   transport.chatMembers.set('oc_grp', [{ openId: ALICE, name: `Alice ${APP_SECRET} ou_hidden_1234567` }])
   await worker.request('bridge.setGroupMemberAllowlist', { chatId: 'oc_grp', openIds: [ALICE] })
-  await transport.simulateIncoming(memberAt(`/ayuta 部署一下 https://orca.local/webhook/rotta ${APP_SECRET}`, { messageId: 'om_contain' }))
+  await transport.simulateIncoming(memberAt(`/ReviewBot 部署一下 https://orca.local/webhook/demobot ${APP_SECRET}`, { messageId: 'om_contain' }))
   assert.equal(dispatched.length, 1)
   const { payload, webhookUrl } = dispatched[0]
-  assert.equal(webhookUrl, 'https://orca.local/webhook/rotta', 'default entry Bot only')
-  assert.equal(payload.target_bot, 'Rotta')
+  assert.equal(webhookUrl, 'https://orca.local/webhook/demobot', 'default entry Bot only')
+  assert.equal(payload.target_bot, 'DemoBot')
   assert.equal(payload.sender_role, 'group_member')
   assert.equal(payload.is_owner, false)
   assert.match(payload.conversation_key, /^mem_[0-9a-f]{32}$/)

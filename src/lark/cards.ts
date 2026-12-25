@@ -126,7 +126,7 @@ export function headline(text: string, maxRunes: number): string {
 
 /**
  * `config.summary.content`: `<head><headline>` capped at `SUMMARY_MAX_RUNES`, never carrying a
- * request id, URL or open_id. `head` is e.g. `[已完成] Rotta：`; the headline is the first
+ * request id, URL or open_id. `head` is e.g. `[已完成] DemoBot：`; the headline is the first
  * candidate with prose left after sanitizing, else the constant `label`.
  */
 export function cardSummary(head: string, candidates: readonly string[], label: string): string {
@@ -160,7 +160,7 @@ export function botHeaderTag(botName: string, color: BotTagColor | undefined): R
   }
 }
 
-/** Inline markdown Bot tag for header-less (compact) cards: `<text_tag color='violet'>Rotta</text_tag>`. */
+/** Inline markdown Bot tag for header-less (compact) cards: `<text_tag color='violet'>DemoBot</text_tag>`. */
 export function botInlineTag(botName: string, color: BotTagColor | undefined): string {
   const name = truncate(botName, MAX_BOT_NAME_RUNES).replace(/[<>]/g, (c) => (c === '<' ? '‹' : '›'))
   return `<text_tag color='${color ?? DEFAULT_BOT_COLOR}'>${name}</text_tag>`

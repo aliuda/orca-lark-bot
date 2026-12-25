@@ -31,7 +31,7 @@ import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } 
 
 const NOW = 1_795_666_800_000
 const MIN = 60_000
-const BOT = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'Rotta' }]
+const BOT = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'DemoBot' }]
 const OWNER: OwnerPairingState = { ownerOpenId: 'ou_owner', ownerDmChatId: 'oc_owner_dm', pairedAt: NOW - 1000 }
 const MEMBERS = [
   { openId: 'ou_owner', name: '王主人' },
@@ -103,8 +103,8 @@ async function setup(options: { settings?: Record<string, string | number | bool
     settings: {
       appId: 'cli_team_app',
       domain: 'https://open.feishu.cn',
-      targetBot: 'Rotta',
-      webhookUrl: 'https://orca.local/webhook/rotta',
+      targetBot: 'DemoBot',
+      webhookUrl: 'https://orca.local/webhook/demobot',
       allowedChatIds: 'oc_grp',
       requestTimeoutSec: 60,
       autoConnect: true,
@@ -520,7 +520,7 @@ test('group discovery lists safe main-stream addresses and merges paged users, m
   transport.chatHistory.set('chat:oc_grp', parseRawMessageItems([
     { message_id: 'om_a', create_time: '10', sender: { id: app, sender_type: 'app' } },
     { message_id: 'om_b', create_time: '20', sender: { id: 'ou_zhang', sender_type: 'user' }, mentions: [
-      { id: 'ou_amy', name: '阿缪塔' }, { id: { open_id: 'ou_unknown' }, name: '助手' }, { id: 'ou_li', name: 'alias' }
+      { id: 'ou_amy', name: 'Demo Member' }, { id: { open_id: 'ou_unknown' }, name: '助手' }, { id: 'ou_li', name: 'alias' }
     ] },
     { message_id: 'om_c', create_time: '30', sender: { id: 'cli_amy', sender_type: 'app', open_bot_id: 'ou_amy' } },
     { message_id: 'om_d', create_time: '40', sender: { id: 'cli_amy', sender_type: 'app' } },
@@ -537,8 +537,8 @@ test('group discovery lists safe main-stream addresses and merges paged users, m
   assert.equal(appOnly.kind, 'bot')
   assert.equal(appOnly.mentionable, false)
   assert.equal(appOnly.openId, undefined)
-  const byName = await engine.handleBotGroupTargets({ chatId: 'oc_grp', query: '阿缪' })
-  assert.deepEqual(byName.targets, [{ kind: 'bot', appId: 'cli_amy', openId: 'ou_amy', name: '阿缪塔', mentionable: true }])
+  const byName = await engine.handleBotGroupTargets({ chatId: 'oc_grp', query: 'demo m' })
+  assert.deepEqual(byName.targets, [{ kind: 'bot', appId: 'cli_amy', openId: 'ou_amy', name: 'Demo Member', mentionable: true }])
   const history = await engine.handleBotChatHistory({ conversationKey: key, includeIds: true })
   assert.equal(history.messages!.length, history.count)
   assert.deepEqual(history.messages!.map((m) => m.messageId), ['om_a', 'om_b', 'om_c', 'om_d'])

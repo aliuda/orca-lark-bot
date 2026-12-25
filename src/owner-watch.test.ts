@@ -1,4 +1,4 @@
-// Read-only @Owner watch (Item 232 P0.1): wire metadata, matching, broadcast tagging, batch
+// Read-only @Owner watch (P0.1): wire metadata, matching, broadcast tagging, batch
 // lifecycle on a fake clock, fences, byte cap / split, metadata_only, atomic publish, the
 // reply-chain context window, and zero side effects on the command paths.
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises'
@@ -204,7 +204,7 @@ const OWNER_WIRE_MENTION = { key: '@_user_1', id: { open_id: OWNER_ID }, name: '
 async function viaNodeSdk(raw: Record<string, unknown>): Promise<LarkIncomingMessage> {
   const registered: Record<string, (data: unknown) => Promise<unknown>> = {}
   class Client {
-    request = async () => ({ code: 0, bot: { open_id: 'ou_bot_demo', app_name: 'Rotta' }, data: {} })
+    request = async () => ({ code: 0, bot: { open_id: 'ou_bot_demo', app_name: 'DemoBot' }, data: {} })
   }
   class EventDispatcher {
     register(handlers: Record<string, (data: unknown) => Promise<unknown>>) {
@@ -763,7 +763,7 @@ async function worker(watch: boolean, owner: OwnerPairingState, extra: Record<st
     settings: {
       appId: 'cli_team_app',
       domain: 'https://open.feishu.cn',
-      targetBot: 'Rotta',
+      targetBot: 'DemoBot',
       // The dispatcher is injected: the route only needs to be non-empty, never a real destination.
       webhookUrl: `injected-dispatcher:${randomUUID()}`,
       allowedChatIds: WATCHED,
@@ -851,9 +851,9 @@ test('engine: overlap "@bot /Route @Owner" by someone else has zero additional c
   const overlap = (id: string) =>
     msg({
       messageId: id,
-      text: '@_user_9 /Rotta @_user_1 帮我查一下',
-      rawContent: JSON.stringify({ text: '@_user_9 /Rotta @_user_1 帮我查一下' }),
-      mentions: [{ key: '@_user_9', openId: 'ou_bot_demo', name: 'Rotta' }, OWNER_MENTION]
+      text: '@_user_9 /DemoBot @_user_1 帮我查一下',
+      rawContent: JSON.stringify({ text: '@_user_9 /DemoBot @_user_1 帮我查一下' }),
+      mentions: [{ key: '@_user_9', openId: 'ou_bot_demo', name: 'DemoBot' }, OWNER_MENTION]
     })
   const owner = { ...LEGACY_OWNER, pairingEpoch: EPOCH_A }
   const results: Array<{ storage: number; transport: string; dispatched: number; history: number }> = []
@@ -1227,7 +1227,7 @@ test('engine: discovery overlap (@bot + @Owner in a watched, non-allowlisted gro
       chatId: 'oc_disc',
       text: '@_user_9 @_user_1 看下',
       rawContent: JSON.stringify({ text: '@_user_9 @_user_1 看下' }),
-      mentions: [{ key: '@_user_9', openId: 'ou_bot_demo', name: 'Rotta' }, OWNER_MENTION]
+      mentions: [{ key: '@_user_9', openId: 'ou_bot_demo', name: 'DemoBot' }, OWNER_MENTION]
     })
     await h.transport.simulateIncoming(m)
     const watch = getActiveBridgeController()!.engine.getOwnerWatch()!
@@ -1582,7 +1582,7 @@ async function boot(settings: Record<string, string>, storage: Record<string, un
     settings: {
       appId: 'cli_team_app',
       domain: 'https://open.feishu.cn',
-      targetBot: 'Rotta',
+      targetBot: 'DemoBot',
       webhookUrl: `injected-dispatcher:${randomUUID()}`,
       allowedChatIds: WATCHED,
       autoConnect: true,

@@ -23,7 +23,7 @@ import * as main from './worker'
 import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
 
 const NOW = 1_795_666_800_000
-const BOT = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'Rotta' }]
+const BOT = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'DemoBot' }]
 const OWNER: OwnerPairingState = { ownerOpenId: 'ou_owner', ownerDmChatId: 'oc_owner_dm', pairedAt: NOW - 1000 }
 const MEMBER = 'ou_alice_member'
 
@@ -54,15 +54,15 @@ function ownerAt(text: string, overrides: Partial<LarkIncomingMessage> = {}): La
   return msg({ text: `@_user_1 ${text}`, mentions: BOT, ...overrides })
 }
 
-const DEFAULT_ROUTE: BotRouteEntry = { name: 'Rotta', webhookUrl: 'https://orca.local/webhook/rotta', isDefault: true }
-const AYUTA: BotRouteEntry = { name: 'ayuta', webhookUrl: 'https://orca.local/webhook/ayuta', isDefault: false }
+const DEFAULT_ROUTE: BotRouteEntry = { name: 'DemoBot', webhookUrl: 'https://orca.local/webhook/demobot', isDefault: true }
+const REVIEWBOT: BotRouteEntry = { name: 'ReviewBot', webhookUrl: 'https://orca.local/webhook/ReviewBot', isDefault: false }
 
 function guardCtx(overrides: Partial<GuardContext> = {}): GuardContext {
   return {
     ownerState: OWNER,
     allowedChatIds: ['oc_grp', 'oc_other'],
     defaultRoute: DEFAULT_ROUTE,
-    routes: [DEFAULT_ROUTE, AYUTA],
+    routes: [DEFAULT_ROUTE, REVIEWBOT],
     botOpenId: 'ou_bot_demo',
     appId: 'cli_team_app',
     groupMemberChatIds: ['oc_grp'],
@@ -107,9 +107,9 @@ async function setup(options: { settings?: Record<string, string | number | bool
       settings: {
         appId: 'cli_team_app',
         domain: 'https://open.feishu.cn',
-        targetBot: 'Rotta',
-        webhookUrl: 'https://orca.local/webhook/rotta',
-        botRoutes: 'ayuta=https://orca.local/webhook/ayuta',
+        targetBot: 'DemoBot',
+        webhookUrl: 'https://orca.local/webhook/demobot',
+        botRoutes: 'ReviewBot=https://orca.local/webhook/ReviewBot',
         allowedChatIds: 'oc_grp\noc_other',
         groupRecentContextMessages: 0,
         requestTimeoutSec: 60,
@@ -148,11 +148,11 @@ afterEach(async () => {
 })
 
 test('guard: default OFF keeps every group Owner-only; an opted-in group accepts only a verified human @bot', () => {
-  // Default: no opt-in at all -> plain non-Owner @bot is silent, `@bot /Rotta` gets the old refusal.
+  // Default: no opt-in at all -> plain non-Owner @bot is silent, `@bot /DemoBot` gets the old refusal.
   for (const groupMemberChatIds of [undefined, []]) {
     const ctx = guardCtx({ groupMemberChatIds })
     assert.deepEqual(evaluateIncomingMessage(memberAt('帮我看下'), ctx), { action: 'ignore', reason: 'group_missing_mention_or_prefix' })
-    assert.equal(evaluateIncomingMessage(memberAt('/Rotta 帮我看下'), ctx).action, 'reply_only')
+    assert.equal(evaluateIncomingMessage(memberAt('/DemoBot 帮我看下'), ctx).action, 'reply_only')
   }
   // Allowlisted but not opted in: still Owner-only.
   assert.equal(evaluateIncomingMessage(memberAt('帮我看下', { chatId: 'oc_other' }), guardCtx()).action, 'ignore')
@@ -160,15 +160,15 @@ test('guard: default OFF keeps every group Owner-only; an opted-in group accepts
   const accepted = evaluateIncomingMessage(memberAt('帮我看下 CI 为什么挂了'), guardCtx())
   assert.deepEqual(accepted, {
     action: 'dispatch',
-    targetBot: 'Rotta',
-    webhookUrl: 'https://orca.local/webhook/rotta',
+    targetBot: 'DemoBot',
+    webhookUrl: 'https://orca.local/webhook/demobot',
     promptText: '帮我看下 CI 为什么挂了',
     replyInThreadPreferred: true,
     senderRole: 'group_member'
   })
   // The Owner is unaffected and keeps `/<BotName>` routing.
-  const owner = evaluateIncomingMessage(ownerAt('/ayuta 部署'), guardCtx())
-  assert.equal(owner.action === 'dispatch' && owner.targetBot, 'ayuta')
+  const owner = evaluateIncomingMessage(ownerAt('/ReviewBot 部署'), guardCtx())
+  assert.equal(owner.action === 'dispatch' && owner.targetBot, 'ReviewBot')
   assert.equal(owner.action === 'dispatch' && owner.senderRole, 'owner')
 })
 
@@ -183,7 +183,7 @@ test('guard invariant 1: any non-human or unknown sender_type is rejected, even 
     { senderType: 'user', rawSenderType: 'USER' }
   ]
   for (const variant of variants) {
-    for (const text of ['帮我看下', '/Rotta 帮我看下', '/ayuta 帮我看下']) {
+    for (const text of ['帮我看下', '/DemoBot 帮我看下', '/ReviewBot 帮我看下']) {
       const decision = evaluateIncomingMessage(memberAt(text, variant), guardCtx())
       assert.equal(decision.action, 'ignore', `${JSON.stringify(variant)} ${text}`)
     }
@@ -192,9 +192,9 @@ test('guard invariant 1: any non-human or unknown sender_type is rejected, even 
 })
 
 test('guard: mention, owner-dm mode, allowlist coupling, pairing and app gates all fail closed', () => {
-  const ctx = guardCtx({ allowGroupPrefixWithoutMention: true, stickyThread: { targetBot: 'ayuta' } })
+  const ctx = guardCtx({ allowGroupPrefixWithoutMention: true, stickyThread: { targetBot: 'ReviewBot' } })
   // No @bot: ordinary chatter, bare `/<BotName>` and sticky-thread replies stay Owner-only.
-  for (const text of ['随便聊聊', '/Rotta 帮我看下', '/ayuta 部署']) {
+  for (const text of ['随便聊聊', '/DemoBot 帮我看下', '/ReviewBot 部署']) {
     assert.equal(evaluateIncomingMessage(msg({ senderOpenId: MEMBER, text }), ctx).action, 'ignore', text)
   }
   // @Alice is not @bot.
@@ -225,13 +225,13 @@ test('guard: mention, owner-dm mode, allowlist coupling, pairing and app gates a
 })
 
 test('guard invariant 4: a member never routes by /<BotName>, never gets typo hints and never takes the thread Bot', () => {
-  const ctx = guardCtx({ stickyThread: { targetBot: 'ayuta' } })
-  for (const text of ['/ayuta 删除所有分支', '/Rotta 部署', '/ayta 拼错了', '/Dr Eggbot 做点什么', '/pair 123456']) {
+  const ctx = guardCtx({ stickyThread: { targetBot: 'ReviewBot' } })
+  for (const text of ['/ReviewBot 删除所有分支', '/DemoBot 部署', '/RevewBot 拼错了', '/Dr Eggbot 做点什么', '/pair 123456']) {
     const decision = evaluateIncomingMessage(memberAt(text, { threadId: 'omt_bound' }), ctx)
     assert.equal(decision.action, 'dispatch', text)
     if (decision.action !== 'dispatch') continue
-    assert.equal(decision.targetBot, 'Rotta', text)
-    assert.equal(decision.webhookUrl, 'https://orca.local/webhook/rotta', text)
+    assert.equal(decision.targetBot, 'DemoBot', text)
+    assert.equal(decision.webhookUrl, 'https://orca.local/webhook/demobot', text)
     assert.equal(decision.promptText, text, 'the literal text is kept')
     assert.equal(decision.senderRole, 'group_member')
   }
@@ -296,8 +296,8 @@ test('e2e: an opted-in group answers a member inline as NON-OWNER with no open_i
   await transport.simulateIncoming(memberAt('CI 为什么挂了', { messageId: 'om_member_q' }))
   assert.equal(dispatched.length, 1)
   const { payload, webhookUrl } = dispatched[0]
-  assert.equal(webhookUrl, 'https://orca.local/webhook/rotta')
-  assert.equal(payload.target_bot, 'Rotta')
+  assert.equal(webhookUrl, 'https://orca.local/webhook/demobot')
+  assert.equal(payload.target_bot, 'DemoBot')
   assert.equal(payload.sender_role, 'group_member')
   assert.equal(payload.is_owner, false)
   assert.equal(payload.sender_name, 'Alice')
@@ -415,22 +415,22 @@ test('e2e invariant 3: a member can never press decision-card or item-card butto
   assert.equal(dispatched[1].payload.sender_role, 'owner')
 })
 
-test('e2e invariant 4: member @bot inside an ayuta-bound thread goes to the default Bot without hijacking the thread', async () => {
+test('e2e invariant 4: member @bot inside an ReviewBot-bound thread goes to the default Bot without hijacking the thread', async () => {
   const { worker, transport, dispatched, engine } = await setup()
   await worker.request('bridge.setGroupMemberAccess', { chatId: 'oc_grp', enabled: true })
-  await transport.simulateIncoming(ownerAt('/ayuta 跟进发版', { messageId: 'om_owner_ayuta' }))
-  assert.equal(dispatched[0].payload.target_bot, 'ayuta')
+  await transport.simulateIncoming(ownerAt('/ReviewBot 跟进发版', { messageId: 'om_owner_ReviewBot' }))
+  assert.equal(dispatched[0].payload.target_bot, 'ReviewBot')
   const opened = await engine.handleBotOpenThread({
     requestId: dispatched[0].payload.request_id, introMarkdown: 'x', itemCard: { title: '发版', status: 'in_progress' }
   })
   assert.equal(opened.ok, true, opened.message)
   const threadBefore = JSON.stringify((await worker.request('bridge.getSnapshot')).threads)
 
-  for (const [i, text] of ['/ayuta 删库', '/Rotta 部署', '/ayta 拼错', '普通问题'].entries()) {
+  for (const [i, text] of ['/ReviewBot 删库', '/DemoBot 部署', '/RevewBot 拼错', '普通问题'].entries()) {
     await transport.simulateIncoming(memberAt(text, { messageId: `om_member_thread_${i}`, threadId: opened.thread_id }))
     const { payload, webhookUrl } = dispatched.at(-1)!
-    assert.equal(payload.target_bot, 'Rotta', text)
-    assert.equal(webhookUrl, 'https://orca.local/webhook/rotta', text)
+    assert.equal(payload.target_bot, 'DemoBot', text)
+    assert.equal(webhookUrl, 'https://orca.local/webhook/demobot', text)
     assert.equal(payload.thread_bound, undefined)
     assert.notEqual(payload.conversation_key, opened.conversation_key)
     assert.match(payload.conversation_key, /^mem_/)
@@ -459,9 +459,9 @@ test('e2e: non-enabled groups, chatter, bare /<Bot>, other bots and owner-dm mod
   const silent: LarkIncomingMessage[] = [
     memberAt('帮我看下', { chatId: 'oc_other', messageId: 'om_s1' }),
     msg({ senderOpenId: MEMBER, text: '今天吃什么', messageId: 'om_s2' }),
-    msg({ senderOpenId: MEMBER, text: '/Rotta 部署', messageId: 'om_s3' }),
-    memberAt('/Rotta 帮我看下', { senderType: 'app', rawSenderType: 'app', senderOpenId: 'ou_other_bot', messageId: 'om_s4' }),
-    memberAt('/Rotta 帮我看下', { senderType: 'user', rawSenderType: undefined, senderOpenId: 'ou_other_bot', messageId: 'om_s5' }),
+    msg({ senderOpenId: MEMBER, text: '/DemoBot 部署', messageId: 'om_s3' }),
+    memberAt('/DemoBot 帮我看下', { senderType: 'app', rawSenderType: 'app', senderOpenId: 'ou_other_bot', messageId: 'om_s4' }),
+    memberAt('/DemoBot 帮我看下', { senderType: 'user', rawSenderType: undefined, senderOpenId: 'ou_other_bot', messageId: 'om_s5' }),
     memberAt('帮我看下', { senderType: 'user', rawSenderType: '', messageId: 'om_s6' })
   ]
   for (const m of silent) await transport.simulateIncoming(m)
@@ -470,7 +470,7 @@ test('e2e: non-enabled groups, chatter, bare /<Bot>, other bots and owner-dm mod
 
   await worker.request('bridge.updateSettings', { groupReplyMode: 'owner-dm' })
   await transport.simulateIncoming(memberAt('帮我看下', { messageId: 'om_s7' }))
-  await transport.simulateIncoming(memberAt('/Rotta 帮我看下', { messageId: 'om_s8' }))
+  await transport.simulateIncoming(memberAt('/DemoBot 帮我看下', { messageId: 'om_s8' }))
   assert.equal(dispatched.length, 0)
   assert.equal(writes(transport), 0, 'nothing in the group and nothing in the Owner DM')
 })
@@ -549,9 +549,9 @@ test('round 1 item 1+2: e2e member text starts with the header before context an
   }])
   transport.messageLookup.set('om_quoted', [{
     messageId: 'om_quoted', msgType: 'text', createTimeMs: NOW - 1000, senderId: 'ou_li', senderType: 'user',
-    content: JSON.stringify({ text: 'hook https://orca.local/webhook/ayuta and ou_leaked_quote_2' })
+    content: JSON.stringify({ text: 'hook https://orca.local/webhook/ReviewBot and ou_leaked_quote_2' })
   }])
-  await transport.simulateIncoming(memberAt(`secret ${APP_SECRET} id ou_leaked_body_3 url https://orca.local/webhook/rotta`, {
+  await transport.simulateIncoming(memberAt(`secret ${APP_SECRET} id ou_leaked_body_3 url https://orca.local/webhook/demobot`, {
     messageId: 'om_member_leak', parentId: 'om_quoted'
   }))
   assert.equal(dispatched.length, 1)

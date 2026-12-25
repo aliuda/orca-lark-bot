@@ -4,7 +4,7 @@ import type { LarkIncomingMessage } from './lark/types'
 
 for (const chatType of ['p2p', 'group'] as const) {
   test('official guard drops personal AI replies in a paired Owner ' + chatType, () => {
-    const defaultRoute = { name: 'anna', webhookUrl: 'https://hooks.orca.test/default', isDefault: true }
+    const defaultRoute = { name: 'DemoBot', webhookUrl: 'https://hooks.orca.test/default', isDefault: true }
     const ctx: GuardContext = {
       ownerState: { ownerOpenId: 'ou_owner', ownerDmChatId: 'oc_dm' },
       allowedChatIds: ['oc_group'],
@@ -16,7 +16,7 @@ for (const chatType of ['p2p', 'group'] as const) {
     const message: LarkIncomingMessage = {
       messageId: 'om_message', chatId: chatType === 'p2p' ? 'oc_dm' : 'oc_group', chatType,
       senderOpenId: 'ou_owner', senderType: 'user', messageType: 'text', mentions: [],
-      text: '/anna hello', rawContent: '{"text":"/anna hello"}', createTimeMs: ctx.now
+      text: '/DemoBot hello', rawContent: '{"text":"/DemoBot hello"}', createTimeMs: ctx.now
     }
     assert.equal(evaluateIncomingMessage(message, ctx).action, 'dispatch')
     for (const tag of ['[AI回复]', '[ A I 回 复 ]']) {

@@ -12,17 +12,18 @@ import { OfficialYield, officialPrompt } from './official-yield'
 import { PersonalRequests } from './requests'
 import { YieldTombstones } from './yield-tombstones'
 
-// Official Open Platform IDs and Personal Web IDs of the same people, chats and messages.
-const T0 = 1_798_168_749_908
-const OWNER = 'ou_5ad573a6411d72b8305fda3a9c15c70e'
-const BOT = 'ou_c245b0a7dff2725cfa2fb104f8b48b9d'
-const OFFICIAL_CHAT = 'oc_b5871bc7d6d03fcdd6055107d8a5aee9'
+// Synthetic Open Platform IDs and Personal Web IDs of the same fictional people, chats and messages.
+// Each keeps the shape of its protocol: hex ou_/oc_/om_ strings against 19-digit decimals.
+const T0 = 1_800_000_000_000
+const OWNER = 'ou_' + '1'.padStart(32, '0')
+const BOT = 'ou_' + '2'.padStart(32, '0')
+const OFFICIAL_CHAT = 'oc_' + '3'.padStart(32, '0')
 const SELF = '7101234567890123456'
 const SHARED_CHAT = '7412345678901234002'
 const PERSONAL_CHAT = '7412345678901234003'
 const id = (n: number) => '758800112233445566' + n
-const TEXT = '/anna help 想哥 out'
-const route = { name: 'anna', webhookUrl: 'https://bot.test/anna', isDefault: true }
+const TEXT = '/DemoBot help the demo team'
+const route = { name: 'DemoBot', webhookUrl: 'https://bot.test/DemoBot', isDefault: true }
 
 const { statSync } = nodeFs as unknown as { statSync(path: string): { mode: number } }
 
@@ -42,7 +43,7 @@ async function harness(yieldWindowMs = 0) {
   let connected = true
   let count = 0
   const settings = {
-    personalWebEnabled: true, personalWebTriggerPrefix: '/ai', targetBot: 'anna', webhookUrl: route.webhookUrl,
+    personalWebEnabled: true, personalWebTriggerPrefix: '/ai', targetBot: 'DemoBot', webhookUrl: route.webhookUrl,
     botRoutes: '', requestTimeoutSec: 60
   } as BridgeSettings
   let officialYield: OfficialYield
@@ -70,7 +71,7 @@ async function harness(yieldWindowMs = 0) {
       const msg = parseFeishuReceiveEvent(JSON.stringify({
         header: { event_type: 'im.message.receive_v1' },
         event: { sender: { sender_id: { open_id: OWNER }, sender_type: 'user' }, message: {
-          message_id: 'om_x100b7dea4416e880b241c707c1f5' + count++, chat_id: OFFICIAL_CHAT, chat_type: 'group',
+          message_id: 'om_x100' + String(count++).padStart(28, '0'), chat_id: OFFICIAL_CHAT, chat_type: 'group',
           message_type: 'text', content: JSON.stringify({ text }), create_time: String(createdMs)
         } }
       }))!
@@ -114,7 +115,7 @@ test('the replay stays suppressed offline, after eviction and after a restart, w
   await h.personal(2)
   assert.equal(h.calls.length, 1)
   h.connect(true)
-  for (let i = 0; i < 300; i++) h.official('/anna newer ' + i, T0 + 74_000)
+  for (let i = 0; i < 300; i++) h.official('/DemoBot newer ' + i, T0 + 74_000)
   await h.personal(1)
   h.restart()
   await h.personal(1)

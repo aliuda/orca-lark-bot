@@ -19,7 +19,7 @@ import * as main from './worker'
 import { getActiveBridgeController, SECRET_APP_SECRET, setWorkerTestOverrides } from './worker'
 
 const NOW = 1_795_666_800_000
-const BOT = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'Rotta' }]
+const BOT = [{ key: '@_user_1', openId: 'ou_bot_demo', name: 'DemoBot' }]
 const OWNER: OwnerPairingState = { ownerOpenId: 'ou_owner', ownerDmChatId: 'oc_owner_dm', pairedAt: NOW - 1000 }
 const MEMBER = 'ou_alice_member'
 const UNLISTED = 'oc_unlisted'
@@ -47,16 +47,16 @@ function ownerAt(text: string, overrides: Partial<LarkIncomingMessage> = {}): La
   return msg({ text: `@_user_1 ${text}`, mentions: BOT, ...overrides })
 }
 
-const DEFAULT_ROUTE: BotRouteEntry = { name: 'Rotta', webhookUrl: 'https://orca.local/webhook/rotta', isDefault: true }
-const AYUTA: BotRouteEntry = { name: 'ayuta', webhookUrl: 'https://orca.local/webhook/ayuta', isDefault: false }
-const ANNA: BotRouteEntry = { name: 'anna', webhookUrl: 'https://orca.local/webhook/anna', isDefault: false }
+const DEFAULT_ROUTE: BotRouteEntry = { name: 'DemoBot', webhookUrl: 'https://orca.local/webhook/demobot', isDefault: true }
+const REVIEWBOT: BotRouteEntry = { name: 'ReviewBot', webhookUrl: 'https://orca.local/webhook/ReviewBot', isDefault: false }
+const HELPERBOT: BotRouteEntry = { name: 'HelperBot', webhookUrl: 'https://orca.local/webhook/HelperBot', isDefault: false }
 
 function guardCtx(overrides: Partial<GuardContext> = {}): GuardContext {
   return {
     ownerState: OWNER,
     allowedChatIds: ['oc_grp', 'oc_other'],
     defaultRoute: DEFAULT_ROUTE,
-    routes: [DEFAULT_ROUTE, AYUTA, ANNA],
+    routes: [DEFAULT_ROUTE, REVIEWBOT, HELPERBOT],
     botOpenId: 'ou_bot_demo',
     appId: 'cli_team_app',
     groupReplyMode: 'in-place',
@@ -108,9 +108,9 @@ async function setup(options: {
       settings: {
         appId: 'cli_team_app',
         domain: 'https://open.feishu.cn',
-        targetBot: 'Rotta',
-        webhookUrl: 'https://orca.local/webhook/rotta',
-        botRoutes: 'ayuta=https://orca.local/webhook/ayuta\nanna=https://orca.local/webhook/anna',
+        targetBot: 'DemoBot',
+        webhookUrl: 'https://orca.local/webhook/demobot',
+        botRoutes: 'ReviewBot=https://orca.local/webhook/ReviewBot\nHelperBot=https://orca.local/webhook/HelperBot',
         allowedChatIds: ALLOWED,
         groupMemberChatIds: 'oc_grp',
         groupRecentContextMessages: 0,
@@ -159,14 +159,14 @@ afterEach(async () => {
 test('guard: the paired Owner @bot in an unlisted group is a single-shot Owner request; /ai is dropped cleanly', () => {
   const cases: Array<[string, string, string]> = [
     // [message text after `@bot `, expected Bot, expected prompt]
-    ['总结一下', 'Rotta', '总结一下'],
-    ['/ai 总结一下', 'Rotta', '总结一下'],
-    ['/AI\n总结一下', 'Rotta', '总结一下'],
-    ['/ai /anna 部署', 'anna', '部署'],
-    ['/anna 部署', 'anna', '部署'],
-    ['/ayuta 回滚', 'ayuta', '回滚'],
-    ['/Rotta 看下', 'Rotta', '看下'],
-    ['关于 /ai 的问题', 'Rotta', '关于 /ai 的问题']
+    ['总结一下', 'DemoBot', '总结一下'],
+    ['/ai 总结一下', 'DemoBot', '总结一下'],
+    ['/AI\n总结一下', 'DemoBot', '总结一下'],
+    ['/ai /HelperBot 部署', 'HelperBot', '部署'],
+    ['/HelperBot 部署', 'HelperBot', '部署'],
+    ['/ReviewBot 回滚', 'ReviewBot', '回滚'],
+    ['/DemoBot 看下', 'DemoBot', '看下'],
+    ['关于 /ai 的问题', 'DemoBot', '关于 /ai 的问题']
   ]
   for (const [text, bot, prompt] of cases) {
     const decision = dispatchOf(evaluateIncomingMessage(ownerAt(text), guardCtx()))
@@ -179,7 +179,7 @@ test('guard: the paired Owner @bot in an unlisted group is a single-shot Owner r
   for (const text of ['/ai @_user_1 总结一下', '@_user_1 @_user_1 /ai 总结一下']) {
     const decision = dispatchOf(evaluateIncomingMessage(msg({ text, mentions: BOT }), guardCtx()))
     assert.equal(decision.promptText, '总结一下', text)
-    assert.equal(decision.targetBot, 'Rotta')
+    assert.equal(decision.targetBot, 'DemoBot')
   }
   // `/air`, `/ai-tool`, `/ai:` are not `/ai`: they stay intact and behave exactly as in an
   // allowlisted group (an unknown `/<BotName>` gets the route hint, never another Bot).
@@ -211,7 +211,7 @@ test('guard: stripLeadingAiCommand only drops a standalone leading /ai token', (
   assert.equal(stripLeadingAiCommand('/ai 总结'), '总结')
   assert.equal(stripLeadingAiCommand('  /Ai\t总结 '), '总结')
   assert.equal(stripLeadingAiCommand('/ai'), '')
-  for (const kept of ['/air 总结', '/ai-tool x', '/ai:x', '/aix', '/ayuta 部署', '/Rotta 部署', '/anna x', 'ai 总结', '说 /ai 一下']) {
+  for (const kept of ['/air 总结', '/ai-tool x', '/ai:x', '/aix', '/ReviewBot 部署', '/DemoBot 部署', '/HelperBot x', 'ai 总结', '说 /ai 一下']) {
     assert.equal(stripLeadingAiCommand(kept), kept.trim(), kept)
   }
 })
@@ -239,7 +239,7 @@ test('guard negative 1+2: toggle off, unpaired Owner, another app pairing or the
 
 test('guard negative 3: non-Owner humans and bot/app senders in an unlisted group are always silent', () => {
   const ctx = guardCtx({ allowGroupPrefixWithoutMention: true })
-  const texts = ['@_user_1 帮我看下', '@_user_1 /ai 帮我看下', '/ai @_user_1 帮我看下', '@_user_1 /anna 部署', '/anna 部署', '/ai 帮我看下']
+  const texts = ['@_user_1 帮我看下', '@_user_1 /ai 帮我看下', '/ai @_user_1 帮我看下', '@_user_1 /HelperBot 部署', '/HelperBot 部署', '/ai 帮我看下']
   for (const text of texts) {
     const mentions = text.includes('@_user_1') ? BOT : []
     const member = evaluateIncomingMessage(msg({ senderOpenId: MEMBER, text, mentions }), ctx)
@@ -280,33 +280,33 @@ test('guard negative 4: the Owner without an explicit @bot is silent unless a co
       )
     }
   }
-  // Bare `/anna ...`: exactly like allowlisted groups, only with `allowGroupPrefixWithoutMention`.
-  assert.equal(evaluateIncomingMessage(msg({ text: '/anna 部署' }), guardCtx()).action, 'ignore')
-  const direct = dispatchOf(evaluateIncomingMessage(msg({ text: '/anna 部署' }), guardCtx({ allowGroupPrefixWithoutMention: true })))
-  assert.equal(direct.targetBot, 'anna')
-  assert.equal(direct.webhookUrl, 'https://orca.local/webhook/anna')
+  // Bare `/HelperBot ...`: exactly like allowlisted groups, only with `allowGroupPrefixWithoutMention`.
+  assert.equal(evaluateIncomingMessage(msg({ text: '/HelperBot 部署' }), guardCtx()).action, 'ignore')
+  const direct = dispatchOf(evaluateIncomingMessage(msg({ text: '/HelperBot 部署' }), guardCtx({ allowGroupPrefixWithoutMention: true })))
+  assert.equal(direct.targetBot, 'HelperBot')
+  assert.equal(direct.webhookUrl, 'https://orca.local/webhook/HelperBot')
   assert.equal(direct.promptText, '部署')
   assert.equal(direct.unlistedGroup, true)
   // A thread the Bot once opened in this chat never makes plain replies sticky outside the allowlist.
   assert.equal(
-    evaluateIncomingMessage(msg({ text: '继续', threadId: 'omt_old' }), guardCtx({ stickyThread: { targetBot: 'ayuta' } })).action,
+    evaluateIncomingMessage(msg({ text: '继续', threadId: 'omt_old' }), guardCtx({ stickyThread: { targetBot: 'ReviewBot' } })).action,
     'ignore'
   )
 })
 
-test('guard: /anna and @bot behave exactly as before in allowlisted groups, whatever the new toggle says', () => {
+test('guard: /HelperBot and @bot behave exactly as before in allowlisted groups, whatever the new toggle says', () => {
   const allowlisted: LarkIncomingMessage[] = [
-    ownerAt('/anna 部署', { chatId: 'oc_grp' }),
+    ownerAt('/HelperBot 部署', { chatId: 'oc_grp' }),
     ownerAt('总结', { chatId: 'oc_grp' }),
     ownerAt('/ai 总结', { chatId: 'oc_grp' }),
     ownerAt('/air 总结', { chatId: 'oc_grp' }),
-    msg({ chatId: 'oc_grp', text: '/anna 部署' }),
+    msg({ chatId: 'oc_grp', text: '/HelperBot 部署' }),
     msg({ chatId: 'oc_grp', text: '/ai 部署' }),
     msg({ chatId: 'oc_grp', text: '闲聊' }),
-    msg({ chatId: 'oc_other', senderOpenId: MEMBER, text: '/anna 部署' }),
-    msg({ chatId: 'oc_other', senderOpenId: MEMBER, text: '@_user_1 /anna 部署', mentions: BOT }),
-    msg({ chatId: 'oc_grp', senderOpenId: MEMBER, text: '@_user_1 /anna 部署', mentions: BOT }),
-    msg({ chatId: 'oc_grp', senderType: 'bot', rawSenderType: 'bot', text: '/anna 部署' })
+    msg({ chatId: 'oc_other', senderOpenId: MEMBER, text: '/HelperBot 部署' }),
+    msg({ chatId: 'oc_other', senderOpenId: MEMBER, text: '@_user_1 /HelperBot 部署', mentions: BOT }),
+    msg({ chatId: 'oc_grp', senderOpenId: MEMBER, text: '@_user_1 /HelperBot 部署', mentions: BOT }),
+    msg({ chatId: 'oc_grp', senderType: 'bot', rawSenderType: 'bot', text: '/HelperBot 部署' })
   ]
   for (const prefixOptIn of [false, true]) {
     for (const m of allowlisted) {
@@ -317,19 +317,19 @@ test('guard: /anna and @bot behave exactly as before in allowlisted groups, what
       assert.equal(on.action === 'dispatch' ? on.unlistedGroup : undefined, undefined, 'never marked unlisted')
     }
   }
-  // Spot checks of the unchanged allowlisted /anna behavior.
-  assert.equal(dispatchOf(evaluateIncomingMessage(ownerAt('/anna 部署', { chatId: 'oc_grp' }), guardCtx())).targetBot, 'anna')
-  assert.equal(evaluateIncomingMessage(msg({ chatId: 'oc_grp', text: '/anna 部署' }), guardCtx()).action, 'ignore')
+  // Spot checks of the unchanged allowlisted /HelperBot behavior.
+  assert.equal(dispatchOf(evaluateIncomingMessage(ownerAt('/HelperBot 部署', { chatId: 'oc_grp' }), guardCtx())).targetBot, 'HelperBot')
+  assert.equal(evaluateIncomingMessage(msg({ chatId: 'oc_grp', text: '/HelperBot 部署' }), guardCtx()).action, 'ignore')
   assert.equal(
-    dispatchOf(evaluateIncomingMessage(msg({ chatId: 'oc_grp', text: '/anna 部署' }), guardCtx({ allowGroupPrefixWithoutMention: true }))).targetBot,
-    'anna'
+    dispatchOf(evaluateIncomingMessage(msg({ chatId: 'oc_grp', text: '/HelperBot 部署' }), guardCtx({ allowGroupPrefixWithoutMention: true }))).targetBot,
+    'HelperBot'
   )
-  // A non-Owner `@bot /anna` in an allowlisted group that is not member-enabled keeps the old refusal.
+  // A non-Owner `@bot /HelperBot` in an allowlisted group that is not member-enabled keeps the old refusal.
   assert.equal(
-    evaluateIncomingMessage(msg({ chatId: 'oc_other', senderOpenId: MEMBER, text: '@_user_1 /anna 部署', mentions: BOT }), guardCtx()).action,
+    evaluateIncomingMessage(msg({ chatId: 'oc_other', senderOpenId: MEMBER, text: '@_user_1 /HelperBot 部署', mentions: BOT }), guardCtx()).action,
     'reply_only'
   )
-  assert.equal(evaluateIncomingMessage(msg({ chatId: 'oc_grp', senderOpenId: MEMBER, text: '/anna 部署' }), guardCtx()).action, 'ignore')
+  assert.equal(evaluateIncomingMessage(msg({ chatId: 'oc_grp', senderOpenId: MEMBER, text: '/HelperBot 部署' }), guardCtx()).action, 'ignore')
   // In allowlisted groups `/ai` is untouched (an unknown /<BotName> as before).
   assert.equal(evaluateIncomingMessage(ownerAt('/ai 总结', { chatId: 'oc_grp' }), guardCtx()).action, 'reply_only')
 })
@@ -358,8 +358,8 @@ test('e2e positive: default off is silent; the RPC enables it hot; Owner @bot (/
   await transport.simulateIncoming(ownerAt('/ai 总结一下', { messageId: 'om_owner_q' }))
   assert.equal(dispatched.length, 1)
   const { payload, webhookUrl } = dispatched[0]
-  assert.equal(webhookUrl, 'https://orca.local/webhook/rotta')
-  assert.equal(payload.target_bot, 'Rotta')
+  assert.equal(webhookUrl, 'https://orca.local/webhook/demobot')
+  assert.equal(payload.target_bot, 'DemoBot')
   assert.equal(payload.sender_role, 'owner')
   assert.equal(payload.is_owner, true)
   assert.equal(payload.text, '总结一下')
@@ -380,10 +380,10 @@ test('e2e positive: default off is silent; the RPC enables it hot; Owner @bot (/
   assert.equal(reply.replyInThread, false)
   assert.match(JSON.stringify(reply.card), /这是总结/)
 
-  // `@bot /anna ...` routes to anna, exactly as in an allowlisted group.
-  await transport.simulateIncoming(ownerAt('/anna 部署', { messageId: 'om_owner_anna' }))
-  assert.equal(dispatched[1].payload.target_bot, 'anna')
-  assert.equal(dispatched[1].webhookUrl, 'https://orca.local/webhook/anna')
+  // `@bot /HelperBot ...` routes to HelperBot, exactly as in an allowlisted group.
+  await transport.simulateIncoming(ownerAt('/HelperBot 部署', { messageId: 'om_owner_HelperBot' }))
+  assert.equal(dispatched[1].payload.target_bot, 'HelperBot')
+  assert.equal(dispatched[1].webhookUrl, 'https://orca.local/webhook/HelperBot')
   assert.equal(dispatched[1].payload.text, '部署')
 
   // Zero auto-allowlisting / privilege expansion.
@@ -398,30 +398,30 @@ test('e2e positive: default off is silent; the RPC enables it hot; Owner @bot (/
   assert.equal(engine['store'].getBinding(payload.conversation_key), undefined, 'the unl_ key is never bound')
 })
 
-test('e2e: bare /anna in an unlisted group needs allowGroupPrefixWithoutMention, exactly like allowlisted groups', async () => {
+test('e2e: bare /HelperBot in an unlisted group needs allowGroupPrefixWithoutMention, exactly like allowlisted groups', async () => {
   const { worker, transport, dispatched } = await setup({ settings: { allowOwnerInUnlistedGroups: true } })
-  await transport.simulateIncoming(msg({ text: '/anna 部署', messageId: 'om_bare_off' }))
-  await transport.simulateIncoming(msg({ chatId: 'oc_grp', text: '/anna 部署', messageId: 'om_bare_off_grp' }))
+  await transport.simulateIncoming(msg({ text: '/HelperBot 部署', messageId: 'om_bare_off' }))
+  await transport.simulateIncoming(msg({ chatId: 'oc_grp', text: '/HelperBot 部署', messageId: 'om_bare_off_grp' }))
   assert.equal(dispatched.length, 0)
   assert.equal(writes(transport), 0)
 
   await worker.request('bridge.updateSettings', { allowGroupPrefixWithoutMention: true })
-  await transport.simulateIncoming(msg({ text: '/anna 部署', messageId: 'om_bare_on' }))
-  await transport.simulateIncoming(msg({ chatId: 'oc_grp', text: '/anna 部署', messageId: 'om_bare_on_grp' }))
-  assert.deepEqual(dispatched.map((d) => [d.payload.target_bot, d.payload.text]), [['anna', '部署'], ['anna', '部署']])
+  await transport.simulateIncoming(msg({ text: '/HelperBot 部署', messageId: 'om_bare_on' }))
+  await transport.simulateIncoming(msg({ chatId: 'oc_grp', text: '/HelperBot 部署', messageId: 'om_bare_on_grp' }))
+  assert.deepEqual(dispatched.map((d) => [d.payload.target_bot, d.payload.text]), [['HelperBot', '部署'], ['HelperBot', '部署']])
   assert.match(dispatched[0].payload.conversation_key, /^unl_/)
   assert.equal(dispatched[1].payload.conversation_key.startsWith('unl_'), false)
 
-  // Still silent: bare /ai, unknown /commands, plain text, replies, non-Owner /anna, bot /anna.
+  // Still silent: bare /ai, unknown /commands, plain text, replies, non-Owner /HelperBot, bot /HelperBot.
   const silent: LarkIncomingMessage[] = [
     msg({ text: '/ai 部署', messageId: 'om_s1' }),
     msg({ text: '/unknown 部署', messageId: 'om_s2' }),
     msg({ text: '好的', messageId: 'om_s3' }),
     msg({ text: '接着说', parentId: 'om_bare_on', rootId: 'om_bare_on', messageId: 'om_s4' }),
-    msg({ senderOpenId: MEMBER, text: '/anna 部署', messageId: 'om_s5' }),
-    msg({ senderOpenId: MEMBER, text: '@_user_1 /anna 部署', mentions: BOT, messageId: 'om_s6' }),
-    msg({ senderType: 'bot', rawSenderType: 'bot', senderOpenId: 'ou_other_bot', text: '/anna 部署', messageId: 'om_s7' }),
-    msg({ senderType: 'user', rawSenderType: 'app', text: '@_user_1 /anna 部署', mentions: BOT, messageId: 'om_s8' })
+    msg({ senderOpenId: MEMBER, text: '/HelperBot 部署', messageId: 'om_s5' }),
+    msg({ senderOpenId: MEMBER, text: '@_user_1 /HelperBot 部署', mentions: BOT, messageId: 'om_s6' }),
+    msg({ senderType: 'bot', rawSenderType: 'bot', senderOpenId: 'ou_other_bot', text: '/HelperBot 部署', messageId: 'om_s7' }),
+    msg({ senderType: 'user', rawSenderType: 'app', text: '@_user_1 /HelperBot 部署', mentions: BOT, messageId: 'om_s8' })
   ]
   const writesBefore = writes(transport)
   for (const m of silent) await transport.simulateIncoming(m)
@@ -437,7 +437,7 @@ test('e2e negative 5: unlisted groups never become proactive / structural target
   }])
   await transport.simulateIncoming(ownerAt('看下历史', { messageId: 'om_owner_esc' }))
   const { request_id: requestId, conversation_key: key } = dispatched[0].payload
-  const settings = { domain: 'https://open.feishu.cn', appId: 'cli_team_app', targetBot: 'Rotta' }
+  const settings = { domain: 'https://open.feishu.cn', appId: 'cli_team_app', targetBot: 'DemoBot' }
   const groupKey = groupAddress(UNLISTED, settings).conversationKey
   const before = writes(transport)
 
