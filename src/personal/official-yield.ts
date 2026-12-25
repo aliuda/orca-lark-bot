@@ -3,10 +3,16 @@ import { extractBotRouteCommand } from '../guard'
 import type { LarkIncomingMessage } from '../lark/types'
 import { isValidBotName } from '../routes'
 import type { FeishuChatType } from '../types'
+import { PERSONAL_MAX_FUTURE_SKEW_MS, PERSONAL_MESSAGE_MAX_AGE_MS } from './guard'
 
-const TTL_MS = 30_000
+/** As long as the personal guard still accepts the message. MAX_SKEW_MS, not this, limits collisions. */
+const TTL_MS = PERSONAL_MESSAGE_MAX_AGE_MS + PERSONAL_MAX_FUTURE_SKEW_MS
 const MAX_RECENT = 256
 const MAX_SKEW_MS = 10_000
+
+/** `matched`: the official channel took this message. `coalesced`: another frame of it is still waiting.
+ * `cancelled`: the personal connection closed mid-wait. `none`: Personal Web should handle it. */
+export type YieldOutcome = 'matched' | 'coalesced' | 'cancelled' | 'none'
 
 interface Trigger {
   chatType: FeishuChatType
@@ -24,7 +30,7 @@ interface Fingerprint {
 
 interface Waiter extends Fingerprint {
   personalKey: string
-  finish: (yielded: boolean) => void
+  finish: (outcome: YieldOutcome) => void
 }
 
 /** Personal Web strips verified @self tags and can have an extra prefix the DM
@@ -89,37 +95,36 @@ export class OfficialYield {
     const waiter = closest(entry, this.waiting.values())
     if (waiter) {
       entry.personalKey = waiter.personalKey
-      waiter.finish(true)
+      waiter.finish('matched')
     }
     this.recent.push(entry)
     if (this.recent.length > MAX_RECENT) this.recent.shift()
   }
 
-  shouldYield(personalKey: string, trigger: Trigger): boolean | Promise<boolean> {
-    if (this.waiting.has(personalKey)) return true
-    if (!this.connected()) return false
+  shouldYield(personalKey: string, trigger: Trigger): YieldOutcome | Promise<YieldOutcome> {
+    if (this.waiting.has(personalKey)) return 'coalesced'
+    if (!this.connected()) return 'none'
     const candidate = fingerprint(trigger, this.now())
     this.prune(candidate.arrived)
-    // A replay of a yielded frame has no durable lock by design.
-    if (this.recent.some(entry => entry.personalKey === personalKey)) return true
+    if (this.recent.some(entry => entry.personalKey === personalKey)) return 'matched'
     const match = closest(candidate, this.recent.filter(entry => !entry.personalKey))
     if (match) {
       match.personalKey = personalKey
-      return true
+      return 'matched'
     }
-    if (this.yieldWindowMs <= 0 || this.waiting.size >= 128) return false
+    if (this.yieldWindowMs <= 0 || this.waiting.size >= 128) return 'none'
     return new Promise(resolve => {
-      const timer = setTimeout(() => finish(false), this.yieldWindowMs)
-      const finish = (yielded: boolean) => {
+      const timer = setTimeout(() => finish('none'), this.yieldWindowMs)
+      const finish = (outcome: YieldOutcome) => {
         clearTimeout(timer)
         this.waiting.delete(personalKey)
-        resolve(yielded)
+        resolve(outcome)
       }
       this.waiting.set(personalKey, { ...candidate, personalKey, finish })
     })
   }
 
   cancelWaits(): void {
-    for (const waiter of this.waiting.values()) waiter.finish(true)
+    for (const waiter of this.waiting.values()) waiter.finish('cancelled')
   }
 }

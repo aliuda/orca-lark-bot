@@ -69,6 +69,46 @@ function errorCode(error: unknown): string | undefined {
     : undefined
 }
 
+/** Undefined when missing. Throws for a link, a non-file or an oversized file. */
+export function readPrivateFile(filePath: string, maxBytes: number): string | undefined {
+  try {
+    const info = lstatSync(filePath)
+    if (!info.isFile() || info.nlink !== 1 || info.size > maxBytes) throw new Error('Unsafe personal state file')
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return undefined
+    throw error
+  }
+  chmodSync(filePath, 0o600)
+  return readFileSync(filePath, 'utf8')
+}
+
+/** Durable same-directory atomic replacement with mode 0600. */
+export function writePrivateJson(filePath: string, value: unknown): void {
+  const directory = dirname(filePath)
+  mkdirSync(directory, { recursive: true, mode: 0o700 })
+  const temporary = join(
+    directory,
+    `.${basename(filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
+  )
+  let fd: number | undefined
+  try {
+    fd = openSync(temporary, 'wx', 0o600)
+    writeFileSync(fd, `${JSON.stringify(value)}\n`, 'utf8')
+    fsyncSync(fd)
+    closeSync(fd)
+    fd = undefined
+    chmodSync(temporary, 0o600)
+    renameSync(temporary, filePath)
+    const parent = openSync(directory, 'r', 0)
+    try { fsyncSync(parent) } finally { closeSync(parent) }
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd) } catch { /* best effort */ }
+    }
+    if (existsSync(temporary)) rmSync(temporary, { force: true })
+  }
+}
+
 /** JSON file store with mode 0600, same-directory atomic replacement and fail-closed loading. */
 export class JsonPersonalLedgerStore implements PersonalLedgerStore {
   readonly filePath: string
@@ -79,15 +119,8 @@ export class JsonPersonalLedgerStore implements PersonalLedgerStore {
   }
 
   load(): PersonalLedgerSnapshot | undefined {
-    try {
-      const info = lstatSync(this.filePath)
-      if (!info.isFile() || info.nlink !== 1 || info.size > 4 * 1024 * 1024) throw new Error('Unsafe personal ledger')
-    } catch (error) {
-      if (errorCode(error) === 'ENOENT') return undefined
-      throw error
-    }
-    chmodSync(this.filePath, 0o600)
-    const raw = readFileSync(this.filePath, 'utf8')
+    const raw = readPrivateFile(this.filePath, 4 * 1024 * 1024)
+    if (raw === undefined) return undefined
     if (!raw.trim()) throw new Error('Personal delivery ledger is empty; refusing to reset send locks')
     let parsed: unknown
     try {
@@ -99,29 +132,7 @@ export class JsonPersonalLedgerStore implements PersonalLedgerStore {
   }
 
   save(snapshot: PersonalLedgerSnapshot): void {
-    const directory = dirname(this.filePath)
-    mkdirSync(directory, { recursive: true, mode: 0o700 })
-    const temporary = join(
-      directory,
-      `.${basename(this.filePath)}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`
-    )
-    let fd: number | undefined
-    try {
-      fd = openSync(temporary, 'wx', 0o600)
-      writeFileSync(fd, `${JSON.stringify(snapshot)}\n`, 'utf8')
-      fsyncSync(fd)
-      closeSync(fd)
-      fd = undefined
-      chmodSync(temporary, 0o600)
-      renameSync(temporary, this.filePath)
-      const parent = openSync(directory, 'r', 0)
-      try { fsyncSync(parent) } finally { closeSync(parent) }
-    } finally {
-      if (fd !== undefined) {
-        try { closeSync(fd) } catch { /* best effort */ }
-      }
-      if (existsSync(temporary)) rmSync(temporary, { force: true })
-    }
+    writePrivateJson(this.filePath, snapshot)
   }
 }
 

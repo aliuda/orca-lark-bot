@@ -8,6 +8,7 @@ import { PersonalDeliveryLedger } from './ledger'
 import type { OfficialYield } from './official-yield'
 import { personalUnavailable, PersonalRequests, type PersonalCallbacks } from './requests'
 import { SidecarProcess, startPython, type Frame } from './sidecar-process'
+import { YieldTombstones } from './yield-tombstones'
 
 export interface SidecarOptions {
   officialYield: OfficialYield
@@ -178,6 +179,7 @@ export class SidecarManager implements PersonalCallbacks {
       this.requests = new PersonalRequests({
         ...this.options, self,
         ledger: new PersonalDeliveryLedger(join(this.dir, 'ledger.json')),
+        tombstones: new YieldTombstones(join(this.dir, 'yielded.json'), this.options.now),
         read: async (params) => {
           if (this.child !== child) throw new Error()
           return child.request('chat_history', params, params.light ? 2500 : 21_000)
