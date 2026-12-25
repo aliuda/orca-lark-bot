@@ -483,7 +483,7 @@ webhook 负载字段一览（推荐自动化的 `pick=` 只取其中 12 个，�
 
 在插件目录的私人终端运行前两条，用飞书手机端扫码并确认。看到 `connected` 后，在没有官方机器人的群里、与自己的会话或其他私聊中试发 `/anna 你好`（把 `anna` 换成已配置的 Bot 名），也可以在富文本里选择 `@自己` 并附上问题。
 
-官方机器人在线时，个人通道会跳过与已配对私聊 ID 相同的消息。两个协议的 ID 不同时，个人通道最多等 650 毫秒，按会话类型、目标 Bot、问题内容和发送时间匹配官方通道已接收的 Owner 请求。匹配成功只由官方通道回复，未匹配或官方离线时由个人通道正常处理。短时间内在不同会话发送相同问题可能误匹配，官方消息延迟超过等待时间也可能重复触发。官方通道会忽略带有 `[AI回复]` 标记的消息。
+官方机器人在线时，个人通道会跳过与已配对私聊 ID 相同的消息。两个协议的 ID 不同时，个人通道最多等 650 毫秒，按会话类型、目标 Bot、问题内容和发送时间匹配官方通道已接收的 Owner 请求。匹配成功只由官方通道回复，未匹配或官方离线时由个人通道正常处理。短时间内在不同会话发送相同问题可能误匹配，官方消息延迟超过等待时间也可能重复触发。已让给官方通道的消息会在本机留一条记录（只存哈希），飞书之后重推同一条消息时，即使官方离线或插件重启，个人通道也不再触发。官方通道会忽略带有 `[AI回复]` 标记的消息。
 
 ```sh
 node scripts/personal-web.mjs enable
@@ -505,7 +505,7 @@ node scripts/personal-web.mjs logout
 - **群聊上下文会外发给 Bot**。个人通道接手群聊请求后，默认附上触发前最多 15 条群消息及可读取的引用，超时或失败仍派发问题。需要总结时，Bot 可用当前请求的 `request_id` 或 `conversation_key` 调用 `lark_bridge_chat_history`，将 `next_before_position` 作为下一页的 `before_position`，每页最多 200 条，两个句柄合计最多 1,000 条。仅读取触发消息之前的本群记录，不标已读、不落盘。请求结束、超时、停用或退出后立即失效。
 - 显式 `/<BotName> 问题` 使用现有 `targetBot` / `botRoutes`，忽略大小写。富文本选择自己形成的真实 @ 提及交给默认 Bot，手打的 @名字无效。可在 Orca 插件设置的 `personalWebTriggerPrefix` 填 `/ai` 给默认 Bot 加别名，已有 Bot 同名时优先。
 - Bot 收到一次性的 `pweb_` 请求，请用 `lark_bridge_complete` 一次返回完整的纯文本答案。普通群和私聊默认在触发消息下开启话题，已有话题内的回复沿用原话题并引用触发消息。话题群使用原生回复。进度不发到飞书，失败、超时、断开后不补发。禁用 Bot 主动开话题、按钮、事项卡、提问、主动推送和发图。每条回复末尾固定加 `[AI回复]`。唤醒 Bot 前即写入持久锁，发送超时或结果不明时永久保留锁，可能漏回，绝不重发。
-- 独立目录 `~/.orca-lark-bot-bridge/personal-web/` 权限为 `0700`，`session.json` 是仅本机当前用户可读写的明文文件（`0600`）。退出保留依赖、校验后的上游文件和去重账本。上游 [cv-cat/LarkAgentX](https://github.com/cv-cat/LarkAgentX) 没有开源许可证，本仓库不分发其源码。首次启用按 [upstream.json](sidecar/personal-web/upstream.json) 中固定的提交下载并逐文件核验 SHA-256，再次启动时复核。缺失、篡改或多出的文件会阻止加载。本仓库的 MIT 许可不涵盖该上游项目。
+- 独立目录 `~/.orca-lark-bot-bridge/personal-web/` 权限为 `0700`，`session.json` 是仅本机当前用户可读写的明文文件（`0600`）。退出保留依赖、校验后的上游文件、去重账本 `ledger.json` 和让路记录 `yielded.json`。上游 [cv-cat/LarkAgentX](https://github.com/cv-cat/LarkAgentX) 没有开源许可证，本仓库不分发其源码。首次启用按 [upstream.json](sidecar/personal-web/upstream.json) 中固定的提交下载并逐文件核验 SHA-256，再次启动时复核。缺失、篡改或多出的文件会阻止加载。本仓库的 MIT 许可不涵盖该上游项目。
 - 后端 RPC 无需参数。CLI 的 `enable` 先运行 `python3 -I -B sidecar/personal-web/installer.py --prepare` 创建私有环境，然后调用 `personalWeb.enable`。其余命令对应 `personalWeb.login`、`personalWeb.status`、`personalWeb.disable`、`personalWeb.logout`。例如 `orca plugin dev request . personalWeb.status --environment local --json`。只有登录请求向调用方返回一次性二维码，状态和面板均不含凭证。
 
 ## 开发与校验

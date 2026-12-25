@@ -13,6 +13,7 @@ import { evaluatePersonalIncoming, formatPersonalAiReply } from './guard'
 import type { PersonalDeliveryLedger } from './ledger'
 import type { OfficialYield } from './official-yield'
 import { isFrame, type Frame } from './sidecar-process'
+import type { YieldTombstones } from './yield-tombstones'
 
 const PREFIX = 'pweb_'
 const HISTORY_BUDGET = 1000
@@ -44,6 +45,7 @@ interface RequestOptions {
   now: () => number
   self: string
   ledger: PersonalDeliveryLedger
+  tombstones: YieldTombstones
   read: (params: Frame) => Promise<Frame>
   historyRedactor: () => (text: string) => string
   send: (params: Frame) => Promise<void>
@@ -149,15 +151,18 @@ export class PersonalRequests implements PersonalCallbacks {
   }
 
   async accept(event: Frame): Promise<void> {
-    const { self, ledger, dispatcher, now, officialYield } = this.options
+    const { self, ledger, tombstones, dispatcher, now, officialYield } = this.options
     let candidate = this.evaluate(event)
     if (!candidate) return
     const key = createHash('sha256').update(JSON.stringify([self, candidate.parent])).digest('hex')
-    if (ledger.isLocked(key)) return
+    // Feishu can push a message again long after the official channel answered it (an opened thread
+    // or a reaction updates it), so this check must not depend on the official connection or cache.
+    if (ledger.isLocked(key) || tombstones.has(key)) return
     const yieldResult = officialYield.shouldYield(key, candidate)
-    if (yieldResult === true) return
-    if (yieldResult !== false) {
-      if (await yieldResult) return
+    const outcome = typeof yieldResult === 'string' ? yieldResult : await yieldResult
+    if (outcome === 'matched') tombstones.add(key)
+    if (outcome !== 'none') return
+    if (typeof yieldResult !== 'string') {
       // Pairing, opt-in, prefix, webhook and available slots can all change while waiting.
       candidate = this.evaluate(event)
       if (!candidate) return

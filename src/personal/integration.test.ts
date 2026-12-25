@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import * as nodeFs from 'node:fs'
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,6 +9,8 @@ import { MockLarkTransport } from '../mock-transport'
 import * as main from '../worker'
 import { PERSONAL_AI_MARKER } from './guard'
 import { SidecarProcess } from './sidecar-process'
+
+const { appendFileSync } = nodeFs as unknown as { appendFileSync(path: string, data: string): void }
 
 const temp: string[] = []
 afterEach(async () => {
@@ -76,6 +79,17 @@ const fixture = `
         }
         // Ordered wire marker, so tests know accept() has started for every frame.
         frame({event:'reconnecting'})
+        return
+      }
+      if (mode === 'replay') {
+        // Pushes each line the test appends to 'frames'.
+        let seen = 0
+        setInterval(() => {
+          if (!fs.existsSync('frames')) return
+          const lines = fs.readFileSync('frames', 'utf8').split('\\n').slice(0, -1)
+          for (const line of lines.slice(seen)) message(JSON.parse(line))
+          seen = lines.length
+        }, 20)
         return
       }
       if (mode === 'paired') {
@@ -152,7 +166,7 @@ async function mount(mode = 'ok', enabled = false, dir?: string, yieldWindowMs?:
   const host = mockHost({
     settings: {
       appId: 'cli_app', autoConnect: true, targetBot: 'anna', webhookUrl: 'https://bot.test/default',
-      ...(mode === 'yield' ? {
+      ...(mode === 'yield' || mode === 'replay' ? {
         allowedChatIds: 'oc_allow', allowGroupPrefixWithoutMention: true, allowOwnerInUnlistedGroups: true,
         personalWebTriggerPrefix: '/ai'
       } : {}),
@@ -163,7 +177,7 @@ async function mount(mode = 'ok', enabled = false, dir?: string, yieldWindowMs?:
   const worker = await mountWorker(main, { host })
   const engine = main.getActiveBridgeController()!.engine
   return { dataDir, calls, worker, engine, host, transport, starts: () => starts, exits: () => exits,
-    expire: () => { offset += 86_400_000 } }
+    expire: () => { offset += 86_400_000 }, advance: (ms: number) => { offset += ms } }
 }
 
 async function historyFixture(mode = 'history') {
@@ -327,6 +341,42 @@ for (const first of ['official', 'personal']) {
     await assert.rejects(access(join(dataDir, 'sends')))
   })
 }
+
+test('a yielded group message stays with the official channel when re-pushed later, offline and after a restart', async () => {
+  const { worker, transport, calls, dataDir, advance } = await mount('replay', true, undefined, 200)
+  const { code } = await worker.request('bridge.generatePairingCode')
+  await officialDm(transport, 'om_pair', '/pair ' + code)
+  await until(async () => (await worker.request('personalWeb.status')).state === 'connected')
+  const push = (frame: object) => appendFileSync(join(dataDir, 'frames'), JSON.stringify(frame) + '\n')
+  const created = Date.now()
+  const original = { message_id: '7588001122334455667', chat_id: '7412345678901234002', create_time_ms: created, text: '/anna help 想哥 out' }
+  await transport.simulateIncoming({
+    messageId: 'om_x100b7dea4416e880b241c707c1f502b', chatId: 'oc_allow', chatType: 'group',
+    senderOpenId: 'ou_owner', senderType: 'user', rawSenderType: 'user', messageType: 'text',
+    text: '/anna help 想哥 out', createTimeMs: created, rawContent: '{}', mentions: []
+  })
+  push(original)
+  const file = join(dataDir, 'yielded.json')
+  await until(() => access(file).then(() => true, () => false))
+  const saved = await readFile(file, 'utf8')
+  assert.ok(!/7588001122334455667|7412345678901234002|personal-owner|help/.test(saved))
+
+  advance(74_000)
+  transport.simulateStatus('offline')
+  push(original)
+  push({ ...original, message_id: '7588001122334455668', text: '/anna new while offline' })
+  await until(() => calls.length === 2)
+  assert.equal(calls[0].payload.message_id, 'om_x100b7dea4416e880b241c707c1f502b')
+  assert.ok(calls[1].payload.text.endsWith('new while offline'))
+  await worker.deactivate()
+
+  // The new process pushes every earlier frame again.
+  const second = await mount('replay', true, dataDir, 0)
+  push({ ...original, message_id: '7588001122334455669', text: '/anna after restart' })
+  await until(() => second.calls.length > 0)
+  assert.deepEqual(second.calls.map(c => c.payload.text.endsWith('after restart')), [true])
+  assert.equal(await readFile(file, 'utf8'), saved)
+})
 
 for (const state of ['connected', 'offline'] as const) {
   test('personal fallback completes once with official ' + state, async () => {
