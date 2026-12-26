@@ -911,7 +911,6 @@ export class BridgeEngine {
 
     let totalRequests = 0
     let notifications = 0
-    let inFlight = 0
     let completed = 0
     let failedOrTimeout = 0
     for (const r of requests) {
@@ -920,8 +919,8 @@ export class BridgeEngine {
         continue
       }
       totalRequests++
-      if (r.status === 'received' || r.status === 'dispatched') inFlight++
-      else if (r.outcome === 'completed') completed++
+      if (r.status === 'received' || r.status === 'dispatched') continue
+      if (r.outcome === 'completed') completed++
       else if (r.outcome === 'failed' || r.outcome === 'timeout' || r.status === 'failed' || r.status === 'timeout') {
         failedOrTimeout++
       }
@@ -936,7 +935,7 @@ export class BridgeEngine {
         ids.map((id) => maskFeishuId(id) ?? '')
       ])
     )
-    const threads = this.store.listThreads()
+    const threads = this.store.listThreads(10)
     // Public projection: the panel never receives raw Feishu open_ids, nor DM chat_ids. Group
     // chat_ids stay visible: the Owner needs them to manage the allowlist.
     const connection = this.getConnectionSnapshot()
@@ -994,13 +993,13 @@ export class BridgeEngine {
       recentRequests,
       stats: {
         totalRequests,
-        inFlight,
+        inFlight: this.store.countInFlightRequests(),
         completed,
         failedOrTimeout,
         notifications,
         dedupedMessages: this.store.dedupeCount(),
         bindingsCount: this.store.countBindings(),
-        threadsCount: threads.length
+        threadsCount: this.store.countThreads()
       },
       allowedGroups: groups.map((g) => ({
         chatId: g.chatId,
@@ -1012,7 +1011,7 @@ export class BridgeEngine {
         allowGroupMembers: memberChats.includes(g.chatId) ? true : undefined
       })),
       discoveredGroups: this.store.listDiscoveredGroups(),
-      threads: threads.slice(0, 10).map((t) => ({
+      threads: threads.map((t) => ({
         conversationKey: t.conversationKey,
         chatName: this.store.getChatName(t.chatId)?.name,
         targetBot: t.targetBot,
@@ -3429,7 +3428,7 @@ export class BridgeEngine {
     const itemAction = action.value.action
     if (!isItemAction(itemAction)) return { response: toastOnly('error', '无法识别这个按钮') }
     const thread = action.messageId
-      ? this.store.listThreads().find((t) => t.itemCard?.messageId === action.messageId)
+      ? this.store.findThreadByItemCard(action.messageId)
       : undefined
     if (!thread || (action.chatId !== undefined && action.chatId !== thread.chatId)) {
       return { response: toastOnly('error', '这张事项卡已失效') }

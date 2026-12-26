@@ -547,6 +547,15 @@ export class BridgeStore {
       .map((item) => structuredClone(item))
   }
 
+  /** Requests still waiting for their Bot, over every record: active ones can be older than the display cap. */
+  countInFlightRequests(): number {
+    let count = 0
+    for (const r of this.requestsMap.values()) {
+      if (r.kind !== 'notify' && (r.status === 'received' || r.status === 'dispatched')) count++
+    }
+    return count
+  }
+
   /** Newest-first history, capped for display. */
   listRequests(limit = MAX_REQUEST_RECORDS): BridgeRequestRecord[] {
     return Array.from(this.requestsMap.values())
@@ -613,10 +622,26 @@ export class BridgeStore {
     return undefined
   }
 
-  /** Newest first. */
-  listThreads(): ThreadBinding[] {
+  /** The thread whose item card is this message; the first one `listThreads` would return. */
+  findThreadByItemCard(messageId: string): ThreadBinding | undefined {
+    let newest: ThreadBinding | undefined
+    for (const item of this.threadsMap.values()) {
+      if (item.itemCard?.messageId !== messageId) continue
+      // Strictly newer: on a tie the earlier entry wins, as in the stable sort of `listThreads`.
+      if (!newest || item.updatedAt > newest.updatedAt) newest = item
+    }
+    return newest ? structuredClone(newest) : undefined
+  }
+
+  countThreads(): number {
+    return this.threadsMap.size
+  }
+
+  /** Newest first; every thread unless a display `limit` is given. */
+  listThreads(limit?: number): ThreadBinding[] {
     return Array.from(this.threadsMap.values())
       .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, limit)
       .map((item) => structuredClone(item))
   }
 
