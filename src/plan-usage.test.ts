@@ -252,9 +252,19 @@ test('runCommand kills the whole process group on timeout and refuses oversized 
   const spec = { args: [], env: { PATH: '/usr/bin:/bin' }, cwd: home, maxBytes: 1000 }
   // The grandchild ignores SIGTERM: only the group SIGKILL ends it.
   const stubborn = await writeScript(home, 'stubborn.sh', `(trap '' TERM; echo $$ > pid; while :; do sleep 0.05; date +%s%N > beat; done) &\nwait`)
-  await assert.rejects(runCommand({ ...spec, command: stubborn, timeoutMs: 400 }), /超时/)
-  await new Promise((resolve) => setTimeout(resolve, 1500))
   const beat = join(home, 'beat')
+  let settled = false
+  const timedOut = assert.rejects(runCommand({ ...spec, command: stubborn, timeoutMs: 2000 }), /超时/)
+    .finally(() => { settled = true })
+  // The grandchild must be seen running first: one that never started would also stay quiet.
+  let started = false
+  while (!started && !settled) {
+    started = (await readFile(beat, 'utf8').catch(() => '')) !== ''
+    if (!started) await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  await timedOut
+  assert.ok(started, 'the grandchild wrote a heartbeat before the timeout')
+  await new Promise((resolve) => setTimeout(resolve, 1500))
   await writeFile(beat, 'quiet')
   await new Promise((resolve) => setTimeout(resolve, 300))
   assert.equal(await readFile(beat, 'utf8'), 'quiet')

@@ -25,7 +25,7 @@ import { createSafeSdkLogger, FeishuNodeSdkTransport } from './lark/node-sdk-tra
 import { fallbackReplyUuid, type LarkIncomingMessage, type LarkMessageItem, type LarkTransport } from './lark/types'
 import { MockLarkTransport } from './mock-transport'
 import { BridgeStore, STORAGE_KEYS } from './store'
-import type { BridgeRequestRecord, BridgeSettings, OwnerPairingState } from './types'
+import type { BridgeRequestRecord, BridgeSettings, OwnerPairingState, ThreadBinding } from './types'
 
 const OWNER = 'ou_fixture_owner'
 const OWNER_DM = 'oc_fixture_dm'
@@ -1195,4 +1195,65 @@ test('R3-P2: serialized reference content (blocks + joining newline) stays withi
   const lines = composePromptWithContext('', ctx, true).split('\n')
   const content = lines.slice(lines.indexOf(UNTRUSTED_CONTEXT_OPEN) + 1, lines.indexOf(UNTRUSTED_CONTEXT_CLOSE)).join('\n')
   assert.equal(Array.from(content).length, CONTEXT_LIMITS.maxRunesTotal)
+})
+
+test('snapshot: an active request older than the 50 displayed ones still counts as in flight', async () => {
+  const h = await harness()
+  const base: Omit<BridgeRequestRecord, 'requestId' | 'messageId' | 'status' | 'createdAt'> = {
+    chatId: GROUP,
+    chatType: 'group',
+    conversationKey: 'k',
+    senderOpenId: OWNER,
+    rawText: 'x',
+    promptText: 'x',
+    targetBot: 'Agent',
+    progressHistory: [],
+    updatedAt: 0,
+    deadlineAt: Number.MAX_SAFE_INTEGER
+  }
+  await h.store.saveRequest({ ...base, requestId: 'req_active', messageId: 'om_active', status: 'dispatched', createdAt: 1 })
+  // An unfinished notification is not a request in flight.
+  await h.store.saveRequest({ ...base, requestId: 'req_notify', messageId: 'om_notify', kind: 'notify', status: 'dispatched', createdAt: 2 })
+  for (let i = 0; i < 50; i++) {
+    await h.store.saveRequest({
+      ...base, requestId: `req_done_${i}`, messageId: `om_done_${i}`,
+      status: i % 2 ? 'posted' : 'completed', outcome: 'completed', createdAt: 10 + i
+    })
+  }
+  const snapshot = h.engine.getSnapshot()
+  assert.equal(snapshot.recentRequests.length, 50)
+  assert.equal(snapshot.recentRequests.some((r) => r.requestId === 'req_active'), false, 'outside the display window')
+  assert.equal(snapshot.stats.inFlight, 1)
+  assert.equal(snapshot.stats.totalRequests, 50, 'the other counters still describe the displayed records')
+  h.engine.dispose()
+})
+
+test('store: bounded thread lists and item-card lookups match the full newest-first list', async () => {
+  const h = await harness()
+  const save = (id: string, messageId: string, updatedAt: number) => h.store.saveThread({
+    conversationKey: id, tenantAppScope: 'app', chatId: GROUP, threadId: `omt_${id}`, anchorMessageId: `om_${id}`,
+    targetBot: 'Agent', createdAt: 1, updatedAt,
+    itemCard: { messageId, spec: { title: id, status: 'in_progress' }, updatedAt }
+  } satisfies ThreadBinding)
+  await save('old', 'om_shared', 1)
+  await save('tie_first', 'om_shared', 5)
+  await save('tie_second', 'om_shared', 5)
+  for (let i = 0; i < 12; i++) await save(`other_${i}`, `om_other_${i}`, 3 + (i % 4))
+
+  const all = h.store.listThreads()
+  assert.equal(all.length, 15, 'no limit: every thread, as recovery needs')
+  assert.deepEqual(h.store.listThreads(10), all.slice(0, 10))
+  for (const id of ['om_shared', 'om_other_3', 'om_missing']) {
+    assert.deepEqual(h.store.findThreadByItemCard(id), all.find((t) => t.itemCard?.messageId === id))
+  }
+  assert.equal(h.store.findThreadByItemCard('om_shared')?.conversationKey, 'tie_first')
+
+  const copy = h.store.findThreadByItemCard('om_shared')!
+  copy.itemCard!.spec.title = 'changed'
+  assert.equal(h.store.getThread('tie_first')?.itemCard?.spec.title, 'tie_first', 'callers get a copy')
+
+  const snapshot = h.engine.getSnapshot()
+  assert.equal(snapshot.stats.threadsCount, 15)
+  assert.deepEqual(snapshot.threads?.map((t) => t.conversationKey), all.slice(0, 10).map((t) => t.conversationKey))
+  h.engine.dispose()
 })

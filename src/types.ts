@@ -755,6 +755,7 @@ export interface RequestSummary {
 
 export interface BridgeStats {
   totalRequests: number
+  /** Active requests over all stored records, not only the recent ones. */
   inFlight: number
   completed: number
   failedOrTimeout: number
