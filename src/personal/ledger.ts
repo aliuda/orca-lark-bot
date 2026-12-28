@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import * as nodeFs from 'node:fs'
 import { dirname, join, basename } from 'node:path'
 import { PERSONAL_MESSAGE_MAX_AGE_MS, PERSONAL_MAX_FUTURE_SKEW_MS, redactPersonalLog } from './guard'
@@ -7,6 +8,7 @@ import { PERSONAL_MESSAGE_MAX_AGE_MS, PERSONAL_MAX_FUTURE_SKEW_MS, redactPersona
 const {
   closeSync,
   chmodSync,
+  constants,
   existsSync,
   fsyncSync,
   lstatSync,
@@ -18,12 +20,13 @@ const {
   writeFileSync
 } = nodeFs as unknown as {
   closeSync(fd: number): void
+  constants: { O_RDONLY: number; O_CREAT: number; O_EXCL: number; O_NOFOLLOW?: number; O_NONBLOCK?: number }
   chmodSync(path: string, mode: number): void
   existsSync(path: string): boolean
   fsyncSync(fd: number): void
   lstatSync(path: string): { isFile(): boolean; size: number; nlink: number }
   mkdirSync(path: string, options?: { recursive?: boolean; mode?: number }): unknown
-  openSync(path: string, flags: string, mode?: number): number
+  openSync(path: string, flags: string | number, mode?: number): number
   readFileSync(path: string, encoding: 'utf8'): string
   renameSync(oldPath: string, newPath: string): void
   rmSync(path: string, options?: { force?: boolean }): void
@@ -39,6 +42,8 @@ export interface PersonalDeliveryRecord {
   updatedAt: number
   replyMessageId?: string
   reason?: string
+  /** Unique per acquisition. Absent in entries written by older versions. */
+  claim?: string
 }
 
 export interface PersonalLedgerSnapshot {
@@ -50,6 +55,8 @@ export interface PersonalLedgerSnapshot {
 export interface PersonalLedgerStore {
   load(): PersonalLedgerSnapshot | undefined | null
   save(snapshot: PersonalLedgerSnapshot): void
+  /** Runs a load and save with no other writer in between, or throws without running it. */
+  exclusive<T>(run: () => T): T
 }
 
 export interface PersonalDeliveryLedgerOptions {
@@ -61,6 +68,9 @@ export interface PersonalDeliveryLedgerOptions {
 }
 
 const DEFAULT_MAX_ENTRIES = 2000
+/** BSD open-and-flock flag, which Node passes through but does not name. */
+const O_EXLOCK = 0x20
+const HAS_EXLOCK = (process as unknown as { platform: string }).platform === 'darwin'
 const STATUSES = new Set<PersonalDeliveryStatus>(['pending', 'sent', 'uncertain', 'failed_before_send'])
 
 function errorCode(error: unknown): string | undefined {
@@ -113,7 +123,7 @@ export function writePrivateJson(filePath: string, value: unknown): void {
 export class JsonPersonalLedgerStore implements PersonalLedgerStore {
   readonly filePath: string
 
-  constructor(filePath: string) {
+  constructor(filePath: string, private readonly kernelLock = HAS_EXLOCK) {
     if (!filePath.trim()) throw new Error('Personal ledger path is empty')
     this.filePath = filePath
   }
@@ -133,6 +143,22 @@ export class JsonPersonalLedgerStore implements PersonalLedgerStore {
 
   save(snapshot: PersonalLedgerSnapshot): void {
     writePrivateJson(this.filePath, snapshot)
+  }
+
+  /**
+   * Never waits. On macOS the kernel drops the lock with its holder. Elsewhere the lock is the file
+   * itself, and one left by a crash refuses every change until it is removed by hand: guessing that a
+   * lock is stale could let two writers in, and a lost reply is better than a duplicate.
+   */
+  exclusive<T>(run: () => T): T {
+    mkdirSync(dirname(this.filePath), { recursive: true, mode: 0o700 })
+    const { O_RDONLY, O_CREAT, O_EXCL, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = constants
+    const path = this.filePath + '.lock'
+    const fd = openSync(path, O_RDONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | (this.kernelLock ? O_EXLOCK : O_EXCL), 0o600)
+    try { return run() } finally {
+      closeSync(fd)
+      if (!this.kernelLock) try { rmSync(path, { force: true }) } catch { /* Stays locked. */ }
+    }
   }
 }
 
@@ -168,10 +194,20 @@ function normalizeSnapshot(value: unknown): PersonalLedgerSnapshot {
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
       ...(typeof record.replyMessageId === 'string' ? { replyMessageId: record.replyMessageId } : {}),
-      ...(typeof record.reason === 'string' ? { reason: record.reason.slice(0, 500) } : {})
+      ...(typeof record.reason === 'string' ? { reason: record.reason.slice(0, 500) } : {}),
+      ...(typeof record.claim === 'string' ? { claim: record.claim.slice(0, 64) } : {})
     })
   }
   return { version: 1, entries }
+}
+
+function evictable(record: PersonalDeliveryRecord, now: number): boolean {
+  return record.status === 'failed_before_send' ||
+    (record.status === 'sent' && now - record.createdAt > PERSONAL_MESSAGE_MAX_AGE_MS + PERSONAL_MAX_FUTURE_SKEW_MS)
+}
+
+function settled(record: PersonalDeliveryRecord): boolean {
+  return record.status === 'sent' || record.status === 'uncertain'
 }
 
 /**
@@ -180,9 +216,15 @@ function normalizeSnapshot(value: unknown): PersonalLedgerSnapshot {
  * There is deliberately no timeout-based unlock. Only `releaseOnlyIfNeverAttempted` can release a
  * pending claim, and only before transport attempted delivery. When every eviction candidate is a
  * live pending/uncertain lock, a new message is refused rather than deleting that protection.
+ *
+ * Workers can overlap on a restart, so every change is applied to the current file, under the store's
+ * lock, and only to a claim that this instance acquired itself. Reloading never forgets a lock.
  */
 export class PersonalDeliveryLedger {
+  /** Last known file contents, refreshed by every write. */
   private records = new Map<string, PersonalDeliveryRecord>()
+  /** Claim ID by message, only for claims acquired here. Loaded records belong to another worker. */
+  private readonly claims = new Map<string, string>()
   private readonly store?: PersonalLedgerStore
   private readonly maxEntries: number
   private readonly now: () => number
@@ -195,7 +237,7 @@ export class PersonalDeliveryLedger {
 
     const snapshot = this.store?.load()
     if (snapshot) {
-      for (const record of snapshot.entries) this.records.set(record.messageId, { ...record })
+      for (const record of snapshot.entries) this.records.set(record.messageId, record)
     }
   }
 
@@ -219,26 +261,38 @@ export class PersonalDeliveryLedger {
 
   /** Atomically creates/reloads the durable pending claim before any network send. */
   acquireSendLock(messageId: string): boolean {
-    if (!messageId) return false
-    const existing = this.records.get(messageId)
-    if (existing && existing.status !== 'failed_before_send') return false
+    if (!messageId || this.isLocked(messageId)) return false
+    try {
+      return this.exclusive(() => this.acquire(messageId))
+    } catch {
+      // A lock that could not be persisted must not permit an at-most-once send attempt. It may
+      // still be on disk (a failed fsync after the rename), so remember whatever is there.
+      try { this.records = this.latest() } catch { /* Keep the last known locks. */ }
+      return false
+    }
+  }
 
-    const next = this.clone()
+  private acquire(messageId: string): boolean {
+    const next = this.latest()
+    const existing = next.get(messageId)
+    if (existing && existing.status !== 'failed_before_send') {
+      this.records = next
+      return false
+    }
     const timestamp = this.now()
+    const claim = randomUUID()
     if (existing) {
       next.set(messageId, {
         ...existing,
         status: 'pending',
         updatedAt: timestamp,
         replyMessageId: undefined,
-        reason: undefined
+        reason: undefined,
+        claim
       })
     } else {
       while (next.size >= this.maxEntries) {
-        const oldestEvictable = [...next.values()].find(
-          (record) => record.status === 'failed_before_send' ||
-            (record.status === 'sent' && timestamp - record.createdAt > PERSONAL_MESSAGE_MAX_AGE_MS + PERSONAL_MAX_FUTURE_SKEW_MS)
-        )
+        const oldestEvictable = [...next.values()].find(record => evictable(record, timestamp))
         if (!oldestEvictable) return false
         next.delete(oldestEvictable.messageId)
       }
@@ -246,17 +300,15 @@ export class PersonalDeliveryLedger {
         messageId,
         status: 'pending',
         createdAt: timestamp,
-        updatedAt: timestamp
+        updatedAt: timestamp,
+        claim
       })
     }
 
-    try {
-      this.commit(next)
-      return true
-    } catch {
-      // A lock that could not be persisted must not permit an at-most-once send attempt.
-      return false
-    }
+    this.commit(next)
+    this.claims.set(messageId, claim)
+    for (const id of this.claims.keys()) if (!next.has(id)) this.claims.delete(id)
+    return true
   }
 
   markSent(messageId: string, replyMessageId?: string): void {
@@ -279,35 +331,58 @@ export class PersonalDeliveryLedger {
   }
 
   /** Releases only a never-attempted pending claim; sent/uncertain records stay permanently locked. */
-  releaseOnlyIfNeverAttempted(messageId: string): boolean {
-    const record = this.records.get(messageId)
-    if (!record || record.status !== 'pending') return false
-    this.update(messageId, (current) => ({
+  releaseOnlyIfNeverAttempted(messageId: string, reason?: string): boolean {
+    return this.update(messageId, (current) => current.status === 'pending' && ({
       ...current,
       status: 'failed_before_send',
-      updatedAt: this.now()
+      updatedAt: this.now(),
+      ...(reason ? { reason: redactPersonalLog(reason).slice(0, 500) } : {})
     }))
-    return true
-  }
-
-  /** Explicit durable flush for custom stores; mutations already call save synchronously. */
-  flush(): void {
-    this.persist()
   }
 
   private update(
     messageId: string,
-    change: (record: PersonalDeliveryRecord) => PersonalDeliveryRecord
-  ): void {
-    const existing = this.records.get(messageId)
-    if (!existing || !messageId) return
-    const next = this.clone()
-    next.set(messageId, change(existing))
-    this.commit(next)
+    change: (record: PersonalDeliveryRecord) => PersonalDeliveryRecord | false
+  ): boolean {
+    const claim = this.claims.get(messageId)
+    if (!claim) return false
+    return this.exclusive(() => {
+      const next = this.latest()
+      const current = next.get(messageId)
+      const changed = current?.claim === claim && change(current)
+      if (!changed) {
+        this.records = next
+        return false
+      }
+      next.set(messageId, changed)
+      try {
+        this.commit(next)
+      } catch (error) {
+        // The rename can land before its fsync fails. Losing it later only restores the pending lock.
+        const saved = this.latest()
+        const record = saved.get(messageId)
+        if (record?.claim !== claim || record.status !== changed.status) throw error
+        this.records = saved
+      }
+      return true
+    })
   }
 
-  private clone(): Map<string, PersonalDeliveryRecord> {
-    return new Map(this.records)
+  private exclusive<T>(run: () => T): T {
+    return this.store ? this.store.exclusive(run) : run() // Without a store there is no other writer.
+  }
+
+  private latest(): Map<string, PersonalDeliveryRecord> {
+    const snapshot = this.store?.load()
+    if (!snapshot) return new Map(this.records)
+    const latest = new Map(snapshot.entries.map(record => [record.messageId, record]))
+    const now = this.now()
+    for (const [id, known] of this.records) {
+      const saved = latest.get(id)
+      // The file wins, unless it lost a lock that still matters or undid a final state.
+      if (saved ? settled(known) && !settled(saved) : !evictable(known, now)) latest.set(id, known)
+    }
+    return latest
   }
 
   private commit(next: Map<string, PersonalDeliveryRecord>): void {
@@ -316,7 +391,7 @@ export class PersonalDeliveryLedger {
     this.records = next
   }
 
-  private persist(records = this.records): void {
+  private persist(records: Map<string, PersonalDeliveryRecord>): void {
     if (!this.store) return
     const entries = [...records.values()].map((record) => ({ ...record }))
     this.store.save({ version: 1, entries })

@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
+from adapter import SendError  # Loads only the standard library; larkx waits for verification.
 from installer import InstallError, ensure_data_dir, install_upstream, verify_installed
 
 PROTOCOL_VERSION = 1
@@ -92,10 +93,10 @@ class Sidecar:
 
     # ---------- output and logs ----------
 
-    def log(self, event: str, level: str = "info") -> None:
+    def log(self, event: str, level: str = "info", **fields: str) -> None:
         try:
             line = json.dumps(
-                {"type": "log", "level": level, "event": event},
+                {"type": "log", "level": level, "event": event, **fields},
                 separators=(",", ":"),
                 ensure_ascii=False,
             )
@@ -402,14 +403,13 @@ class Sidecar:
                 if key not in response and command != "chat_history":
                     response[key] = value
             return response
-        except InstallError as error:
+        except (InstallError, SidecarError, SendError) as error:
+            self.log("command_failed:" + command, level="error", **error.as_dict())
             return self._error_response(request_id, error)
-        except SidecarError as error:
-            return self._error_response(request_id, error)
-        except Exception:
+        except Exception as error:
             # Never include third-party exception text: it could contain cookies,
             # tokens, request headers, or message/session payloads.
-            self.log("command_failed:" + command, level="error")
+            self.log("command_failed:" + command, level="error", code="INTERNAL_ERROR", message=type(error).__name__)
             return self._error_response(
                 request_id,
                 SidecarError("INTERNAL_ERROR", "command failed without exposing sensitive details"),

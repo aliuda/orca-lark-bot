@@ -7,7 +7,8 @@ import type { BridgeSettings, PersonalWebLogin, PersonalWebStatus } from '../typ
 import { PersonalDeliveryLedger } from './ledger'
 import type { OfficialYield } from './official-yield'
 import { personalUnavailable, PersonalRequests, type PersonalCallbacks } from './requests'
-import { SidecarProcess, startPython, type Frame } from './sidecar-process'
+import { SidecarLog } from './sidecar-log'
+import { SidecarError, SidecarProcess, startPython, type Frame } from './sidecar-process'
 import { YieldTombstones } from './yield-tombstones'
 
 export interface SidecarOptions {
@@ -106,7 +107,7 @@ export class SidecarManager implements PersonalCallbacks {
             if (this.current.enabled) this.launch()
           }, delay)
         }
-      })
+      }, new SidecarLog(join(this.dir, 'sidecar.log')))
       phase = 'install'
       const install = await child.request('install', {}, 90_000)
       if (install.installed !== true) throw new Error()
@@ -185,9 +186,11 @@ export class SidecarManager implements PersonalCallbacks {
           return child.request('chat_history', params, params.light ? 2500 : 21_000)
         },
         send: async (params: Frame) => {
-          if (this.child !== child) throw new Error()
+          if (this.child !== child) throw new SidecarError('SIDECAR_UNAVAILABLE', 'command was not written', true)
           const result = await child.request('send_reply', params, 20_000)
-          if (result.sent !== true || typeof result.message_id !== 'string' || !result.message_id.trim()) throw new Error()
+          if (result.sent !== true || typeof result.message_id !== 'string' || !result.message_id.trim()) {
+            throw new SidecarError('INVALID_RESPONSE', 'send response has no message id')
+          }
         }
       })
       const state = this.openingState ?? (result.reconnecting === true ? 'reconnecting' : 'connected')
