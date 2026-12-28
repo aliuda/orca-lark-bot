@@ -8,7 +8,8 @@ import type { BotDispatchPayload } from '../bot/webhook-dispatcher'
 import { MockLarkTransport } from '../mock-transport'
 import * as main from '../worker'
 import { PERSONAL_AI_MARKER } from './guard'
-import { SidecarProcess } from './sidecar-process'
+import { PersonalDeliveryLedger } from './ledger'
+import { SidecarError, SidecarProcess } from './sidecar-process'
 
 const { appendFileSync } = nodeFs as unknown as { appendFileSync(path: string, data: string): void }
 
@@ -132,6 +133,16 @@ const fixture = `
     } else if (cmd === 'send_reply') {
       fs.appendFileSync('sends', JSON.stringify(params)+'\\n')
       if (mode === 'uncertain') process.exit(2)
+      if (mode.startsWith('send:')) {
+        console.error(JSON.stringify({type:'log', event:'command_failed:send_reply', code:mode.slice(5), message:params.text}))
+        const code = mode.slice(5).split('+')[0]
+        const message = code === 'HTTP_ERROR' ? 'HTTP 502' : params.text + ' HTTP 502 token=private-fixture-data'
+        const refusal = {type:'response', id, ok:false, error:{code, message}, code}
+        return frame({...refusal, ...{
+          receipt:{result:{sent:true, message_id:'posted'}}, mismatch:{code:'HTTP_TIMEOUT'},
+          notfalse:{ok:'false'}, untyped:{type:undefined}, extra:{error:{code, message, message_id:'posted'}}
+        }[mode.split('+')[1]]})
+      }
       ok({sent:true,message_id:'posted'})
     } else process.exit(3)
   })
@@ -511,7 +522,16 @@ test('crash during send auto-restarts without replaying the send or accepting st
   await until(() => first.calls.length >= 2)
   const requestId = first.calls[0].payload.request_id
   const input = { requestId, answer:'one attempt' }
+  // Another worker takes over and answers a message before this one notices that its sidecar died.
+  const newer = new PersonalDeliveryLedger(join(first.dataDir, 'ledger.json'))
+  assert.equal(newer.acquireSendLock('newer'), true)
+  newer.markSent('newer')
   assert.equal((await first.engine.handleBotComplete(input)).code, 'unavailable')
+  assert.equal(new PersonalDeliveryLedger(join(first.dataDir, 'ledger.json')).status('newer'), 'sent')
+  const entries = JSON.parse(await readFile(join(first.dataDir, 'ledger.json'), 'utf8')).entries
+  assert.deepEqual(entries.filter((e: { reason?: string }) => e.reason).map((e: { status: string, reason: string }) => [e.status, e.reason]),
+    [['uncertain', 'SIDECAR_STOPPED: sidecar stopped before responding']])
+  assert.match(await readFile(join(first.dataDir, 'sidecar.log'), 'utf8'), /sidecar_exited code=2 signal=null/)
   assert.deepEqual(await first.engine.handleBotComplete(input), {
     ok: false, code: 'unavailable', message: 'Personal Web sidecar is not connected.'
   })
@@ -528,6 +548,45 @@ test('crash during send auto-restarts without replaying the send or accepting st
   assert.equal(second.exits(), 1)
   assert.equal((await readFile(join(first.dataDir, 'sends'), 'utf8')).trim().split('\n').length, 1)
 })
+
+for (const [code, status] of [
+  ['INVALID_PARAMS', 'failed_before_send'], ['PRE_SEND_FAILED', 'failed_before_send'],
+  ['HTTP_TIMEOUT', 'uncertain'], ['HTTP_ERROR', 'uncertain'], ['HTTP_FAILED', 'uncertain'],
+  ['DECODE_FAILED', 'uncertain'], ['GATEWAY_REJECTED', 'uncertain'], ['EMPTY_MESSAGE_ID', 'uncertain'],
+  ['INTERNAL_ERROR', 'uncertain'], ['bad code private-fixture-data', 'uncertain'], ['PRIVATE_WORD', 'uncertain'],
+  // The command was already written, so host-only codes and contradictory refusals prove nothing.
+  ['SIDECAR_UNAVAILABLE', 'uncertain'], ['IPC_TIMEOUT', 'uncertain'], ['PRE_SEND_FAILED+receipt', 'uncertain'],
+  ['PRE_SEND_FAILED+mismatch', 'uncertain'], ['INVALID_PARAMS+notfalse', 'uncertain'],
+  ['INVALID_PARAMS+untyped', 'uncertain'], ['INVALID_STATE+extra', 'uncertain']
+]) {
+  test('send failure ' + code + ' is recorded as ' + status + ' with a redacted reason', async () => {
+    const first = await mount('send:' + code, true)
+    await until(() => first.calls.length >= 2)
+    const { request_id: requestId } = first.calls[0].payload
+    const input = { requestId, answer: 'confidential answer\nconfidential second line\nValueError: confidential' }
+    const outcome = await first.engine.handleBotComplete(input)
+    assert.equal(outcome.code, 'unavailable')
+    assert.match(String(outcome.message), status === 'uncertain' ? /Do not retry/ : /was not sent/)
+    assert.equal((await first.engine.handleBotComplete(input)).code, 'already_settled')
+    const ledger = await readFile(join(first.dataDir, 'ledger.json'), 'utf8')
+    const settled = JSON.parse(ledger).entries.filter((e: { status: string }) => e.status !== 'pending')
+    assert.equal(settled.length, 1)
+    assert.equal(settled[0].status, status)
+    const expected = code.includes('+') ? 'INVALID_RESPONSE'
+      : /^(bad|PRIVATE|SIDECAR|IPC)/.test(code) ? 'UNKNOWN_ERROR' : code
+    assert.equal(settled[0].reason, expected + (code === 'HTTP_ERROR' ? ': HTTP 502' : ''))
+    const log = await readFile(join(first.dataDir, 'sidecar.log'), 'utf8')
+    assert.ok(log.includes('command_failed:send_reply ' + (code.includes('+') ? 'UNKNOWN_ERROR' : expected) + '\n'))
+    assert.ok(!/private|confidential/i.test(ledger + log))
+    await first.worker.deactivate()
+
+    // Only a definitive pre-send failure lets the same Feishu message trigger again.
+    const second = await mount('ok', true, first.dataDir, 0)
+    await until(async () => (await second.worker.request('personalWeb.status')).state === 'connected')
+    await new Promise(resolve => setTimeout(resolve, 100))
+    assert.equal(second.calls.length, status === 'uncertain' ? 0 : 1)
+  })
+}
 
 for (const mode of ['missing', 'crash', 'hang']) {
   test('personal ' + mode + ' leaves official pairing and delivery operational, unload reaps child', async () => {
@@ -759,8 +818,13 @@ test('unanswered send command times out once and never writes a second command',
   `], {cwd: directory})
   const pipe = new SidecarProcess(child, () => {}, () => {})
   try {
-    await assert.rejects(pipe.request('send_reply', {}, 350))
+    await assert.rejects(pipe.request('send_reply', {}, 350),
+      error => error instanceof SidecarError && error.code === 'IPC_TIMEOUT' && !error.beforeSend)
     await until(() => access(join(directory, 'calls')).then(() => true, () => false))
+    assert.equal((await readFile(join(directory, 'calls'), 'utf8')).trim().split('\n').length, 1)
+    const written = pipe.request('send_reply', {}, 5000)
+    void pipe.stop()
+    await assert.rejects(written, error => error instanceof SidecarError && error.code === 'SIDECAR_STOPPED' && !error.beforeSend)
+    assert.throws(() => pipe.request('send_reply'), error => error instanceof SidecarError && error.code === 'SIDECAR_UNAVAILABLE' && error.beforeSend)
   } finally { await pipe.stop() }
-  assert.equal((await readFile(join(directory, 'calls'), 'utf8')).trim().split('\n').length, 1)
 })

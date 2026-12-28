@@ -7,7 +7,7 @@ from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
-from adapter import LarkXAdapter, live_message
+from adapter import LarkXAdapter, SendError, live_message
 
 
 class AdapterTests(unittest.TestCase):
@@ -19,6 +19,7 @@ class AdapterTests(unittest.TestCase):
             content="@Owner check", content_data={},
         )
         self.proto = Mock()
+        self.proto.Packet.FromString.return_value = SimpleNamespace(status=0, payload=b"")
         self.adapter = object.__new__(LarkXAdapter)
         self.adapter.closing = False
         self.adapter.client = self.adapter.loop = self.adapter.task = None
@@ -316,11 +317,67 @@ class AdapterTests(unittest.TestCase):
         client.is_thread_chat.return_value = False
         self.adapter.builders, self.adapter.ids = Mock(), Mock()
         client._gateway_post.side_effect = TimeoutError()
-        with self.assertRaises(TimeoutError):
+        with self.assertRaises(SendError) as caught:
             self.adapter.send_reply("chat", "answer [AI回复]", "root", "parent")
+        self.assertEqual(caught.exception.code, "HTTP_TIMEOUT")
         request = self.proto.PutMessageRequest.FromString.return_value
         self.assertEqual((request.rootId, request.parentId), ("root", "parent"))
         self.assertIs(request.isReplyInThread, True)
         client._gateway_post.assert_called_once()
         client.mark_read.assert_not_called()
         client.send_msg.assert_not_called()
+
+    def failed_send(self, **setup):
+        client = self.adapter.client = Mock()
+        client.is_thread_chat.return_value = False
+        self.adapter.builders, self.adapter.ids = Mock(), Mock()
+        client.is_thread_chat.side_effect = setup.get("lookup")
+        client._gateway_post.side_effect = setup.get("post")
+        decode = self.adapter.builders.decode_put_message_response
+        decode.side_effect, decode.return_value = setup.get("decode"), setup.get("message_id", "")
+        self.proto.Packet.FromString.return_value = SimpleNamespace(
+            status=setup.get("status", 0), payload=b"private body")
+        with self.assertRaises(SendError) as caught:
+            self.adapter.send_reply("chat", "private body [AI回复]", "root", "parent")
+        error = caught.exception
+        self.assertNotRegex(str(error.as_dict()), "private|cookie")
+        self.assertIsNone(error.__cause__)
+        return error, client._gateway_post
+
+    def test_failures_before_the_post_never_dispatch(self):
+        error, post = self.failed_send(lookup=ValueError("private cookie"))
+        self.assertEqual(error.as_dict(), {"code": "PRE_SEND_FAILED", "message": "ValueError"})
+        post.assert_not_called()
+
+    def test_failures_from_the_post_on_are_distinct_and_never_pre_send(self):
+        # Same shape as requests: Timeout is an IOError, and an error response is falsy.
+        class Timeout(IOError):
+            pass
+
+        class ReadTimeout(Timeout):
+            pass
+
+        class Response:
+            status_code = 502
+
+            def __bool__(self):
+                return False
+
+        class HTTPError(IOError):
+            response = Response()
+
+        for setup, code, message in [
+            (dict(post=ReadTimeout("private cookie")), "HTTP_TIMEOUT", "ReadTimeout"),
+            (dict(post=ConnectionResetError("private")), "HTTP_FAILED", "ConnectionResetError"),
+            (dict(post=HTTPError("private cookie")), "HTTP_ERROR", "HTTP 502"),
+            (dict(decode=ValueError("private")), "DECODE_FAILED", "ValueError"),
+            (dict(), "EMPTY_MESSAGE_ID", "gateway status 0, payload 12 bytes"),
+            (dict(message_id="-1"), "EMPTY_MESSAGE_ID", "gateway status 0, payload 12 bytes"),
+            (dict(status=403), "GATEWAY_REJECTED", "gateway status 403, payload 12 bytes"),
+            (dict(status=403, message_id="789"), "GATEWAY_REJECTED", "gateway status 403, payload 12 bytes"),
+            (dict(status=403, decode=ValueError("private")), "GATEWAY_REJECTED", "gateway status 403, payload 12 bytes"),
+        ]:
+            with self.subTest(code=code, setup=setup):
+                error, post = self.failed_send(**setup)
+                self.assertEqual(error.as_dict(), {"code": code, "message": message})
+                post.assert_called_once()

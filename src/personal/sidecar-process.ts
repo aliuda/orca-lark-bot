@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { join } from 'node:path'
+import { diagnosticCode, diagnosticDetail, type SidecarLog } from './sidecar-log'
 
 export type Frame = Record<string, unknown>
 type Pending = {
@@ -10,6 +11,30 @@ type Pending = {
 
 const MAX_LINE = 256 * 1024
 const MAX_PENDING = 32
+
+/** Codes the sidecar raises only while the send is certainly undispatched. Host codes never belong here. */
+const BEFORE_SEND = new Set(['INVALID_PARAMS', 'INVALID_STATE', 'PRE_SEND_FAILED'])
+
+/** `code` and `message` are allowlisted or static. `beforeSend` is true only with proof, never by default. */
+export class SidecarError extends Error {
+  constructor(readonly code: string, message: string, readonly beforeSend = false) {
+    super(message)
+  }
+}
+
+function hasOnly(value: Frame, keys: string): boolean {
+  return Object.keys(value).sort().join() === keys
+}
+
+/** Only an exact, self-consistent refusal can prove that nothing was sent. */
+function commandError(frame: Frame): SidecarError {
+  const error = isFrame(frame.error) ? frame.error : {}
+  const exact = frame.type === 'response' && frame.ok === false && frame.code === error.code &&
+    hasOnly(frame, 'code,error,id,ok,type') && hasOnly(error, 'code,message') && typeof error.message === 'string'
+  const code = diagnosticCode(error.code)
+  if (BEFORE_SEND.has(code) && !exact) return new SidecarError('INVALID_RESPONSE', '')
+  return new SidecarError(code, diagnosticDetail(error.message), BEFORE_SEND.has(code))
+}
 
 export function isFrame(value: unknown): value is Frame {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -38,7 +63,8 @@ export class SidecarProcess {
   constructor(
     private readonly child: ChildProcessWithoutNullStreams,
     private readonly event: (frame: Frame) => void,
-    onFailure: (reason: 'sidecar' | 'python') => void
+    onFailure: (reason: 'sidecar' | 'python') => void,
+    private readonly log?: SidecarLog
   ) {
     this.closed = new Promise((resolve) => child.on('close', resolve))
     const fail = (reason: 'sidecar' | 'python' = 'sidecar') => {
@@ -47,11 +73,15 @@ export class SidecarProcess {
       onFailure(reason)
     }
     child.on('error', () => fail('python'))
-    child.on('exit', () => fail())
+    child.on('exit', (code, signal) => {
+      if (!this.stopped) log?.event(`sidecar_exited code=${code} signal=${signal}`)
+      fail()
+    })
     child.stdin.on('error', () => fail())
     child.stderr.on('error', () => fail())
     child.stdout.on('error', () => fail())
-    child.stderr.on('data', () => {}) // Drain privately. Libraries may log sensitive diagnostics.
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk) => log?.stderr(chunk)) // Always drain. The log keeps no free text.
     child.stdout.setEncoding('utf8')
     child.stdout.on('data', (chunk) => {
       if (this.stopped) return
@@ -75,7 +105,7 @@ export class SidecarProcess {
         clearTimeout(call.timer)
         this.pending.delete(frame.id)
         if (frame.ok === true && isFrame(frame.result)) call.resolve(frame.result)
-        else call.reject(new Error('Sidecar command failed'))
+        else call.reject(commandError(frame))
       }
       if (this.buffer.length > MAX_LINE) fail()
     })
@@ -85,12 +115,13 @@ export class SidecarProcess {
     const id = String(++this.sequence)
     const line = JSON.stringify({ id, cmd, params }) + '\n'
     if (this.stopped || this.pending.size >= MAX_PENDING || line.length > MAX_LINE) {
-      throw new Error('Sidecar unavailable')
+      throw new SidecarError('SIDECAR_UNAVAILABLE', 'command was not written', true)
     }
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id)
-        reject(new Error('Sidecar timed out'))
+        this.log?.event('ipc_timeout:' + cmd)
+        reject(new SidecarError('IPC_TIMEOUT', `no response in ${timeout} ms`))
       }, timeout)
       this.pending.set(id, { resolve, reject, timer })
       try {
@@ -98,7 +129,8 @@ export class SidecarProcess {
       } catch {
         clearTimeout(timer)
         this.pending.delete(id)
-        reject(new Error('Sidecar unavailable'))
+        // A synchronous throw queued nothing. A later EPIPE goes through stop() and stays ambiguous.
+        reject(new SidecarError('SIDECAR_UNAVAILABLE', 'command was not written', true))
       }
     })
   }
@@ -108,7 +140,7 @@ export class SidecarProcess {
       this.stopped = true
       for (const call of this.pending.values()) {
         clearTimeout(call.timer)
-        call.reject(new Error('Sidecar stopped'))
+        call.reject(new SidecarError('SIDECAR_STOPPED', 'sidecar stopped before responding'))
       }
       this.pending.clear()
       this.buffer = ''

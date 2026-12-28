@@ -12,7 +12,7 @@ import type { BridgeSettings, FeishuChatType } from '../types'
 import { evaluatePersonalIncoming, formatPersonalAiReply } from './guard'
 import type { PersonalDeliveryLedger } from './ledger'
 import type { OfficialYield } from './official-yield'
-import { isFrame, type Frame } from './sidecar-process'
+import { isFrame, SidecarError, type Frame } from './sidecar-process'
 import type { YieldTombstones } from './yield-tombstones'
 
 const PREFIX = 'pweb_'
@@ -308,9 +308,17 @@ export class PersonalRequests implements PersonalCallbacks {
         chat_id: target.chat, root_id: target.root, parent_id: target.parent,
         text: formatPersonalAiReply(answer)
       })
-    } catch {
-      // If persistence fails (or the connection closed), the original pending lock still stands.
-      try { if (!this.closed) this.options.ledger.markUncertain(target.key, 'send_failed') } catch {}
+    } catch (error) {
+      const known = error instanceof SidecarError ? error : undefined
+      const reason = known ? known.code + (known.message && ': ' + known.message) : 'send_failed'
+      // Written even when this connection just closed: the ledger changes only this claim, and only if
+      // no other worker touched it. If persistence fails, the pending lock stands.
+      try {
+        if (!known?.beforeSend) this.options.ledger.markUncertain(target.key, reason)
+        else if (this.options.ledger.releaseOnlyIfNeverAttempted(target.key, reason)) {
+          return { ok: false, code: 'unavailable', message: 'Personal reply was not sent. This request is closed; the Owner can ask again.' }
+        }
+      } catch {}
       return { ok: false, code: 'unavailable', message: 'Personal delivery uncertain. Do not retry.' }
     }
     try { if (!this.closed) this.options.ledger.markSent(target.key) } catch {}

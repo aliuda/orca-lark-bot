@@ -11,6 +11,29 @@ from typing import Any, Mapping, Optional
 RECONNECT_DELAYS = (1, 2, 5, 10, 30)
 
 
+class SendError(Exception):
+    """Built only from static text, class names and numbers, never from third-party error text."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+    def as_dict(self) -> dict:
+        return {"code": self.code, "message": self.message}
+
+
+def _post_error(error: Exception) -> SendError:
+    kind = type(error).__name__
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    if type(status) is int:
+        return SendError("HTTP_ERROR", f"HTTP {status}")
+    # requests.Timeout is not a TimeoutError. Match by name, as requests is not imported here.
+    if any(base.__name__ in ("Timeout", "TimeoutError") for base in type(error).__mro__):
+        return SendError("HTTP_TIMEOUT", kind)
+    return SendError("HTTP_FAILED", kind)
+
+
 def live_message(raw: Mapping[str, Any], owner: str, since_ms: int, proto: Any) -> Optional[dict]:
     """Only the authenticated user's own live messages can trigger dispatch."""
     if not owner or raw.get("from_id") != owner or raw.get("sender_type", "user") != "user":
@@ -309,18 +332,38 @@ class LarkXAdapter:
     def send_reply(self, chat_id, text, root_id, parent_id):
         # Match LarkClient.send_msg for all chats, but quote the actual trigger even
         # when it is a child of an existing root. Never retry with a different mode.
-        topic_group = self.client.is_thread_chat(chat_id)
-        packet = self.builders.build_send_message_packet(text, chat_id, self.ids.generate_long_request_id())
-        request = self.proto.PutMessageRequest.FromString(packet.payload)
-        request.rootId = root_id
-        request.parentId = parent_id
-        if topic_group:
-            request.ClearField("isReplyInThread")
-        else:
-            request.isReplyInThread = True
-        packet.payload = request.SerializeToString()
-        response = self.client._gateway_post(packet)
-        message_id = self.builders.decode_put_message_response(response)
+        try:
+            topic_group = self.client.is_thread_chat(chat_id)
+            packet = self.builders.build_send_message_packet(text, chat_id, self.ids.generate_long_request_id())
+            request = self.proto.PutMessageRequest.FromString(packet.payload)
+            request.rootId = root_id
+            request.parentId = parent_id
+            if topic_group:
+                request.ClearField("isReplyInThread")
+            else:
+                request.isReplyInThread = True
+            packet.payload = request.SerializeToString()
+        except Exception as error:
+            raise SendError("PRE_SEND_FAILED", type(error).__name__) from None
+        # From here on the message may have been delivered, whatever the error says.
+        try:
+            response = self.client._gateway_post(packet)
+        except Exception as error:
+            raise _post_error(error) from None
+        try:
+            # PutMessageResponse has no error field: the envelope status is the only gateway code.
+            # Check it before the payload, which an error may leave undecodable or misleading.
+            envelope = self.proto.Packet.FromString(response)
+            detail = f"gateway status {envelope.status}, payload {len(envelope.payload)} bytes"
+            if envelope.status:
+                raise SendError("GATEWAY_REJECTED", detail)
+            message_id = self.builders.decode_put_message_response(response)
+            if not message_id or message_id.startswith("-"):
+                raise SendError("EMPTY_MESSAGE_ID", detail)
+        except SendError:
+            raise
+        except Exception as error:
+            raise SendError("DECODE_FAILED", type(error).__name__) from None
         return {"message_id": message_id}
 
     def disconnect(self):

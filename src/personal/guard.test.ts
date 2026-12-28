@@ -218,9 +218,11 @@ test('uncertain outcome is permanently locked across restart and cannot be relea
 test('only a never-attempted pending claim can be released and retried', () => {
   const ledger = new PersonalDeliveryLedger()
   assert.equal(ledger.acquireSendLock('om_retry'), true)
-  assert.equal(ledger.releaseOnlyIfNeverAttempted('om_retry'), true)
+  assert.equal(ledger.releaseOnlyIfNeverAttempted('om_retry', 'PRE_SEND_FAILED: token=secret-1'), true)
   assert.equal(ledger.status('om_retry'), 'failed_before_send')
+  assert.equal(ledger.get('om_retry')?.reason, 'PRE_SEND_FAILED: token=[redacted]')
   assert.equal(ledger.acquireSendLock('om_retry'), true)
+  assert.equal(ledger.get('om_retry')?.reason, undefined)
   ledger.markSent('om_retry')
   assert.equal(ledger.releaseOnlyIfNeverAttempted('om_retry'), false)
   assert.equal(ledger.acquireSendLock('om_retry'), false)
@@ -288,6 +290,7 @@ test('a failed durable write refuses the new message and preserves all pending l
   const ledger = new PersonalDeliveryLedger({
     store: {
       load() { return undefined },
+      exclusive: run => run(),
       save() { if (!writable) throw new Error('disk full') }
     }
   })
@@ -297,4 +300,176 @@ test('a failed durable write refuses the new message and preserves all pending l
   writable = true
   assert.equal(ledger.acquireSendLock('first'), false)
   assert.equal(ledger.acquireSendLock('second'), true)
+})
+
+test('a stale worker changes only its own claim and never undoes a newer writer', () => {
+  const directory = temporaryDirectory()
+  try {
+    const filePath = join(directory, 'delivery.json')
+    const open = () => new PersonalDeliveryLedger({ filePath, now: () => NOW })
+    const stale = open()
+    for (const id of ['om_uncertain', 'om_release']) assert.equal(stale.acquireSendLock(id), true)
+    const newer = open()
+    assert.equal(newer.acquireSendLock('om_new'), true)
+    newer.markSent('om_new', 'reply')
+
+    stale.markUncertain('om_uncertain', 'SIDECAR_STOPPED')
+    assert.equal(stale.releaseOnlyIfNeverAttempted('om_release'), true)
+    const third = open()
+    assert.deepEqual(['om_new', 'om_uncertain', 'om_release'].map(id => third.status(id)),
+      ['sent', 'uncertain', 'failed_before_send'])
+    assert.equal(stale.acquireSendLock('om_new'), false, 'a newer sent lock is seen without a reload')
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('a fresh instance never owns a pending claim it loaded, with or without a claim ID', () => {
+  const directory = temporaryDirectory()
+  try {
+    const filePath = join(directory, 'delivery.json')
+    writeFileSync(filePath, JSON.stringify({ version: 1, entries: [
+      { messageId: 'om_old_version', status: 'pending', createdAt: NOW, updatedAt: NOW }
+    ] }))
+    const owner = new PersonalDeliveryLedger(filePath)
+    assert.equal(owner.acquireSendLock('om_live'), true)
+    const fresh = new PersonalDeliveryLedger(filePath)
+    for (const id of ['om_old_version', 'om_live']) {
+      assert.equal(fresh.releaseOnlyIfNeverAttempted(id), false)
+      fresh.markSent(id)
+      fresh.markUncertain(id, 'not mine')
+      assert.equal(fresh.acquireSendLock(id), false)
+      assert.equal(new PersonalDeliveryLedger(filePath).status(id), 'pending')
+    }
+    owner.markSent('om_live')
+    assert.equal(new PersonalDeliveryLedger(filePath).status('om_live'), 'sent')
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('a stale owner cannot release a claim re-acquired in the same millisecond', () => {
+  const directory = temporaryDirectory()
+  try {
+    const filePath = join(directory, 'delivery.json')
+    let broken = false
+    class Store extends JsonPersonalLedgerStore {
+      load() {
+        if (broken) throw new Error('read failed')
+        return super.load()
+      }
+      save(snapshot: Parameters<JsonPersonalLedgerStore['save']>[0]): void {
+        super.save(snapshot)
+        if (snapshot.entries.some(entry => entry.status === 'failed_before_send')) {
+          broken = true
+          throw new Error('fsync failed')
+        }
+      }
+    }
+    const now = () => NOW
+    const owner = new PersonalDeliveryLedger({ store: new Store(filePath), now })
+    assert.equal(owner.acquireSendLock('om_again'), true)
+    // The release reaches the file, but the owner cannot tell and still believes the claim is pending.
+    assert.throws(() => owner.releaseOnlyIfNeverAttempted('om_again'))
+    broken = false
+    assert.equal(owner.status('om_again'), 'pending')
+    const other = new PersonalDeliveryLedger({ filePath, now })
+    assert.equal(other.acquireSendLock('om_again'), true)
+    const claimed = readFileSync(filePath, 'utf8')
+    for (let i = 0; i < 2; i++) assert.equal(owner.releaseOnlyIfNeverAttempted('om_again'), false)
+    owner.markUncertain('om_again', 'late')
+    assert.equal(readFileSync(filePath, 'utf8'), claimed)
+    other.markSent('om_again')
+    assert.equal(new PersonalDeliveryLedger(filePath).status('om_again'), 'sent')
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+for (const kernelLock of [true, false]) {
+  test('a writer holding the ledger refuses others at once with ' + (kernelLock ? 'flock' : 'a lockfile'), () => {
+    const directory = temporaryDirectory()
+    try {
+      const filePath = join(directory, 'delivery.json')
+      const open = () => new PersonalDeliveryLedger({ store: new JsonPersonalLedgerStore(filePath, kernelLock) })
+      const ledger = open()
+      const holder = new JsonPersonalLedgerStore(filePath, kernelLock)
+      assert.equal(ledger.acquireSendLock('om_mine'), true)
+      holder.exclusive(() => {
+        const before = readFileSync(filePath, 'utf8')
+        assert.equal(ledger.acquireSendLock('om_other'), false)
+        assert.throws(() => ledger.releaseOnlyIfNeverAttempted('om_mine'))
+        assert.throws(() => ledger.markSent('om_mine'))
+        assert.throws(() => holder.exclusive(() => assert.fail('ran unlocked')), /EEXIST|EAGAIN/)
+        assert.equal(readFileSync(filePath, 'utf8'), before)
+        assert.equal(ledger.isLocked('om_mine'), true)
+      })
+      assert.throws(() => holder.exclusive(() => { throw new Error('unlocks on failure') }), /unlocks on failure/)
+      ledger.markSent('om_mine')
+      assert.equal(ledger.acquireSendLock('om_other'), true)
+      assert.deepEqual(['om_mine', 'om_other'].map(id => open().status(id)), ['sent', 'pending'])
+
+      // Left by a crash: harmless with flock, and without it nothing may guess that it is stale.
+      writeFileSync(filePath + '.lock', '')
+      assert.equal(ledger.acquireSendLock('om_after_crash'), kernelLock)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+}
+
+test('a reload never forgets a lock that the file lost, and the next write restores it', () => {
+  const directory = temporaryDirectory()
+  try {
+    const filePath = join(directory, 'delivery.json')
+    const ledger = new PersonalDeliveryLedger({ filePath, now: () => NOW })
+    for (const id of ['om_sent', 'om_pending', 'om_reverted']) assert.equal(ledger.acquireSendLock(id), true)
+    const older = readFileSync(filePath, 'utf8')
+    ledger.markSent('om_sent')
+    ledger.markUncertain('om_reverted', 'HTTP_TIMEOUT')
+    // An older version, which takes no lock, writes back its stale snapshot.
+    const entries = JSON.parse(older).entries.filter((e: { messageId: string }) => e.messageId === 'om_reverted')
+    writeFileSync(filePath, JSON.stringify({ version: 1, entries }))
+    assert.equal(ledger.acquireSendLock('om_next'), true)
+    const reloaded = new PersonalDeliveryLedger(filePath)
+    for (const [id, status] of [['om_sent', 'sent'], ['om_pending', 'pending'], ['om_reverted', 'uncertain'], ['om_next', 'pending']]) {
+      assert.equal(ledger.status(id), status)
+      assert.equal(reloaded.status(id), status)
+      assert.equal(ledger.acquireSendLock(id), false)
+    }
+    writeFileSync(filePath, JSON.stringify({ version: 1, entries: [] }))
+    ledger.markSent('om_pending')
+    assert.equal(ledger.status('om_pending'), 'sent')
+    assert.equal(ledger.status('om_sent'), 'sent')
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('an fsync failure after the rename never sends, throws or splits memory from disk', () => {
+  const directory = temporaryDirectory()
+  try {
+    const filePath = join(directory, 'delivery.json')
+    let broken = false
+    class Store extends JsonPersonalLedgerStore {
+      save(snapshot: Parameters<JsonPersonalLedgerStore['save']>[0]): void {
+        super.save(snapshot)
+        if (broken) throw new Error('fsync failed')
+      }
+    }
+    const ledger = new PersonalDeliveryLedger({ store: new Store(filePath) })
+    for (const id of ['om_a', 'om_b']) assert.equal(ledger.acquireSendLock(id), true)
+    broken = true
+    assert.equal(ledger.acquireSendLock('om_c'), false, 'not durable, so no send')
+    assert.equal(ledger.status('om_c'), 'pending')
+    assert.equal(ledger.releaseOnlyIfNeverAttempted('om_a', 'PRE_SEND_FAILED'), true)
+    ledger.markUncertain('om_b', 'HTTP_TIMEOUT')
+    const saved = new PersonalDeliveryLedger(filePath)
+    for (const [id, status] of [['om_a', 'failed_before_send'], ['om_b', 'uncertain'], ['om_c', 'pending']]) {
+      assert.equal(ledger.status(id), status)
+      assert.equal(saved.status(id), status)
+    }
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
 })

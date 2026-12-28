@@ -392,6 +392,25 @@ class SidecarTests(unittest.TestCase):
         adapter.send_reply.assert_called_once_with("chat", "tagged [AI回复]", root_id="root", parent_id="parent")
         self.assertEqual(adapter.mark_read_calls, 0)
 
+    def test_send_error_code_crosses_ipc_and_stderr_without_third_party_text(self):
+        bridge, adapter = self.make_sidecar()
+        bridge.save_session({"cookies": {"session": self.SECRET_COOKIE}, "user_id": "owner"})
+        request = dict(id="send", cmd="send_reply", chat_id="chat", parent_id="parent", root_id="root",
+                       text="private body [AI回复]")
+        for raised, code, message in [
+            (sidecar_module.SendError("HTTP_ERROR", "HTTP 502"), "HTTP_ERROR", "HTTP 502"),
+            (ValueError("private body " + self.SECRET_COOKIE), "INTERNAL_ERROR", "ValueError"),
+        ]:
+            adapter.send_reply = mock.Mock(side_effect=raised)
+            reply = bridge.dispatch(request)
+            self.assertEqual((reply["ok"], reply["error"]["code"]), (False, code))
+            self.assertEqual(self.lines(self.errors)[-1], {
+                "type": "log", "level": "error", "event": "command_failed:send_reply", "code": code, "message": message})
+            combined = json.dumps(reply) + self.errors.getvalue()
+            self.assertNotIn(self.SECRET_COOKIE, combined)
+            self.assertNotIn("private body", combined)
+        self.assertEqual(reply["error"]["message"], "command failed without exposing sensitive details")
+
     def test_invalid_session_permissions_and_secret_bearing_exceptions(self):
         bridge, adapter = self.make_sidecar()
         bridge.save_session({"cookies": {"session": self.SECRET_COOKIE}, "user_id": "owner"})
