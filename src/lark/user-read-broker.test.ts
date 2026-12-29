@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { assert, test } from 'orca/testing'
-import { LarkCliUserReadBroker, type UserScope } from './user-read-broker'
+import { LarkCliUserReadBroker, SearchParametersRejected, type UserScope } from './user-read-broker'
 
 function fakeCli(self = 'ou_owner') {
   let now = 0
@@ -37,6 +37,10 @@ function fakeCli(self = 'ou_owner') {
           else if (input.query === 'null') data = { items: null }
           else if (input.query === 'malformed') data = { items: 'bad', has_more: false }
           else if (input.query === 'fail') process.exit(3)
+          else if (input.query === 'rejected') {
+            console.error(JSON.stringify({ok:false,identity:'user',error:{code:99992402,message:'private-canary'}}))
+            process.exit(1)
+          }
           else if (input.query === '000000000000000000000000') data = {
             items: [hit('om_match', 'oc_mismatch')], has_more: false, notice: ''
           }
@@ -45,7 +49,7 @@ function fakeCli(self = 'ou_owner') {
               query: 'private-canary',
               filter: {
                 chat_type: 'group', chat_ids: ['oc_group'], from_ids: ['ou_sender'],
-                time_range: { start_time: '1970-01-01T00:00:00.001Z', end_time: '1970-01-01T00:00:03.000Z' }
+                time_range: { start_time: '1970-01-01T00:00:00Z', end_time: '1970-01-01T00:00:03Z' }
               }
             })
             data = {items: [hit('om_match', 'oc_group'), hit('om_foreign', 'oc_other'), hit('om_unknown'),
@@ -70,7 +74,7 @@ function fakeCli(self = 'ou_owner') {
 
 test('broker verifies user_info and maps only four fixed single-page IM operations, passes input over stdin and guards every message', async () => {
   const { cli, args, scope } = fakeCli()
-  const search = await cli.search(scope, { query: 'private-canary', sender: 'ou_sender', since: 1, until: 3000, pageToken: 'page-2' })
+  const search = await cli.search(scope, { query: 'private-canary', sender: 'ou_sender', since: 1, until: 2001, pageToken: 'page-2' })
   assert.deepEqual(search.items.map(i => i.messageId), ['om_match'])
   assert.equal(search.pageToken, 'more')
   assert.equal(search.hasMore, true)
@@ -83,6 +87,7 @@ test('broker verifies user_info and maps only four fixed single-page IM operatio
   assert.deepEqual((await cli.chats('private-canary', scope.signal)).ids, ['oc_group'])
   assert.deepEqual((await cli.proofGroups({ code: '0123456789abcdef01234567', issued: 1700000000001, expires: 1700000120001 }, scope.signal)).ids, ['oc_group'])
   assert.deepEqual((await cli.proofGroups({ code: '0123456789abcdef01234567', issued: 1700000001400, expires: 1700000121400 }, scope.signal)).ids, [])
+  assert.deepEqual((await cli.proofGroups({ code: '0123456789abcdef01234567', issued: 1699999881234, expires: 1700000001234 }, scope.signal)).ids, [])
   await assert.rejects(cli.proofGroups({ code: '000000000000000000000000', issued: 1700000000001,
     expires: 1700000120001 }, scope.signal))
   assert.equal(args[0][2], '/open-apis/authen/v1/user_info')
@@ -148,6 +153,8 @@ test('message search accepts omitted and null items as empty results, rejecting 
     assert.equal(result.hasMore, false)
   }
   await assert.rejects(cli.search(scope, { query: 'malformed', since: 1, until: 2 }))
+  await assert.rejects(cli.search(scope, { query: 'rejected', since: 1, until: 2 }),
+    error => error instanceof SearchParametersRejected && !error.message.includes('private-canary'))
 })
 
 test('a bound Personal Web read refreshes the CLI identity even within the page cache', async () => {

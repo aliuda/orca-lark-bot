@@ -48,8 +48,16 @@ function object(value: unknown): Json {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Json : {}
 }
 export class AccountMismatch extends Error {}
+export class SearchParametersRejected extends Error {}
 
 function invalid(): never { throw new Error('User read unavailable') }
+
+// Feishu rejects fractional seconds (99992402). Round outwards for discovery only.
+// Proof and scoped reads enforce their original millisecond bounds after hydration.
+function searchTimeRange(since: number, until: number) {
+  const iso = (seconds: number) => new Date(seconds * 1000).toISOString().replace('.000Z', 'Z')
+  return { start_time: iso(Math.floor(since / 1000)), end_time: iso(Math.ceil(until / 1000)) }
+}
 
 function page(data: Json) {
   const pageToken = typeof data.page_token === 'string' && data.page_token || undefined
@@ -119,6 +127,7 @@ export class LarkCliUserReadBroker implements UserReadBroker {
           const body = object(JSON.parse(code === 0 ? stdout : stderr))
           const error = object(body.error)
           checkRateLimit(error.status, error.code ?? body.code, error.headers ?? body.headers)
+          if (op === 'search' && error.code === 99992402) throw new SearchParametersRejected()
           if (code !== 0 || body.ok !== true || body.identity !== 'user') invalid()
           resolve(body)
         } catch (e) {
@@ -215,7 +224,7 @@ export class LarkCliUserReadBroker implements UserReadBroker {
       filter: {
         chat_type: 'group', chat_ids: scope ? [scope.chatId] : undefined,
         from_ids: p.sender ? [p.sender] : undefined,
-        time_range: { start_time: new Date(p.since).toISOString(), end_time: new Date(p.until).toISOString() }
+        time_range: searchTimeRange(p.since, p.until)
       }
     }, signal, scope, p.pageToken)
     scope?.check()

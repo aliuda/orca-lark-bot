@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import * as nodeFs from 'node:fs'
-import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, lstat, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
@@ -50,9 +50,11 @@ const fixture = `
     const {cmd, id, params} = JSON.parse(line)
     const ok = (result) => frame({id, ok:true, result})
     if (cmd === 'simulate_proof') {
-      return frame({event:'message', self_user_id:'personal-owner',sender_type:'user',sender_id:'personal-owner',
-        is_backfill:false,chat_id:'23',chat_type:'group',create_time_ms:Date.now(),
-        message_id:'proof',text:params.code})
+      const owner = {event:'message', self_user_id:'personal-owner',sender_type:'user',sender_id:'personal-owner',
+        is_backfill:false,chat_id:'23',chat_type:'group',create_time_ms:Date.now()}
+      frame({...owner,message_id:'proof',text:params.code})
+      if (params.followup) frame({...owner,message_id:'followup',position:1501,parent_id:'quoted',text:'/DemoBot status'})
+      return
     }
     if (cmd === 'install') {
       if (mode === 'crash') process.exit(1)
@@ -168,7 +170,7 @@ async function mount(mode = 'ok', enabled = false, dir?: string, yieldWindowMs?:
   const transport = new MockLarkTransport({ botOpenId: 'ou_bot' })
   let starts = 0, exits = 0
   let offset = 0
-  let observeCode!: (code: string) => void
+  let observeCode!: (code: string, followup?: boolean) => void
   let proofs = 0
   let lists = 0
   const fake: UserReadBroker = {
@@ -200,7 +202,7 @@ async function mount(mode = 'ok', enabled = false, dir?: string, yieldWindowMs?:
       const child = mode === 'missing'
         ? spawn(join(dataDir, 'non-existent-python'), [])
         : spawn('node', ['-e', fixture, mode], { cwd: dataDir })
-      observeCode = code => child.stdin.write(JSON.stringify({ cmd: 'simulate_proof', params: { code } }) + '\n')
+      observeCode = (code, followup) => child.stdin.write(JSON.stringify({ cmd: 'simulate_proof', params: { code, followup } }) + '\n')
       child.on('close', () => { exits++ })
       return child
     } },
@@ -231,7 +233,7 @@ async function mount(mode = 'ok', enabled = false, dir?: string, yieldWindowMs?:
     personal: { bindings: PersonalWebChatBindingRegistry }; orca: OrcaWorkerApi
   }
   return { dataDir, calls, worker, engine, host, transport, bindings, orca, fake,
-    observeCode: (code: string) => observeCode(code), proofs: () => proofs,
+    observeCode: (code: string, followup?: boolean) => observeCode(code, followup), proofs: () => proofs,
     lists: () => lists, starts: () => starts, exits: () => exits,
     expire: () => { offset += 86_400_000 }, advance: (ms: number) => { offset += ms } }
 }
@@ -307,6 +309,52 @@ test('an authenticated Personal Web proof enables only the bound group and clear
   assert.equal((await tool({ request_id, query: 'test' }, 'chat_search')).code, 'forbidden')
   expire()
   assert.equal((await bind()).code, 'forbidden')
+})
+
+test('a standalone Owner code binds through Feishu search for the next Personal Web request', async () => {
+  const { tool, request_id, calls, fake, worker, observeCode, dataDir } = await historyFixture('history-bound')
+  const { binding_code } = await tool({ request_id, action: 'issue' }, 'bind_chat')
+  const file = join(dataDir, 'chat-bindings.json')
+  await assert.rejects(access(file))
+  let settled = false
+  const broker = new LarkCliUserReadBroker(args => {
+    // Exercise the real CLI pipes with Feishu's whole-second time_range validation.
+    const child = spawn('node', ['-e', `
+      const [code, body] = require('node:fs').readFileSync(0, 'utf8').split('\\n')
+      const path = process.argv[1]
+      const msg = {message_id:'om_proof',chat_id:'oc_bound'}
+      let data
+      if (path.endsWith('user_info')) data = {open_id:'ou_owner'}
+      else if (path.endsWith('messages/search')) {
+        const {query,filter} = JSON.parse(body)
+        const {start_time,end_time} = filter.time_range
+        if ([start_time,end_time].some(t => !t.endsWith('Z') || t.includes('.'))) {
+          console.error(JSON.stringify({ok:false,identity:'user',error:{code:99992402}}))
+          process.exit(1)
+        }
+        if (query !== code || filter.chat_type !== 'group') process.exit(2)
+        data = {items:[{meta_data:{...msg,is_p2p_chat:false}}],has_more:false}
+      } else if (path.endsWith('messages/mget')) {
+        if (JSON.parse(body).message_ids[0] !== msg.message_id) process.exit(3)
+        data = {items:[{...msg,msg_type:'text',create_time:String(Date.now()),
+          sender:{sender_type:'user',id:'ou_owner'},body:{content:JSON.stringify({text:code})}}]}
+      } else process.exit(4)
+      console.log(JSON.stringify({ok:true,identity:'user',data}))
+    `, args[2]])
+    child.stdin.write(binding_code + '\n')
+    return child
+  })
+  fake.proofGroups = (proof, signal) => broker.proofGroups(proof, signal).finally(() => { settled = true })
+  observeCode(binding_code, true)
+  await until(() => settled && calls.length === 2)
+  const next = calls[1].payload.request_id
+  assert.notEqual(next, request_id)
+  assert.deepEqual(await tool({ request_id: next, action: 'status' }, 'bind_chat'), { ok: true, bound: true })
+  assert.equal((await lstat(file)).mode & 0o777, 0o600)
+  const saved = await readFile(file, 'utf8')
+  assert.equal(JSON.parse(saved)[0].officialChatId, 'oc_bound')
+  assert.ok(worker.logs.some(line => line.includes('"event":"personal_web_binding","reason":"bound"')))
+  assert.ok(!saved.includes(binding_code) && !worker.logs.some(line => line.includes(binding_code)))
 })
 
 async function verified() {
