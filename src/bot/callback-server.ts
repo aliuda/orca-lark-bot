@@ -77,6 +77,9 @@ export interface CallbackOutcome {
   /** `lark_bridge_chat_history`: the transcript (`[Group chat history]` lines, oldest first). */
   text?: string
   count?: number
+  bound?: boolean
+  binding_code?: string
+  expires_in_sec?: number
   matches?: Array<{ around: string; sender_ref: string; create_time: number }>
   next_cursor?: string
   cursor?: string
@@ -166,6 +169,7 @@ export interface CallbackHandlers {
   onOpenThread(input: { requestId: string; introMarkdown: string; itemCard?: unknown }): Promise<CallbackOutcome>
   onItemCard(input: { conversationKey: string; card: unknown }): Promise<CallbackOutcome>
   onAsk(input: { conversationKey: string; args: Record<string, unknown> }): Promise<CallbackOutcome>
+  onBindChat?(requestId: string, action: 'issue' | 'status'): CallbackOutcome
   onChatSearch?(input: ChatSearchInput, signal?: AbortSignal): Promise<CallbackOutcome>
   onChatHistory(input: ChatHistoryInput, signal?: AbortSignal): Promise<CallbackOutcome>
   onGetImage(input: { requestId?: string; conversationKey?: string; image: string }): Promise<CallbackOutcome>
@@ -203,6 +207,7 @@ type CallbackKind =
   | 'open-thread'
   | 'item-card'
   | 'ask'
+  | 'bind-chat'
   | 'chat-search'
   | 'chat-history'
   | 'get-image'
@@ -220,6 +225,7 @@ const TOOL_KINDS: Record<string, CallbackKind> = {
   lark_bridge_open_thread: 'open-thread',
   lark_bridge_item_card: 'item-card',
   lark_bridge_ask: 'ask',
+  lark_bridge_bind_chat: 'bind-chat',
   lark_bridge_chat_search: 'chat-search',
   lark_bridge_chat_history: 'chat-history',
   lark_bridge_get_image: 'get-image',
@@ -450,6 +456,17 @@ export const MCP_TOOLS = [
         multi: { type: 'boolean', description: 'Allow choosing several options (default false).' }
       },
       required: ['conversation_key', 'question', 'options']
+    }
+  },
+  {
+    name: 'lark_bridge_bind_chat',
+    description: 'Only on explicit Owner request in a live Personal Web group. Use issue to obtain a one-time code. Ask the Owner to manually post just that code in this group within 120 seconds. Never submit it yourself. Use status to check verification. No chat ID is accepted.',
+    inputSchema: {
+      type: 'object', required: ['request_id', 'action'], additionalProperties: false,
+      properties: {
+        request_id: { type: 'string' },
+        action: { type: 'string', enum: ['issue', 'status'] }
+      }
     }
   },
   {
@@ -731,7 +748,13 @@ export class LocalCallbackServer {
     const personal = [body.request_id, body.conversation_key, body.requestId, body.conversationKey]
       .some(key => typeof key === 'string' && isPersonalKey(key.trim()))
     if (personal && (body.chat_id !== undefined || body.chatId !== undefined ||
-        !['chat-search', 'chat-history', 'complete', 'progress', 'fail'].includes(kind))) return personalRefusal()
+        !['bind-chat', 'chat-search', 'chat-history', 'complete', 'progress', 'fail'].includes(kind))) return personalRefusal()
+    if (kind === 'bind-chat') {
+      if (typeof body.request_id !== 'string' || !isPersonalKey(body.request_id) ||
+          Object.keys(body).some(key => key !== 'request_id' && key !== 'action')) return personalRefusal()
+      if (body.action !== 'issue' && body.action !== 'status') return { ok: false, code: 'invalid_params' }
+      return this.handlers.onBindChat?.(body.request_id, body.action) ?? { ok: false, code: 'unavailable' }
+    }
     if (kind === 'chat-search' || kind === 'chat-history') {
       const invalid: CallbackOutcome = { ok: false, code: 'invalid_params' }
       const { since, until, cursor } = body

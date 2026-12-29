@@ -5,6 +5,7 @@ import { checkRateLimit } from './rate-limit'
 import type { HistoryParams, LarkMessageItem, LarkMessagePage } from './types'
 
 const endpoints = {
+  self: ['GET', '/open-apis/authen/v1/user_info'],
   search: ['POST', '/open-apis/im/v1/messages/search'],
   list: ['GET', '/open-apis/im/v1/messages'],
   mget: ['GET', '/open-apis/im/v1/messages/mget'],
@@ -62,16 +63,19 @@ function launch(args: string[]) {
 
 /** Only paging parameters may appear in argv. Queries, filters and IDs always travel over stdin. */
 export class LarkCliUserReadBroker implements UserReadBroker {
-  constructor(private readonly start: (args: string[]) => ChildProcessWithoutNullStreams = launch) {}
+  private identity?: { id: string; expires: number }
 
-  private async call(op: keyof typeof endpoints, input: Json, signal: AbortSignal, expected?: string, pageToken?: string) {
+  constructor(private readonly start: (args: string[]) => ChildProcessWithoutNullStreams = launch,
+              private readonly now: () => number = Date.now) {}
+
+  private async request(op: keyof typeof endpoints, input: Json, signal: AbortSignal, pageToken?: string) {
     signal.throwIfAborted()
     const [method, path] = endpoints[op]
     const result = await new Promise<Json>((resolve, reject) => {
       // The CLI accepts only one stdin stream. Search uses it for the entire request body.
       const args = ['api', method, path, '--as', 'user']
       if (op === 'search') args.push('--params', JSON.stringify({ page_size: 20, page_token: pageToken }), '--data', '-')
-      else args.push('--params', '-')
+      else if (op !== 'self') args.push('--params', '-')
       const child = this.start(args)
       let stdout = '', stderr = '', done = false
       const finish = () => {
@@ -119,16 +123,35 @@ export class LarkCliUserReadBroker implements UserReadBroker {
         }
       })
       if (signal.aborted) return abort()
-      child.stdin.write(JSON.stringify(input))
+      if (op !== 'self') child.stdin.write(JSON.stringify(input))
       child.stdin.end()
     })
     signal.throwIfAborted()
-    // identity=user is a token kind, never proof of which account owns it.
-    const selfId = object(result.meta).user_open_id ?? result.user_open_id
-    if (typeof selfId !== 'string' || !/^ou_[\w-]+$/.test(selfId) || (expected && expected !== selfId)) {
-      throw new AccountMismatch('Unverified CLI user')
+    return object(result.data)
+  }
+
+  private async call(op: Exclude<keyof typeof endpoints, 'self'>, input: Json, signal: AbortSignal,
+                     scope?: UserScope, pageToken?: string, expected = scope?.selfId) {
+    try {
+      signal.throwIfAborted()
+      // identity=user is a token kind. Only user_info identifies the account.
+      // Always refresh for a new binding proof, even inside the short page cache.
+      let selfId = this.identity?.id
+      if (!this.identity || this.now() >= this.identity.expires || (op === 'search' && !scope)) {
+        const { open_id } = await this.request('self', {}, signal)
+        if (typeof open_id !== 'string' || !/^ou_[\w-]+$/.test(open_id)) throw new AccountMismatch('Unverified CLI user')
+        selfId = open_id
+        this.identity = { id: selfId, expires: this.now() + 10_000 }
+      }
+      if (!selfId || (expected !== undefined && expected !== selfId)) throw new AccountMismatch('Unverified CLI user')
+      scope?.check()
+      const data = await this.request(op, input, signal, pageToken)
+      if (!Array.isArray(data.items)) invalid()
+      return { selfId, data, items: data.items as unknown[] }
+    } catch (error) {
+      this.identity = undefined
+      throw error
     }
-    return { selfId, data: object(result.data) }
   }
 
   private filter(scope: UserScope, rows: LarkMessageItem[]) {
@@ -143,40 +166,50 @@ export class LarkCliUserReadBroker implements UserReadBroker {
   async list(scope: UserScope, params: HistoryParams) {
     scope.check()
     if (params.container.type !== 'chat' || params.container.chatId !== scope.chatId) invalid()
-    const { data } = await this.call('list', historyQueryParams(params), scope.signal, scope.selfId)
-    if (!Array.isArray(data.items)) invalid()
-    return { ...page(data), items: this.filter(scope, parseRawMessageItems(data.items)) }
+    const { data, items } = await this.call('list', historyQueryParams(params), scope.signal, scope)
+    return { ...page(data), items: this.filter(scope, parseRawMessageItems(items)) }
   }
 
-  private async byId(ids: string[], signal: AbortSignal, selfId: string) {
+  private async byId(ids: string[], signal: AbortSignal, selfId: string, scope?: UserScope) {
     if (!ids.length || ids.length > 50 || ids.some(id => !/^om_[\w-]{1,120}$/.test(id))) invalid()
-    const { data } = await this.call('mget', { message_ids: ids }, signal, selfId)
-    if (!Array.isArray(data.items)) invalid()
-    return parseRawMessageItems(data.items).filter(row => ids.includes(row.messageId))
+    const { items } = await this.call('mget', { message_ids: ids }, signal, scope, undefined, selfId)
+    return parseRawMessageItems(items).filter(row => ids.includes(row.messageId))
   }
 
   async mget(scope: UserScope, ids: string[]) {
     scope.check()
-    return this.filter(scope, await this.byId(ids, scope.signal, scope.selfId))
+    return this.filter(scope, await this.byId(ids, scope.signal, scope.selfId, scope))
   }
 
   private async find(p: SearchPage, signal: AbortSignal, scope?: UserScope) {
     scope?.check()
-    const { data, selfId } = await this.call('search', {
+    const { data, selfId, items: hits } = await this.call('search', {
       query: p.query,
       filter: {
         chat_type: 'group', chat_ids: scope ? [scope.chatId] : undefined,
         from_ids: p.sender ? [p.sender] : undefined,
         time_range: { start_time: new Date(p.since).toISOString(), end_time: new Date(p.until).toISOString() }
       }
-    }, signal, scope?.selfId, p.pageToken)
+    }, signal, scope, p.pageToken)
     scope?.check()
-    const hits = data.items ?? data.message_ids
-    if (!Array.isArray(hits) || hits.length > 20) invalid()
-    const ids = hits.map(hit => typeof hit === 'string' ? hit : object(hit).message_id)
-    if (ids.some(id => typeof id !== 'string')) invalid()
-    const items = !ids.length ? [] : await this.byId(ids as string[], signal, selfId)
-    return { ...page(data), items, selfId, expectedCount: new Set(ids).size }
+    if (hits.length > 20 || typeof data.has_more !== 'boolean') invalid()
+    // Search returns display snippets and an opaque hit id. Hydrate only verified message IDs.
+    const groups = new Map<string, string>()
+    for (const hit of hits) {
+      const { message_id: id, chat_id: chat, is_p2p_chat } = object(object(hit).meta_data)
+      if (scope && chat && chat !== scope.chatId) scope.foreign()
+      if (!isGroupChatId(chat) || (scope && chat !== scope.chatId) || is_p2p_chat !== false ||
+          typeof id !== 'string' || !/^om_[\w-]{1,120}$/.test(id)) {
+        if (!scope) invalid() // Unverifiable proof candidates cannot establish uniqueness.
+        continue
+      }
+      if (groups.has(id) && groups.get(id) !== chat) invalid()
+      groups.set(id, chat)
+    }
+    scope?.check()
+    const items = groups.size ? await this.byId([...groups.keys()], signal, selfId, scope) : []
+    if (!scope && items.some(row => groups.get(row.messageId) !== row.chatId)) invalid()
+    return { ...page(data), items, selfId, expectedCount: groups.size }
   }
 
   async search(scope: UserScope, params: SearchPage) {
@@ -185,9 +218,8 @@ export class LarkCliUserReadBroker implements UserReadBroker {
   }
 
   async chats(query: string, signal: AbortSignal, pageToken?: string) {
-    const { data } = await this.call('chats', { query, page_token: pageToken, page_size: 20 }, signal)
-    if (!Array.isArray(data.items)) invalid()
-    return { ...page(data), ids: data.items.map(row => object(row).chat_id).filter(isGroupChatId) }
+    const { data, items } = await this.call('chats', { query, page_token: pageToken, page_size: 20 }, signal)
+    return { ...page(data), ids: items.map(row => object(row).chat_id).filter(isGroupChatId) }
   }
 
   async proofGroups({ code, issued, expires }: BindingProof, signal: AbortSignal) {

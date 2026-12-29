@@ -40,6 +40,7 @@ async function until(predicate: () => boolean | Promise<boolean>) {
 const fixture = `
   const fs = require('node:fs')
   const mode = process.argv[1]
+  const historyChat = ['history-bound', 'history-disabled'].includes(mode) ? '23' : 'personal-chat'
   const frame = (data) => console.log(JSON.stringify(data))
   console.error('private-fixture-data')
   console.log('{broken private-fixture-data')
@@ -47,6 +48,11 @@ const fixture = `
   require('node:readline').createInterface({input:process.stdin}).on('line', (line) => {
     const {cmd, id, params} = JSON.parse(line)
     const ok = (result) => frame({id, ok:true, result})
+    if (cmd === 'simulate_proof') {
+      return frame({event:'message', self_user_id:'personal-owner',sender_type:'user',sender_id:'personal-owner',
+        is_backfill:false,chat_id:'23',chat_type:'group',create_time_ms:Date.now(),
+        message_id:'proof',text:params.code})
+    }
     if (cmd === 'install') {
       if (mode === 'crash') process.exit(1)
       if (mode === 'hang') return
@@ -62,8 +68,7 @@ const fixture = `
         message_id:'original',text:'/DemoBot confidential request', ...data
       })
       if (mode.startsWith('history')) {
-        if (mode === 'history-bound') message({chat_id:'23', text:process.argv[2]})
-        message({position:1501, parent_id:'quoted', chat_id: mode === 'history-bound' ? '23' : 'personal-chat'})
+        message({position:1501, parent_id:'quoted', chat_id: historyChat})
         frame({event:'reconnecting'})
         return
       }
@@ -114,7 +119,7 @@ const fixture = `
       message({root_id:'existing-root'}); message({root_id:'existing-root'})
       message({message_id:'mention',at_self:true,self_tags:['@_user_1'],text:'@_user_1 review'})
     } else if (cmd === 'chat_history') {
-      if (params.chat_id !== (mode === 'history-bound' ? '23' : 'personal-chat') || params.max_position !== 1501) process.exit(4)
+      if (params.chat_id !== historyChat || params.max_position !== 1501) process.exit(4)
       if (params.light) {
         if (params.parent_id !== 'quoted' || params.limit !== 15) process.exit(5)
         if (mode === 'history-error') return frame({id, ok:false})
@@ -162,11 +167,13 @@ async function mount(mode = 'ok', enabled = false, dir?: string, yieldWindowMs?:
   let starts = 0, exits = 0
   let offset = 0
   const bindings = new PersonalWebChatBindingRegistry()
-  const code = mode === 'history-bound' ? bindings.issueCode('personal-owner', '23') : ''
+  let observeCode!: (code: string) => void
+  let proofs = 0
   let lists = 0
   const fake: UserReadBroker = {
     async proofGroups(proof) {
-      assert.equal(proof.code, code)
+      proofs++
+      assert.match(proof.code, /^[a-f0-9]{24}$/)
       return { ids: ['oc_bound'], selfId: 'ou_owner' }
     },
     async list(scope) {
@@ -190,7 +197,8 @@ async function mount(mode = 'ok', enabled = false, dir?: string, yieldWindowMs?:
       starts++
       const child = mode === 'missing'
         ? spawn(join(dataDir, 'non-existent-python'), [])
-        : spawn('node', ['-e', fixture, mode, code], { cwd: dataDir })
+        : spawn('node', ['-e', fixture, mode], { cwd: dataDir })
+      observeCode = code => child.stdin.write(JSON.stringify({ cmd: 'simulate_proof', params: { code } }) + '\n')
       child.on('close', () => { exits++ })
       return child
     } },
@@ -217,7 +225,9 @@ async function mount(mode = 'ok', enabled = false, dir?: string, yieldWindowMs?:
   })
   const worker = await mountWorker(main, { host })
   const engine = main.getActiveBridgeController()!.engine
-  return { dataDir, calls, worker, engine, host, transport, bindings, lists: () => lists, starts: () => starts, exits: () => exits,
+  return { dataDir, calls, worker, engine, host, transport, bindings,
+    observeCode: (code: string) => observeCode(code), proofs: () => proofs,
+    lists: () => lists, starts: () => starts, exits: () => exits,
     expire: () => { offset += 86_400_000 }, advance: (ms: number) => { offset += ms } }
 }
 
@@ -260,7 +270,25 @@ for (const mode of ['history-error', 'history-timeout']) {
 }
 
 test('an authenticated Personal Web proof enables only the bound group and clearing it revokes search', async () => {
-  const { tool, request_id, bindings, lists, host, worker, transport } = await historyFixture('history-bound')
+  const { tool, request_id, bindings, lists, host, worker, transport, observeCode, proofs, expire } = await historyFixture('history-bound')
+  const bind = (args = {}) => tool({ request_id, action: 'issue', ...args }, 'bind_chat')
+  for (const invalid of [{ request_id: 'pweb_stale' }, { request_id: 'req_official' }, { chat_id: 'oc_forged' },
+    { conversation_key: 'pweb_other' }, { binding_code: 'forged' }, { action: 'verify' }]) {
+    assert.equal((await bind(invalid)).ok, false)
+  }
+  const issued = await bind()
+  assert.equal(issued.bound, false)
+  assert.equal(issued.expires_in_sec, 120)
+  assert.ok(/^[a-f0-9]{24}$/.test(issued.binding_code))
+  assert.deepEqual(await bind({ action: 'status' }), { ok: true, bound: false })
+  assert.equal((await tool({ request_id, query: 'test' }, 'chat_search')).code, 'forbidden')
+  assert.equal(proofs(), 0)
+  observeCode(issued.binding_code)
+  await until(() => !!bindings.lookup('personal-owner', '23'))
+  assert.equal(proofs(), 1)
+  assert.deepEqual(await bind({ action: 'status' }), { ok: true, bound: true })
+  assert.deepEqual(await bind(), { ok: true, bound: true })
+  assert.ok(!JSON.stringify([host.data(), worker.logs, worker.posts]).includes(issued.binding_code))
   assert.equal(bindings.lookup('personal-owner', '23')?.chatId, 'oc_bound')
   const page = await tool({ request_id, mode: 'digest' })
   assert.equal(page.complete, true)
@@ -271,6 +299,14 @@ test('an authenticated Personal Web proof enables only the bound group and clear
   assert.equal((await tool({ request_id, query: 'test' }, 'chat_search')).ok, true)
   bindings.clear()
   assert.equal((await tool({ request_id, query: 'test' }, 'chat_search')).code, 'forbidden')
+  expire()
+  assert.equal((await bind()).code, 'forbidden')
+})
+
+test('Personal Web binding requires explicit opt-in', async () => {
+  const { tool, request_id, proofs } = await historyFixture('history-disabled')
+  assert.equal((await tool({ request_id, action: 'issue' }, 'bind_chat')).code, 'forbidden')
+  assert.equal(proofs(), 0)
 })
 
 test('Personal Web never admits foreign or missing chat IDs even at a known position', async () => {

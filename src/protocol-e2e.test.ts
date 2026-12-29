@@ -296,6 +296,7 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
         'lark_bridge_open_thread',
         'lark_bridge_item_card',
         'lark_bridge_ask',
+        'lark_bridge_bind_chat',
         'lark_bridge_chat_search',
         'lark_bridge_chat_history',
         'lark_bridge_get_images',

@@ -762,6 +762,7 @@ export class BridgeWorkerController {
       onOpenThread: (input) => this.engine.handleBotOpenThread(input),
       onItemCard: (input) => this.engine.handleBotItemCard(input),
       onAsk: (input) => this.engine.handleBotAsk(input),
+      onBindChat: (requestId, action) => this.engine.handleBotBindChat(requestId, action),
       onChatSearch: (input, signal) => this.engine.handleBotChatSearch(input, signal),
       onChatHistory: (input, signal) => this.engine.handleBotChatHistory(input, signal),
       onGetImage: (input) => this.engine.handleBotGetImage(input),

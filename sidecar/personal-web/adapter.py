@@ -84,6 +84,12 @@ def render_qr(content: str) -> str:
     )
 
 
+def _removed(raw):
+    # Message.Status.DELETED = 2 in the pinned schema. Decoders may emit the enum name.
+    return (raw.get("deleted") or raw.get("isDeleted") or raw.get("isRemoved")
+            or raw.get("status") in (2, "2", "DELETED"))
+
+
 def _summary(message):
     # The upstream media summaries include attachment keys. Only expose the media type.
     kind = message.get("msg_type_name") or "TEXT"
@@ -253,7 +259,7 @@ class LarkXAdapter:
         raw = (response.get("messages") or {}).get(parent_id)
         if not raw or (raw.get("chatId") or raw.get("channelId")) != chat_id or raw.get("id") != parent_id:
             return None
-        if not 0 < raw.get("position", 0) < before:
+        if _removed(raw) or not 0 < raw.get("position", 0) < before:
             return None
         return self._decode_history_row(raw, raw["position"])
 
@@ -293,7 +299,7 @@ class LarkXAdapter:
                 if pos is None and str(key).isdecimal():
                     pos = int(key)
                 if (type(pos) is int and start <= pos < high and raw.get("id")
-                        and not raw.get("deleted") and not raw.get("isDeleted")):
+                        and not _removed(raw)):
                     rows[pos] = self._decode_history_row(raw, pos)
             high = start
 

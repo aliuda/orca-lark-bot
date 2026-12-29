@@ -25,7 +25,7 @@ export function isPersonalKey(key?: string): boolean {
 }
 
 export function personalRefusal(): CallbackOutcome {
-  return { ok: false, code: 'forbidden', message: 'Personal Web allows only current-group history and one inline answer via complete.' }
+  return { ok: false, code: 'forbidden', message: 'Personal Web allows current-group reads, optional Owner binding and one inline answer via complete.' }
 }
 
 export function personalUnavailable(): CallbackOutcome {
@@ -160,7 +160,8 @@ export class PersonalRequests implements PersonalCallbacks {
   async accept(event: Frame): Promise<void> {
     const { self, ledger, tombstones, dispatcher, now, officialYield } = this.options
     if (this.options.bindings && event.self_user_id !== self) this.options.bindings.clear()
-    if (!this.closed && this.options.userReadBroker && this.options.settings().personalWebUserReadEnabled &&
+    if (!this.closed && this.options.userReadBroker && this.options.settings().personalWebEnabled &&
+        this.options.settings().personalWebUserReadEnabled &&
         event.self_user_id === self && typeof event.chat_id === 'string' && typeof event.text === 'string' &&
         /^[0-9a-f]{24}$/.test(event.text)) {
       await this.options.bindings?.verifyAndBind(event as unknown as Observation, this.options.userReadBroker)

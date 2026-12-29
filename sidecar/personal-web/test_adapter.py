@@ -83,6 +83,20 @@ class AdapterTests(unittest.TestCase):
         self.assertTrue(page["foreign_chat"])
         self.adapter.decoders.decode_message_content.assert_called_once_with(4, b"same chat")
 
+    def test_removed_messages_and_quotes_are_never_decoded(self):
+        client = self.history_client()
+        def row(p, **flags):
+            return dict(chatId="23", id=str(p), type=4, position=p, content=b"visible", **flags)
+        client.api.side_effect = [
+            {"messages": {"2": row(2, status=2), "3": row(3, isRemoved=True),
+                          "4": row(4, status="DELETED"), "5": row(5, status=3)}},
+            {"messages": {"1": row(1, isRemoved=True)}},
+        ]
+        page = self.adapter.chat_history("23", max_position=6, limit=4, light=True, parent_id="1")
+        self.assertEqual([m["position"] for m in page["messages"]], [5])
+        self.assertNotIn("quoted", page)
+        self.adapter.decoders.decode_message_content.assert_called_once_with(4, b"visible")
+
     def test_history_holes_empty_page_and_fallback(self):
         client = self.history_client()
         client.get_chat_info.return_value = {"lastMessagePosition": 207}

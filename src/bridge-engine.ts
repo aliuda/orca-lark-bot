@@ -1843,6 +1843,22 @@ export class BridgeEngine {
     }
   }
 
+  handleBotBindChat(requestId: string, action: 'issue' | 'status'): CallbackOutcome {
+    const settings = this.getSettings()
+    if (this.disposed || !settings.personalWebEnabled || !settings.personalWebUserReadEnabled ||
+        !isPersonalKey(requestId)) return denied
+    const target = this.personal?.readTarget?.(requestId)
+    const registry = this.personal?.bindings
+    if (!registry || !target || !/^\d+$/.test(target.chat)) return denied
+    const bound = !!registry.lookup(target.account, target.chat)
+    if (bound || action === 'status') return { ok: true, bound }
+    if (action !== 'issue') return denied
+    try {
+      const binding_code = registry.issueCode(target.account, target.chat)
+      return { ok: true, bound: false, binding_code, expires_in_sec: 120 }
+    } catch { return { ok: false, code: 'unavailable' } }
+  }
+
   /** Resolve again on every page and after every await. No capability comes from a caller-supplied group. */
   private ownerReadTarget(requestId: string, search: boolean) {
     const settings = this.getSettings()
