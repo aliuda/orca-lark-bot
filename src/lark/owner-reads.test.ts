@@ -24,6 +24,52 @@ function harness(pollMs?: number) {
   return { reads, s, row, broker, ctrl, advance: (ms: number) => { clock += ms } }
 }
 
+test('around scans a thread in descending order through the anchor and its adjacent older rows', async () => {
+  const { reads, s, row } = harness()
+  s.threadId = 'omt_current'
+  const thread = Array.from({ length: 250 }, (_, index) => ({
+    ...row(index + 1, 'line-' + (index + 1)), threadId: s.threadId
+  }))
+  s.get = async () => [{ ...thread[98] }]
+  let calls = 0
+  s.list = async params => {
+    assert.deepEqual(params.container, { type: 'thread', threadId: 'omt_current' })
+    assert.equal(params.sortType, 'ByCreateTimeDesc')
+    assert.equal(params.startTimeSec, undefined)
+    assert.equal(params.endTimeSec, undefined)
+    assert.equal(params.pageToken, calls ? String(calls) : undefined)
+    const start = 50 * calls++
+    return { items: thread.slice(start, start + 50), hasMore: calls < 5, pageToken: String(calls) }
+  }
+  const result = await reads.around(s, { aroundMessageId: 'om_99', limit: 7 })
+  assert.equal(calls, 3)
+  assert.equal(result.count, 7)
+  assert.deepEqual(result.text!.match(/line-\d+/g), [102, 101, 100, 99, 98, 97, 96].map(n => 'line-' + n))
+})
+
+test('around never stitches distant thread pages when the anchor is beyond the cap or a token repeats', async () => {
+  const { reads, s, row, ctrl } = harness()
+  s.threadId = 'omt_current'
+  const threadRow = (n: number) => ({ ...row(n, 'hidden'), threadId: s.threadId })
+  s.get = async () => [threadRow(490)]
+  let calls = 0
+  s.list = async () => {
+    const first = 50 * calls++ + 1
+    return { items: Array.from({ length: 50 }, (_, i) => threadRow(first + i)), hasMore: true, pageToken: String(calls) }
+  }
+  const around = () => reads.around(s, { aroundMessageId: 'om_490' })
+  const result = await around()
+  assert.equal(calls, 8)
+  assert.equal(result.code, 'unavailable')
+  assert.equal(result.text, undefined)
+  calls = 0
+  s.list = async () => { calls++; return { items: [threadRow(1)], hasMore: true, pageToken: 'repeat' } }
+  assert.equal((await around()).code, 'unavailable')
+  assert.equal(calls, 2)
+  s.list = async () => { ctrl.abort(); return { items: [threadRow(490)], hasMore: false } }
+  await assert.rejects(around())
+})
+
 test('5,000 long messages fit in ten fenced slices, deduplicated and redacted before shortening', async () => {
   const { reads, s, row, advance } = harness()
   let pages = 0
@@ -45,7 +91,9 @@ test('5,000 long messages fit in ten fenced slices, deduplicated and redacted be
     assert.equal(result.shortened, 5000)
     assert.equal(result.covered_from, s.trigger - 5000)
     assert.equal(result.covered_to, s.trigger - 1)
-    assert.equal(result.complete, true)
+    assert.equal(result.complete, false)
+    assert.equal(result.has_more, true)
+    assert.equal(result.stop_reason, 'count_limit')
     assert.equal(pages, 100)
     assert.ok(result.next_cursor)
     const replay = result.next_cursor
@@ -86,6 +134,47 @@ test('polling is bounded, concurrent digests are rejected, and only one copy of 
     assert.equal(result.shown, 3)
     assert.match(result.text!, /same x2 \| newest/)
     assert.ok(!result.text!.includes('hidden'))
+  } finally { reads.revoke() }
+})
+
+test('digest distinguishes count truncation inside a page from exact exhaustion', async () => {
+  const { reads, s, row, advance } = harness()
+  s.list = async () => ({ items: [row(1, 'first'), row(2, 'second')], hasMore: false })
+  try {
+    const partial = await reads.digest(s, { count: 1 })
+    assert.equal(partial.complete, false)
+    assert.equal(partial.has_more, true)
+    assert.equal(partial.fetched, 1)
+    assert.ok(!partial.text!.includes('second'))
+    advance(110)
+    const full = await reads.digest(s, { count: 2 })
+    assert.equal(full.complete, true)
+    assert.equal(full.has_more, false)
+    assert.equal(full.stop_reason, 'end')
+  } finally { reads.revoke() }
+})
+
+test('digest keeps redacted partial pages on a 429 and reports the cooldown without retrying', async () => {
+  const { reads, s, row, advance } = harness()
+  let calls = 0
+  s.list = async params => {
+    calls++
+    if (params.pageToken) throw new RateLimited(47)
+    advance(110)
+    return { items: [row(1, 'latest token=CANARY'), row(2, 'earlier')], hasMore: true, pageToken: 'p2' }
+  }
+  try {
+    const result = await reads.digest(s, { count: 100 })
+    assert.equal(result.ok, true)
+    assert.equal(result.complete, false)
+    assert.equal(result.has_more, true)
+    assert.equal(result.stop_reason, 'rate_limited')
+    assert.equal(result.retryAfterSec, 47)
+    assert.equal(result.fetched, 2)
+    assert.equal(result.shown, 2)
+    assert.match(result.text!, /earlier[\s\S]*latest/)
+    assert.ok(!result.text!.includes('CANARY'))
+    assert.equal(calls, 2)
   } finally { reads.revoke() }
 })
 

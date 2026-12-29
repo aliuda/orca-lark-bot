@@ -22,8 +22,13 @@ function fakeCli(self = 'ou_owner') {
         else if (path.endsWith('search')) {
           if (input.query === '0123456789abcdef01234567') data = {items: ['om_match']}
           else {
-            if (input.query !== 'private-canary' || input.filter.chat_ids.join() !== 'oc_group' ||
-                input.page_token !== 'secret-page') process.exit(2)
+            require('node:assert/strict').deepEqual(input, {
+              query: 'private-canary',
+              filter: {
+                chat_type: 'group', chat_ids: ['oc_group'], from_ids: ['ou_sender'],
+                time_range: { start_time: '1970-01-01T00:00:00.001Z', end_time: '1970-01-01T00:00:03.000Z' }
+              }
+            })
             data = {items: items.map(i => i.message_id), has_more: true, page_token: 'more'}
           }
         } else if (path.endsWith('mget')) data = {items: items.filter(i => input.message_ids.includes(i.message_id))}
@@ -42,7 +47,7 @@ function fakeCli(self = 'ou_owner') {
 
 test('broker maps only four fixed single-page operations, passes input over stdin and guards every message', async () => {
   const { cli, args, scope } = fakeCli()
-  const search = await cli.search(scope, { query: 'private-canary', since: 1, until: 3000, pageToken: 'secret-page' })
+  const search = await cli.search(scope, { query: 'private-canary', sender: 'ou_sender', since: 1, until: 3000, pageToken: 'page-2' })
   assert.deepEqual(search.items.map(i => i.messageId), ['om_match'])
   assert.equal(search.pageToken, 'more')
   assert.equal(search.hasMore, true)
@@ -55,7 +60,9 @@ test('broker maps only four fixed single-page operations, passes input over stdi
     .map(s => '/open-apis/im/v1/' + s))
   for (const argv of args) {
     const post = argv[2].endsWith('messages/search')
-    assert.deepEqual(argv, ['api', post ? 'POST' : 'GET', argv[2], '--as', 'user', post ? '--data' : '--params', '-'])
+    const paging = argv === args[0] ? { page_size: 20, page_token: 'page-2' } : { page_size: 20 }
+    const input = post ? ['--params', JSON.stringify(paging), '--data', '-'] : ['--params', '-']
+    assert.deepEqual(argv, ['api', post ? 'POST' : 'GET', argv[2], '--as', 'user', ...input])
   }
   const other = fakeCli('ou_other')
   await assert.rejects(other.cli.mget(scope, ['om_match']))

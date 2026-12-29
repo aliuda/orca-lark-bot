@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
+import { RateLimited } from './lark/rate-limit'
 import { OwnerReads, denied, invalid, type ReadScope } from './lark/owner-reads'
 import { AccountMismatch, LarkCliUserReadBroker, type UserReadBroker } from './lark/user-read-broker'
 import type { CallbackOutcome, ChatHistoryInput, ChatSearchInput } from './bot/callback-server'
@@ -1660,11 +1661,14 @@ export class BridgeEngine {
       await this.readMemberPages(transport, chatId, names, () =>
         this.evaluateNotifyTarget({ chatId, chatType: 'group', tenantAppScope: scope }, record).allowed, caller
       )
+      if (caller?.aborted) return { names: cached?.names }
       this.cacheMemberNames(chatId, names, now)
       this.memberNameFailures.delete(chatId)
       this.signals.memberNamesReadAt = now
       return { names }
     } catch (err) {
+      // Caller cancellation says nothing about member permissions or service health.
+      if (caller?.aborted) return { names: cached?.names }
       const reason: MemberNamesFailure = classifyHistoryError(err) === 'permission' ? 'permission' : 'error'
       this.memberNameFailures.set(chatId, { at: now, reason })
       this.signals.memberNamesErrorAt = now
@@ -1918,6 +1922,9 @@ export class BridgeEngine {
         return denied
       }
       try { scope.check() } catch { return denied }
+      if (error instanceof RateLimited) {
+        return { ok: false, code: 'unavailable', stop_reason: 'rate_limited', retryAfterSec: error.retryAfterSec }
+      }
       return { ok: false, code: 'lookup_failed', message: 'Owner read unavailable.' }
     }
   }
@@ -2036,13 +2043,14 @@ export class BridgeEngine {
       anchor = { beforeMs: cursor.createTimeMs, excludeMessageId: cursor.messageId }
     }
 
+    const revoked: CallbackOutcome = { ok: false, code: 'forbidden', message: 'Group access revoked.' }
     const canRead = () =>
       !signal?.aborted && !this.privatePairingRefusal(privateOwner) &&
       !(rec && this.scopedReadRefusal(rec)) &&
       this.evaluateNotifyTarget(resolved.target, rec).allowed
-    if (!canRead()) return denied
+    if (!canRead()) return revoked
     const members = await this.lookupMemberNames(chatId, rec, signal)
-    if (!canRead()) return denied
+    if (!canRead()) return revoked
     const labeler = new SenderLabeler({
       ownerOpenId: this.store.getOwnerState().ownerOpenId,
       botAppId: settings.appId,
@@ -2057,7 +2065,7 @@ export class BridgeEngine {
         signal: timeout()
       })
     } catch (err) {
-      if (!canRead()) return denied
+      if (!canRead()) return revoked
       const reason = classifyHistoryError(err)
       this.signals.recentChatErrorAt = this.now()
       this.signals.recentChatError = reason
@@ -2066,14 +2074,14 @@ export class BridgeEngine {
       return { ok: false, code: 'lookup_failed', message: CHAT_HISTORY_ERRORS[reason] }
     }
     // A permission may have changed while Feishu was returning the history.
-    if (!canRead()) return denied
+    if (!canRead()) return revoked
     page.items = page.items.filter((item) => Boolean(item.chatId) && item.chatId === chatId)
     this.signals.recentChatReadAt = this.now()
     // Images / files shown here count as this request's (or conversation's) context.
     const scopes = rec ? [`req:${rec.requestId}`, `conv:${rec.conversationKey}`] : [`conv:${input.conversationKey ?? send!.binding.conversationKey}`]
     const images = this.media.issuer(chatId, scopes)
     const extras = await this.historyExtras(transport, page.items, labeler, images, signal)
-    if (!canRead()) return denied
+    if (!canRead()) return revoked
     const sanitize = groupSanitizer(this.secretsToRedact())
     const rendered = renderChatHistory(page.items, labeler, {
       header: threadId ? THREAD_HISTORY_HEADER : HISTORY_HEADER,

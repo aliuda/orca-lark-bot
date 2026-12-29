@@ -60,15 +60,19 @@ function launch(args: string[]) {
   })
 }
 
-/** Keep the subprocess behind a closed verb/path table. Neither argv nor errors carry request data. */
+/** Only paging parameters may appear in argv. Queries, filters and IDs always travel over stdin. */
 export class LarkCliUserReadBroker implements UserReadBroker {
   constructor(private readonly start: (args: string[]) => ChildProcessWithoutNullStreams = launch) {}
 
-  private async call(op: keyof typeof endpoints, input: Json, signal: AbortSignal, expected?: string) {
+  private async call(op: keyof typeof endpoints, input: Json, signal: AbortSignal, expected?: string, pageToken?: string) {
     signal.throwIfAborted()
     const [method, path] = endpoints[op]
     const result = await new Promise<Json>((resolve, reject) => {
-      const child = this.start(['api', method, path, '--as', 'user', method === 'POST' ? '--data' : '--params', '-'])
+      // The CLI accepts only one stdin stream. Search uses it for the entire request body.
+      const args = ['api', method, path, '--as', 'user']
+      if (op === 'search') args.push('--params', JSON.stringify({ page_size: 20, page_token: pageToken }), '--data', '-')
+      else args.push('--params', '-')
+      const child = this.start(args)
       let stdout = '', stderr = '', done = false
       const finish = () => {
         done = true
@@ -159,13 +163,13 @@ export class LarkCliUserReadBroker implements UserReadBroker {
   private async find(p: SearchPage, signal: AbortSignal, scope?: UserScope) {
     scope?.check()
     const { data, selfId } = await this.call('search', {
-      query: p.query, page_size: 20, page_token: p.pageToken,
+      query: p.query,
       filter: {
         chat_type: 'group', chat_ids: scope ? [scope.chatId] : undefined,
-        sender_ids: p.sender ? [p.sender] : undefined,
-        start_time: String(Math.floor(p.since / 1000)), end_time: String(Math.floor(p.until / 1000))
+        from_ids: p.sender ? [p.sender] : undefined,
+        time_range: { start_time: new Date(p.since).toISOString(), end_time: new Date(p.until).toISOString() }
       }
-    }, signal, scope?.selfId)
+    }, signal, scope?.selfId, p.pageToken)
     scope?.check()
     const hits = data.items ?? data.message_ids
     if (!Array.isArray(hits) || hits.length > 20) invalid()

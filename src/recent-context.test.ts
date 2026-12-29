@@ -310,6 +310,26 @@ test('missing scopes: history and member names each degrade to a readable line; 
   assert.ok((snap.signals?.recentChatReadAt ?? 0) > (snap.signals?.recentChatErrorAt ?? 0))
 })
 
+test('cancelling a history member lookup preserves the ordinary refusal and does not cache a failure', async () => {
+  const { engine, transport, worker } = await setup()
+  const caller = new AbortController()
+  const list = transport.listChatMembers.bind(transport)
+  transport.listChatMembers = async () => {
+    caller.abort()
+    throw new Error('Member lookup cancelled')
+  }
+  const cancelled = await engine.handleBotChatHistory({ chatId: 'oc_grp' }, caller.signal)
+  assert.equal(cancelled.code, 'forbidden')
+  assert.equal(cancelled.message, 'Group access revoked.')
+  assert.equal((await worker.request('bridge.getSnapshot')).signals?.memberNamesErrorAt, undefined)
+  assert.ok(!worker.logs.join(' ').includes('group member names lookup failed'))
+  transport.listChatMembers = list
+  transport.chatHistory.set('chat:oc_grp', [item('om_a', 5, 'known sender')])
+  const retry = await engine.handleBotChatHistory({ chatId: 'oc_grp' })
+  assert.equal(transport.listChatMembersCalls.length, 1)
+  assert.ok(retry.text!.includes(MEMBERS[1].name))
+})
+
 test('member names are kept in memory for 30 minutes; quoted messages use the same labels as the recent chat', async () => {
   const ctx = await setup()
   ctx.transport.chatHistory.set('chat:oc_grp', [item('om_a', 5, '方案 B 更好', 'ou_li'), item('om_b', 4, '同意', 'ou_new')])
@@ -473,6 +493,25 @@ function mockReads() {
   }
   return { broker, calls: () => calls }
 }
+
+test('search and around surface the upstream cooldown when rate limited', async () => {
+  const fake = mockReads()
+  const { engine, transport, dispatched } = await setup({ settings: { chatSearchEnabled: true }, userReadBroker: fake.broker })
+  await transport.simulateIncoming(at('find', { messageId: 'om_trigger' }))
+  const requestId = dispatched[0].payload.request_id
+  fake.broker.search = async () => { throw new RateLimited(17) }
+  transport.messageLookup.set('om_hit', [item('om_hit', 3, 'hidden')])
+  transport.chatHistory.set('chat:oc_grp', new RateLimited(23))
+  const search = await engine.handleBotChatSearch({ requestId, query: 'hidden' })
+  const around = await engine.handleBotChatHistory({ requestId, aroundMessageId: 'om_hit' })
+  for (const result of [search, around]) {
+    assert.equal(result.code, 'unavailable')
+    assert.equal(result.stop_reason, 'rate_limited')
+    assert.equal(result.text, undefined)
+  }
+  assert.equal(search.retryAfterSec, 17)
+  assert.equal(around.retryAfterSec, 23)
+})
 
 test('Owner search redacts before matching, rejects scope replay before I/O and caps calls', async () => {
   const fake = mockReads()

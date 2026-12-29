@@ -11,6 +11,7 @@ export const denied: CallbackOutcome = { ok: false, code: 'forbidden', message: 
 export const invalid: CallbackOutcome = { ok: false, code: 'invalid_params' }
 const ttl = 600_000
 const digestSize = 16_000
+const threadPageCap = 8
 
 export interface ReadScope extends UserScope {
   key: string
@@ -186,6 +187,53 @@ export class OwnerReads {
     }
   }
 
+  /** Thread containers ignore time filters. Only a contiguous descending scan proves adjacency. */
+  private async threadWindow(s: ReadScope, threadId: string, anchor: LarkMessageItem, limit: number) {
+    const rows = new Map<string, LarkMessageItem>()
+    const tokens = new Set<string>()
+    let pageToken: string | undefined
+    let anchorIndex = -1
+    for (let n = 0; n < threadPageCap; n++) {
+      s.check()
+      const page = await s.list({
+        container: { type: 'thread', threadId }, pageToken, pageSize: 50, sortType: 'ByCreateTimeDesc'
+      }, s.signal)
+      s.check()
+      for (const row of page.items) {
+        if (!visible(s, row) || rows.has(row.messageId)) continue
+        if (row.messageId === anchor.messageId) {
+          if (row.createTimeMs !== anchor.createTimeMs) return
+          anchorIndex = rows.size
+        }
+        rows.set(row.messageId, row)
+      }
+      // Near the newest end, use more older rows to fill the requested window.
+      if (anchorIndex >= 0 && rows.size >= Math.max(limit, anchorIndex + 1 + Math.floor(limit / 2))) break
+      if (!page.hasMore || !page.pageToken || tokens.has(page.pageToken)) break
+      pageToken = page.pageToken
+      tokens.add(pageToken)
+    }
+    if (anchorIndex >= 0) return [...rows.values()].reverse()
+  }
+
+  private async chatWindow(s: ReadScope, anchor: LarkMessageItem) {
+    const second = Math.floor(anchor.createTimeMs / 1000)
+    const rows = new Map([[anchor.messageId, anchor]])
+    // Both directions include the anchor second. Deduplicate by ID and sort by the original ms.
+    for (const older of [true, false]) {
+      s.check()
+      const page = await s.list({
+        container: { type: 'chat', chatId: s.chatId },
+        pageSize: 50, sortType: older ? 'ByCreateTimeDesc' : 'ByCreateTimeAsc',
+        startTimeSec: older ? undefined : second,
+        endTimeSec: older ? second : Math.floor((s.trigger - 1) / 1000)
+      }, s.signal)
+      s.check()
+      for (const row of page.items) if (visible(s, row) && !rows.has(row.messageId)) rows.set(row.messageId, row)
+    }
+    return [...rows.values()].sort((a, b) => a.createTimeMs - b.createTimeMs || a.messageId.localeCompare(b.messageId))
+  }
+
   async around(s: ReadScope, p: ChatHistoryInput): Promise<CallbackOutcome> {
     const h = p.around && this.load(s, p.around)
     if (p.around !== undefined && (!h || h.kind !== 'around')) return denied
@@ -196,22 +244,11 @@ export class OwnerReads {
     const anchor = (await s.get(id, s.signal)).find(i => i.messageId === id && visible(s, i))
     s.check()
     if (!anchor || (h && h.kind === 'around' && h.time !== anchor.createTimeMs)) return denied
-    const second = Math.floor(anchor.createTimeMs / 1000)
-    const rows = new Map([[id, anchor]])
-    // Both directions include the anchor second. Deduplicate by ID and sort by the original ms.
-    for (const older of [true, false]) {
-      s.check()
-      const page = await s.list({
-        container: s.threadId ? { type: 'thread', threadId: s.threadId } : { type: 'chat', chatId: s.chatId },
-        pageSize: 50, sortType: older ? 'ByCreateTimeDesc' : 'ByCreateTimeAsc',
-        startTimeSec: older ? undefined : second,
-        endTimeSec: older ? second : Math.floor((s.trigger - 1) / 1000)
-      }, s.signal)
-      s.check()
-      for (const row of page.items) if (visible(s, row) && !rows.has(row.messageId)) rows.set(row.messageId, row)
-    }
-    const sorted = [...rows.values()].sort((a, b) => a.createTimeMs - b.createTimeMs || a.messageId.localeCompare(b.messageId))
-    const start = Math.max(0, Math.min(sorted.length - limit, sorted.indexOf(anchor) - Math.floor(limit / 2)))
+    const sorted = s.threadId ? await this.threadWindow(s, s.threadId, anchor, limit) : await this.chatWindow(s, anchor)
+    s.check()
+    if (!sorted) return { ok: false, code: 'unavailable', message: 'Could not locate the anchor in the bounded thread scan.' }
+    const index = sorted.findIndex(row => row.messageId === id)
+    const start = Math.max(0, Math.min(sorted.length - limit, index - Math.floor(limit / 2)))
     const lines = sorted.slice(start, start + limit).map(row =>
       row.createTimeMs + ' ' + sender(row) + ' ' + truncateRunes(content(s, row), 280))
     return { ok: true, text: frame(lines), count: lines.length }
@@ -230,20 +267,36 @@ export class OwnerReads {
     const ids = new Set<string>()
     const tokens = new Set<string>()
     let pageToken: string | undefined
-    let complete = false
+    let hasMore = true
+    let stopReason = 'page_limit'
+    let retryAfterSec: number | undefined
     for (let n = 0; n < 100; n++) {
       const wait = this.nextPageAt - this.now()
       if (wait > 0) await delay(wait, undefined, { signal })
       signal.throwIfAborted()
       s.check()
       this.nextPageAt = this.now() + 101
-      const page = await s.list({
-        container: s.threadId ? { type: 'thread', threadId: s.threadId } : { type: 'chat', chatId: s.chatId },
-        pageSize: 50, pageToken, startTimeSec: Math.floor(job.since / 1000),
-        endTimeSec: Math.floor((job.until - 1) / 1000)
-      }, AbortSignal.any([signal, AbortSignal.timeout(15_000)]))
+      let page: LarkMessagePage
+      try {
+        page = await s.list({
+          container: s.threadId ? { type: 'thread', threadId: s.threadId } : { type: 'chat', chatId: s.chatId },
+          pageSize: 50, pageToken, startTimeSec: Math.floor(job.since / 1000),
+          endTimeSec: Math.floor((job.until - 1) / 1000)
+        }, AbortSignal.any([signal, AbortSignal.timeout(15_000)]))
+      } catch (error) {
+        if (!(error instanceof RateLimited)) throw error
+        retryAfterSec = error.retryAfterSec ?? 1
+        this.nextPageAt = this.now() + retryAfterSec * 1000
+        stopReason = 'rate_limited'
+        if (!job.fetched) {
+          job.result = { ok: false, code: 'unavailable', retryAfterSec, stop_reason: stopReason }
+          return
+        }
+        break
+      }
       signal.throwIfAborted()
       s.check()
+      hasMore = page.hasMore
       for (const row of page.items.slice(0, 50)) {
         if (!row.chatId || row.chatId !== s.chatId) {
           if (row.chatId) s.foreign()
@@ -251,6 +304,8 @@ export class OwnerReads {
         }
         if (!row.messageId || ids.has(row.messageId) || row.createTimeMs < job.since ||
             row.createTimeMs >= job.until || row.messageId === s.triggerId) continue
+        // Even the final upstream page can contain additional in-range messages.
+        if (job.fetched === job.requested) { hasMore = true; break }
         ids.add(row.messageId)
         job.fetched++
         if (visible(s, row, job.since, job.until) && !['sticker','emotion'].includes(row.msgType)) {
@@ -258,10 +313,10 @@ export class OwnerReads {
           if (text) rows.push({ time: row.createTimeMs, sender: sender(row), text: shorten(text, 2000),
             digest: hash(text), clipped: text.length > 2000 })
         }
-        if (job.fetched === job.requested) break
       }
-      if (!page.hasMore || job.fetched === job.requested) { complete = true; break }
-      if (!page.pageToken || tokens.has(page.pageToken)) break
+      if (!hasMore) { stopReason = 'end'; break }
+      if (job.fetched === job.requested) { stopReason = 'count_limit'; break }
+      if (!page.pageToken || tokens.has(page.pageToken)) { stopReason = 'invalid_page'; break }
       pageToken = page.pageToken
       tokens.add(pageToken)
     }
@@ -269,7 +324,8 @@ export class OwnerReads {
     const { slices, shortened } = compact(rows)
     job.slices = slices
     job.result = { ok: true, status: 'ready', requested: job.requested, fetched: job.fetched, shown: rows.length,
-      shortened, covered_from: rows[0]?.time, covered_to: rows.at(-1)?.time, threads_not_expanded: !s.threadId, complete }
+      shortened, covered_from: rows[0]?.time, covered_to: rows.at(-1)?.time, threads_not_expanded: !s.threadId,
+      complete: !hasMore, has_more: hasMore, stop_reason: stopReason, retryAfterSec }
   }
 
   async digest(s: ReadScope, p: ChatHistoryInput): Promise<CallbackOutcome> {
@@ -295,12 +351,8 @@ export class OwnerReads {
       const current: Digest = { expires, key: s.key, cursor: randomUUID(), requested, fetched: 0, ...range,
         slices: [], busy: false, abort: new AbortController(), timer }
       this.job = job = current
-      current.pending = this.collect(s, current).catch(error => {
-        if (error instanceof RateLimited) {
-          const retryAfterSec = error.retryAfterSec ?? 1
-          this.nextPageAt = this.now() + retryAfterSec * 1000
-          current.result = { ok: false, code: 'unavailable', retryAfterSec, stop_reason: 'rate_limited' }
-        } else current.result = { ok: false, code: 'lookup_failed' }
+      current.pending = this.collect(s, current).catch(() => {
+        current.result = { ok: false, code: 'lookup_failed' }
       })
     }
     if (job.busy) return { ok: false, code: 'unavailable' }
