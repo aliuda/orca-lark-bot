@@ -33,6 +33,9 @@ function fakeCli(self = 'ou_owner') {
           if (input.query === '0123456789abcdef01234567') data = {
             items: [hit('om_match', 'oc_group')], has_more: false, notice: ''
           }
+          else if (input.query === 'omitted') data = { has_more: false }
+          else if (input.query === 'null') data = { items: null }
+          else if (input.query === 'malformed') data = { items: 'bad', has_more: false }
           else if (input.query === 'fail') process.exit(3)
           else if (input.query === '000000000000000000000000') data = {
             items: [hit('om_match', 'oc_mismatch')], has_more: false, notice: ''
@@ -62,7 +65,7 @@ function fakeCli(self = 'ou_owner') {
   }, () => now)
   const scope: UserScope = { chatId: 'oc_group', selfId: 'ou_owner', signal: new AbortController().signal,
     check: () => {}, foreign: () => {} }
-  return { cli, args, scope, advance: () => { now += 10_000 } }
+  return { cli, args, scope, switchTo: (id: string) => { self = id }, advance: () => { now += 10_000 } }
 }
 
 test('broker verifies user_info and maps only four fixed single-page IM operations, passes input over stdin and guards every message', async () => {
@@ -135,4 +138,23 @@ test('abort kills the in-flight CLI and prevents a subsequent spawn', async () =
   assert.equal(await stopped, 'SIGKILL')
   await assert.rejects(read())
   assert.equal(started, 1)
+})
+
+test('message search accepts omitted and null items as empty results, rejecting malformed lists', async () => {
+  const { cli, scope } = fakeCli()
+  for (const query of ['omitted', 'null']) {
+    const result = await cli.search(scope, { query, since: 1, until: 2 })
+    assert.deepEqual(result.items, [])
+    assert.equal(result.hasMore, false)
+  }
+  await assert.rejects(cli.search(scope, { query: 'malformed', since: 1, until: 2 }))
+})
+
+test('a bound Personal Web read refreshes the CLI identity even within the page cache', async () => {
+  const { cli, scope, args, switchTo } = fakeCli()
+  scope.binding = 'binding'
+  await cli.mget(scope, ['om_match'])
+  switchTo('ou_other')
+  await assert.rejects(cli.mget(scope, ['om_match']))
+  assert.deepEqual(args.map(a => a[2].split('/').pop()), ['user_info', 'mget', 'user_info'])
 })

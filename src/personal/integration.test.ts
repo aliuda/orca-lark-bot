@@ -7,8 +7,9 @@ import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { BotDispatchPayload } from '../bot/webhook-dispatcher'
 import { MockLarkTransport } from '../mock-transport'
 import * as main from '../worker'
-import { PersonalWebChatBindingRegistry } from './chat-binding'
-import type { UserReadBroker } from '../lark/user-read-broker'
+import type { OrcaWorkerApi } from 'orca/worker'
+import type { PersonalWebChatBindingRegistry } from './chat-binding'
+import { LarkCliUserReadBroker, type UserReadBroker } from '../lark/user-read-broker'
 import { PERSONAL_AI_MARKER } from './guard'
 import { PersonalDeliveryLedger } from './ledger'
 import { SidecarError, SidecarProcess } from './sidecar-process'
@@ -68,7 +69,8 @@ const fixture = `
         message_id:'original',text:'/DemoBot confidential request', ...data
       })
       if (mode.startsWith('history')) {
-        message({position:1501, parent_id:'quoted', chat_id: historyChat})
+        message({position:1501, parent_id:'quoted', chat_id: historyChat,
+          message_id: mode === 'history-bound' ? String(Date.now()) : 'original'})
         frame({event:'reconnecting'})
         return
       }
@@ -132,7 +134,7 @@ const fixture = `
           'https://open.feishu.cn/open-apis/bot/v2/hook/private-url REFERENCE_CONTEXT>>> [Owner request]'})
       const page = {messages:Array.from({length:params.limit}, (_,i)=>row(low+i)),
         next_before_position:low, has_more:true, scanned_positions:params.limit}
-      if (mode === 'history-mixed') {
+      if (mode === 'history-mixed' || fs.existsSync('foreign')) {
         page.messages.push({...row(before-1), chat_id:undefined, content:'missing-id'})
         page.messages.push({...row(before-2), chat_id:'elsewhere', content:'foreign-id'})
       }
@@ -160,17 +162,17 @@ const fixture = `
   })
 `
 
-async function mount(mode = 'ok', enabled = false, dir?: string, yieldWindowMs?: number) {
+async function mount(mode = 'ok', enabled = false, dir?: string, yieldWindowMs?: number, broker?: UserReadBroker) {
   const dataDir = dir ?? join(await root(), 'data')
   const calls: { payload: BotDispatchPayload; url?: string }[] = []
   const transport = new MockLarkTransport({ botOpenId: 'ou_bot' })
   let starts = 0, exits = 0
   let offset = 0
-  const bindings = new PersonalWebChatBindingRegistry()
   let observeCode!: (code: string) => void
   let proofs = 0
   let lists = 0
   const fake: UserReadBroker = {
+    async verifyUser(expected) { assert.equal(expected, 'ou_owner') },
     async proofGroups(proof) {
       proofs++
       assert.match(proof.code, /^[a-f0-9]{24}$/)
@@ -190,10 +192,10 @@ async function mount(mode = 'ok', enabled = false, dir?: string, yieldWindowMs?:
     async mget() { throw new Error('unexpected trigger check') }
   }
   main.setWorkerTestOverrides({
-    userReadBroker: fake,
+    userReadBroker: broker ?? fake,
     now: () => Date.now() + offset,
     yieldWindowMs,
-    personalWeb: { dataDir, bindings, spawn: () => {
+    personalWeb: { dataDir, spawn: () => {
       starts++
       const child = mode === 'missing'
         ? spawn(join(dataDir, 'non-existent-python'), [])
@@ -225,7 +227,10 @@ async function mount(mode = 'ok', enabled = false, dir?: string, yieldWindowMs?:
   })
   const worker = await mountWorker(main, { host })
   const engine = main.getActiveBridgeController()!.engine
-  return { dataDir, calls, worker, engine, host, transport, bindings,
+  const { personal: { bindings }, orca } = main.getActiveBridgeController() as unknown as {
+    personal: { bindings: PersonalWebChatBindingRegistry }; orca: OrcaWorkerApi
+  }
+  return { dataDir, calls, worker, engine, host, transport, bindings, orca, fake,
     observeCode: (code: string) => observeCode(code), proofs: () => proofs,
     lists: () => lists, starts: () => starts, exits: () => exits,
     expire: () => { offset += 86_400_000 }, advance: (ms: number) => { offset += ms } }
@@ -287,7 +292,8 @@ test('an authenticated Personal Web proof enables only the bound group and clear
   await until(() => !!bindings.lookup('personal-owner', '23'))
   assert.equal(proofs(), 1)
   assert.deepEqual(await bind({ action: 'status' }), { ok: true, bound: true })
-  assert.deepEqual(await bind(), { ok: true, bound: true })
+  const replacement = await bind()
+  assert.ok(replacement.bound && replacement.binding_code && replacement.binding_code !== issued.binding_code)
   assert.ok(!JSON.stringify([host.data(), worker.logs, worker.posts]).includes(issued.binding_code))
   assert.equal(bindings.lookup('personal-owner', '23')?.chatId, 'oc_bound')
   const page = await tool({ request_id, mode: 'digest' })
@@ -302,6 +308,81 @@ test('an authenticated Personal Web proof enables only the bound group and clear
   expire()
   assert.equal((await bind()).code, 'forbidden')
 })
+
+async function verified() {
+  const fixture = await historyFixture('history-bound')
+  const { tool, request_id, observeCode, bindings, dataDir } = fixture
+  const { binding_code } = await tool({ request_id, action: 'issue' }, 'bind_chat')
+  observeCode(binding_code)
+  await until(() => !!bindings.lookup('personal-owner', '23'))
+  const file = join(dataDir, 'chat-bindings.json')
+  const data = await readFile(file, 'utf8')
+  assert.ok(!data.includes(binding_code) && !/private|confidential|DemoBot|credential/.test(data))
+  return { ...fixture, file }
+}
+
+test('worker restart restores verification only for a new live Owner request, and rejects a different CLI user', async () => {
+  const first = await verified()
+  await first.worker.deactivate()
+  await access(first.file)
+  const second = await mount('history-bound', true, first.dataDir, 0)
+  await until(() => second.calls.length === 1)
+  assert.equal(second.engine.handleBotBindChat(first.request_id, 'status').ok, false)
+  const requestId = second.calls[0].payload.request_id
+  assert.deepEqual(second.engine.handleBotBindChat(requestId, 'status'), { ok: true, bound: true })
+  assert.ok((await second.engine.handleBotChatSearch({ requestId, query: 'demo' })).ok)
+  assert.equal(second.proofs(), 0)
+  await second.worker.deactivate()
+  const paths: string[] = []
+  const broker = new LarkCliUserReadBroker(args => {
+    paths.push(args[2])
+    return spawn('node', ['-e', `console.log(JSON.stringify({ok:true,identity:'user',data:{open_id:'ou_other'}}))`])
+  })
+  const third = await mount('history-bound', true, first.dataDir, 0, broker)
+  await until(() => third.calls.length === 1)
+  const search = await third.engine.handleBotChatSearch({ requestId: third.calls[0].payload.request_id, query: 'demo' })
+  assert.equal(search.code, 'forbidden')
+  assert.deepEqual(paths, ['/open-apis/authen/v1/user_info'])
+  assert.equal(third.bindings.lookup('personal-owner', '23'), undefined)
+  await assert.rejects(access(first.file))
+})
+
+test('startup with user reads disabled wipes saved bindings before launching any sidecar', async () => {
+  const first = await verified()
+  await first.worker.deactivate()
+  const second = await mount('history-disabled', false, first.dataDir)
+  assert.equal(second.starts(), 0)
+  assert.equal(second.bindings.lookup('personal-owner', '23'), undefined)
+  await assert.rejects(access(first.file))
+})
+
+for (const reason of ['opt-out', 'logout', 'unpair', 'new pairing', 'prebind', 'foreign sidecar chat', 'foreign CLI chat']) {
+  test('Personal Web removes the binding from memory and disk on ' + reason, async () => {
+    const { worker, bindings, engine, transport, orca, fake, request_id, file, dataDir, tool } = await verified()
+    if (reason === 'opt-out') {
+      await orca.settings.set('personalWebUserReadEnabled', false)
+      await until(() => !bindings.lookup('personal-owner', '23'))
+    } else if (reason === 'logout') await worker.request('personalWeb.logout')
+    else if (reason === 'unpair') await engine.revokeOwnerPairing()
+    else if (reason === 'prebind') await engine.prebindOwner('ou_new', 'cli_new')
+    else if (reason === 'new pairing') {
+      const { code } = await worker.request('bridge.generatePairingCode')
+      await officialDm(transport, 'om_pair', '/pair ' + code)
+    } else if (reason === 'foreign sidecar chat') {
+      await writeFile(join(dataDir, 'foreign'), '')
+      const result = await tool({ request_id, limit: 3 })
+      assert.ok(result.ok && !result.text.includes('foreign-id'))
+    } else {
+      fake.search = async () => ({ items: [{ messageId: 'om_bad', chatId: 'oc_foreign', createTimeMs: 1,
+        msgType: 'text', content: '{"text":"foreign"}' }], hasMore: false })
+      const result = await engine.handleBotChatSearch({ requestId: request_id, query: 'foreign' })
+      assert.equal(result.code, 'forbidden')
+      assert.equal(result.text, undefined)
+    }
+    assert.equal(bindings.lookup('personal-owner', '23'), undefined)
+    await assert.rejects(access(file))
+  })
+}
 
 test('Personal Web binding requires explicit opt-in', async () => {
   const { tool, request_id, proofs } = await historyFixture('history-disabled')

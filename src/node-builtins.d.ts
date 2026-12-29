@@ -103,6 +103,7 @@ declare module 'node:fs/promises' {
   export function open(path: string, flags: 'wx' | 'r' | number, mode?: number): Promise<FileHandle>
   export function readdir(path: string, options?: { recursive?: boolean }): Promise<string[]>
   export interface Stats {
+    nlink: number
     mtimeMs: number
     size: number
     mode: number
@@ -123,10 +124,25 @@ declare module 'node:fs/promises' {
 }
 
 declare module 'node:fs' {
+  type Stats = import('node:fs/promises').Stats
+  export function lstatSync(path: string): Stats
+  export function fstatSync(fd: number): Stats
+  export function openSync(path: string, flags: number, mode?: number): number
+  export function closeSync(fd: number): void
+  export function fchmodSync(fd: number, mode: number): void
+  export function fsyncSync(fd: number): void
+  export function readFileSync(fd: number, encoding: 'utf8'): string
+  export function writeFileSync(fd: number, data: string, encoding: 'utf8'): void
+  export function mkdirSync(path: string, options: { recursive: true; mode: number }): string | undefined
+  export function unlinkSync(path: string): void
   export function renameSync(oldPath: string, newPath: string): void
   /** `O_NOFOLLOW` / `O_NONBLOCK` are undefined on Windows. */
   export const constants: {
     readonly O_RDONLY: number
+    readonly O_WRONLY: number
+    readonly O_CREAT: number
+    readonly O_EXCL: number
+    readonly O_DIRECTORY?: number
     readonly O_NOFOLLOW?: number
     readonly O_NONBLOCK?: number
   }

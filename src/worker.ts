@@ -280,6 +280,7 @@ export class BridgeWorkerController {
     const userReadBroker = overrides?.userReadBroker ?? new LarkCliUserReadBroker()
     this.personal = new SidecarManager({
       userReadBroker,
+      warn: message => this.orca.log(message),
       ...overrides?.personalWeb,
       officialYield,
       pluginDir: () => this.pluginDirInfo.pluginDir,
@@ -504,7 +505,6 @@ export class BridgeWorkerController {
         if (key === 'personalWebUserReadEnabled' || key === 'chatSearchEnabled') {
           void this.withRouteLock(async () => {
             this.settings[key] = await this.orca.settings.get(key).catch(() => false) === true
-            if (key === 'personalWebUserReadEnabled' && !this.settings[key]) this.personal.bindings.clear()
             await this.engine.closeRevokedScopedRequests()
           })
           return

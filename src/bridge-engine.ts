@@ -1851,11 +1851,11 @@ export class BridgeEngine {
     const registry = this.personal?.bindings
     if (!registry || !target || !/^\d+$/.test(target.chat)) return denied
     const bound = !!registry.lookup(target.account, target.chat)
-    if (bound || action === 'status') return { ok: true, bound }
+    if (action === 'status') return { ok: true, bound }
     if (action !== 'issue') return denied
     try {
       const binding_code = registry.issueCode(target.account, target.chat)
-      return { ok: true, bound: false, binding_code, expires_in_sec: 120 }
+      return { ok: true, bound, binding_code, expires_in_sec: 120 }
     } catch { return { ok: false, code: 'unavailable' } }
   }
 
@@ -1869,7 +1869,7 @@ export class BridgeEngine {
       const binding = target && this.personal?.bindings?.lookup(target.account, target.chat)
       if (!target || !binding) return
       return { requestId, generation: this.policyGeneration, binding: binding.id, account: target.account,
-        chatId: binding.chatId, selfId: binding.selfId, trigger: target.trigger, deadline: target.deadline,
+        numericChatId: target.chat, chatId: binding.chatId, selfId: binding.selfId, trigger: target.trigger, deadline: target.deadline,
         threadId: undefined, triggerId: undefined }
     }
     const resolved = this.resolveReadTarget({ requestId })
@@ -1905,7 +1905,12 @@ export class BridgeEngine {
       check: () => {
         if (signal.aborted || JSON.stringify(this.ownerReadTarget(requestId, needsSearch)) !== key) throw new Error('Read revoked')
       },
-      foreign: () => { if (personal) this.personal?.bindings?.clear() },
+      foreign: () => {
+        if (target.account) {
+          scope.check()
+          this.personal?.bindings?.invalidate(target.account, target.numericChatId)
+        }
+      },
       list: async (params, budget) => {
         scope.check()
         if (personal) {
@@ -1928,13 +1933,18 @@ export class BridgeEngine {
     try {
       scope.check()
       const history = input as ChatHistoryInput
+      // Polling may serve a buffered digest slice without making another IM call.
+      if (personal && history.mode === 'digest' && history.cursor !== undefined) {
+        await this.userReads.verifyUser(scope.selfId, signal)
+        scope.check()
+      }
       const result = search ? await this.reads.search(scope, input as ChatSearchInput) :
         history.mode === 'digest' ? await this.reads.digest(scope, history) : await this.reads.around(scope, history)
       scope.check()
       return result
     } catch (error) {
       if (error instanceof AccountMismatch) {
-        this.personal?.bindings?.clear()
+        if (personal) this.personal?.bindings?.clear()
         return denied
       }
       try { scope.check() } catch { return denied }
@@ -4071,6 +4081,7 @@ export class BridgeEngine {
   async closeRevokedScopedRequests(options: { all?: boolean } = {}): Promise<string[]> {
     // Synchronously, before any await, so an acceptance in flight sees the new generation.
     const settings = this.getSettings()
+    if (options.all || !settings.personalWebUserReadEnabled) this.personal?.bindings?.clear()
     const owner = this.store.getOwnerState()
     const readPolicy = JSON.stringify([settings.allowedChatIds, settings.domain, settings.appId, settings.groupReplyMode,
       settings.chatSearchEnabled, settings.personalWebUserReadEnabled, settings.personalWebEnabled,

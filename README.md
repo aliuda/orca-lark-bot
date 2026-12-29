@@ -582,7 +582,9 @@ Both `personalWebUserReadEnabled` and `chatSearchEnabled` default to off. To use
 
 1. In the intended Personal Web group, ask the Bot to issue a binding code using `lark_bridge_bind_chat` with the current `request_id` and `action: "issue"`. This tool sends nothing.
 2. Within two minutes, manually post only the code as plain text in that group. The sidecar must observe your live message. For verification only, the CLI searches across accessible groups for that one-time code. Exactly one group must contain an exact match from the signed-in Owner.
-3. Ask for `action: "status"` in that group. If verification failed, request a fresh code. A verified binding lasts up to 24 hours in memory and clears on restart, logout or account change.
+3. Ask for `action: "status"` in that group. If verification failed, request a fresh code. A verified binding survives restarts without expiring. To replace it, issue and verify a new code in the same group.
+
+The bridge stores only account and group IDs, the schema version and the binding time in `~/.orca-lark-bot-bridge/personal-web/chat-bindings.json` (mode `0600`). Codes stay in memory for up to two minutes. Each CLI read requires a live Owner request and a matching CLI identity. Logging out, disabling `personalWebUserReadEnabled`, changing accounts or changing the Owner pairing clears saved bindings. A mismatched chat ID revokes that group's binding.
 
 ### 触发与交付
 
