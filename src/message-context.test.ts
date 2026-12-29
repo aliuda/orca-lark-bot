@@ -5,6 +5,7 @@ import { describeMessageContent, parseRawMessageItems, truncateRunes } from './l
 import {
   BARE_FORWARD_TASK,
   buildMessageContext,
+  composeGroupMemberPrompt,
   composePromptWithContext,
   CONTEXT_LIMITS,
   expandMergeForward,
@@ -219,6 +220,107 @@ test('fetchQuotedMessage quotes plain messages and expands a quoted merge_forwar
   assert.deepEqual(transport.getMessageCalls, ['om_plain', 'om_qmf'], 'children come from the same GET')
 })
 
+function cardItem(messageId: string, body: string): LarkMessageItem {
+  return item({
+    messageId,
+    msgType: 'interactive',
+    content: JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: body }] } })
+  })
+}
+
+test('direct and quoted interactive cards coexist with independent bounds and member redaction', async () => {
+  const transport = new MockLarkTransport()
+  const msg = incoming({ messageType: 'interactive', rawContent: '{}', text: '[卡片]', parentId: 'om_parent' })
+  transport.messageLookup.set('om_parent', [cardItem('om_parent', 'parent body')])
+  transport.messageLookup.set(msg.messageId, [{
+    ...cardItem(msg.messageId, 'direct body @_user_1 ' + '😀'.repeat(3000)),
+    mentions: [{ key: '@_user_1', name: 'Sam' }]
+  }])
+  const ctx = await buildMessageContext({ transport, msg })
+  assert.deepEqual(transport.getMessageCalls.sort(), ['om_in', 'om_parent'])
+  assert.ok(ctx.quoted?.includes('[卡片]\n  parent body'))
+  assert.equal(Array.from(ctx.card!).length, CONTEXT_LIMITS.maxRunesQuoted)
+  assert.ok(ctx.card!.startsWith('[Direct card]\n[卡片]\ndirect body @Sam '))
+  assert.ok(ctx.card!.endsWith('😀…'))
+  const prompt = composeGroupMemberPrompt('task', ctx, false, 'Member', (s) => s.replace('direct body', 'redacted'))
+  assert.ok(prompt.indexOf('parent body') < prompt.indexOf('[Direct card]'))
+  assert.ok(prompt.indexOf('[Direct card]') < prompt.indexOf('redacted'))
+  assert.ok(prompt.indexOf('redacted') < prompt.indexOf(UNTRUSTED_CONTEXT_CLOSE))
+  assert.equal(prompt.includes('direct body'), false)
+
+  // A text reply still reads just the parent.
+  transport.getMessageCalls.length = 0
+  const reply = await buildMessageContext({ transport, msg: incoming({ parentId: msg.parentId }) })
+  assert.deepEqual(transport.getMessageCalls, ['om_parent'])
+  assert.equal(reply.quoted, ctx.quoted)
+})
+
+test('a full or stalled quoted forward cannot crowd out the direct card', async () => {
+  const transport = new MockLarkTransport()
+  const msg = incoming({ messageType: 'interactive', rawContent: '{}', text: '[卡片]', parentId: 'om_parent' })
+  transport.messageLookup.set(msg.messageId, [cardItem(msg.messageId, 'direct')])
+  transport.messageLookup.set('om_parent', [
+    item({ messageId: 'om_parent', msgType: 'merge_forward' }),
+    ...Array.from({ length: 15 }, (_, i) =>
+      item({ messageId: `child_${i}`, upperMessageId: 'om_parent', content: text('a'.repeat(500)) })
+    )
+  ])
+  const ctx = await buildMessageContext({ transport, msg })
+  assert.equal(ctx.card, '[Direct card]\n[卡片]\ndirect')
+  assert.equal(Array.from(`${ctx.quoted}\n${ctx.card}`).length, CONTEXT_LIMITS.maxRunesTotal)
+
+  const get = transport.getMessage.bind(transport)
+  transport.getMessage = (id) => id === 'om_parent' ? new Promise<LarkMessageItem[]>(() => undefined) : get(id)
+  const slow = await buildMessageContext({ transport, msg, timeoutMs: 20 })
+  assert.equal(slow.quoted, `${QUOTED_HEADER}\n(获取引用消息超时)`)
+  assert.equal(slow.card, ctx.card)
+})
+
+test('legacy event cards survive unusable lookups and timeouts within the card budget', async () => {
+  const transport = new MockLarkTransport()
+  const rawContent = JSON.stringify({ elements: [[{ tag: 'text', text: 'legacy @_user_1 ' + '😀'.repeat(3000) }]] })
+  const msg = incoming({
+    messageType: 'interactive', rawContent, text: describeMessageContent('interactive', rawContent),
+    mentions: [{ key: '@_user_1', name: 'Sam' }]
+  })
+  const card = cardItem(msg.messageId, 'original')
+  for (const response of [new Error('denied'), [{ ...card, deleted: true }], [cardItem(msg.messageId, '请升级至最新版本客户端，以查看内容')]]) {
+    transport.messageLookup.set(msg.messageId, response)
+    const ctx = await buildMessageContext({ transport, msg })
+    assert.ok(ctx.card?.startsWith('[Direct card]\n[卡片]\nlegacy @Sam '))
+    assert.equal(Array.from(ctx.card!).length, CONTEXT_LIMITS.maxRunesQuoted)
+  }
+  transport.getMessage = () => new Promise<LarkMessageItem[]>(() => undefined)
+  const slow = await buildMessageContext({ transport, msg, timeoutMs: 20 })
+  assert.ok(slow.card?.includes('legacy @Sam'))
+})
+
+test('direct card lookup rejects unusable results and aborts on timeout without losing the quote', async () => {
+  const transport = new MockLarkTransport()
+  const msg = incoming({ messageType: 'interactive', rawContent: '{}', text: '[卡片]' })
+  const card = cardItem(msg.messageId, 'hidden')
+  for (const response of [
+    new Error('denied'), [], [{ ...card, deleted: true }], [{ ...card, messageId: 'om_other' }],
+    [item({ messageId: msg.messageId })], [{ ...card, content: '{}' }], [{ ...card, content: 'invalid' }],
+    [cardItem(msg.messageId, '请升级至最新版本客户端，以查看内容')]
+  ]) {
+    transport.messageLookup.set(msg.messageId, response)
+    const ctx = await buildMessageContext({ transport, msg })
+    assert.equal(composePromptWithContext(msg.text, ctx, false), '[卡片]')
+  }
+
+  let aborted = false
+  transport.getMessage = async (id: string, signal?: AbortSignal) => {
+    if (id === 'om_parent') return [item({ messageId: id })]
+    signal?.addEventListener('abort', () => { aborted = true })
+    return new Promise<LarkMessageItem[]>(() => undefined)
+  }
+  const ctx = await buildMessageContext({ transport, msg: { ...msg, parentId: 'om_parent' }, timeoutMs: 20 })
+  assert.ok(aborted)
+  assert.equal(ctx.card, undefined)
+  assert.ok(ctx.quoted?.includes('om_parent'))
+})
+
 test('buildMessageContext degrades on API errors and timeouts; composePromptWithContext orders blocks', async () => {
   // No parent, not a forward -> no lookups at all.
   const idle = new MockLarkTransport()
@@ -306,6 +408,13 @@ test('FeishuDirectTransport getMessage / sendCard call the IM v1 REST endpoints 
   const get = calls.at(-1)!
   assert.equal(get.method, 'GET')
   assert.equal(get.url, 'https://open.feishu.cn/open-apis/im/v1/messages/om_1?card_msg_content_type=user_card_content')
+
+  const msg = incoming({ messageType: 'interactive', rawContent: '{}', text: '[卡片]' })
+  const card = cardItem(msg.messageId, 'original body')
+  nextBody = { code: 0, data: { items: [{ message_id: msg.messageId, msg_type: 'interactive', body: { content: card.content } }] } }
+  const ctx = await buildMessageContext({ transport, msg })
+  assert.equal(calls.at(-1)!.url, 'https://open.feishu.cn/open-apis/im/v1/messages/om_in?card_msg_content_type=user_card_content')
+  assert.equal(ctx.card, '[Direct card]\n[卡片]\noriginal body')
 
   nextBody = { code: 0, data: { message_id: 'om_sent' } }
   const sent = await transport.sendCard({ target: { receiveIdType: 'open_id', receiveId: 'ou_owner' }, card: { a: 1 }, uuid: 'u-1' })
