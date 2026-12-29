@@ -84,6 +84,12 @@ def render_qr(content: str) -> str:
     )
 
 
+def _removed(raw):
+    # Message.Status.DELETED = 2 in the pinned schema. Decoders may emit the enum name.
+    return (raw.get("deleted") or raw.get("isDeleted") or raw.get("isRemoved")
+            or raw.get("status") in (2, "2", "DELETED"))
+
+
 def _summary(message):
     # The upstream media summaries include attachment keys. Only expose the media type.
     kind = message.get("msg_type_name") or "TEXT"
@@ -239,6 +245,13 @@ class LarkXAdapter:
             raise RuntimeError("connection failed")
         return {"state": "connected" if opened.is_set() else "reconnecting"}
 
+    def _decode_history_row(self, raw, position):
+        kind = self.decoders.enum_to_int(raw.get("type", 0))
+        summary, data = self.decoders.decode_message_content(kind, raw.get("content", b""))
+        return dict(chat_id=raw.get("chatId") or raw.get("channelId"), msg_id=raw["id"],
+                    position=position, from_id=raw.get("fromId"), create_time=raw.get("createTime"),
+                    content=summary, content_data=data, msg_type_name=self.decoders.MSG_TYPE_NAMES.get(kind, "UNKNOWN"))
+
     def _quoted(self, chat_id, parent_id, before):
         # Only the host's live trigger supplies this ID. Check both chat and position
         # before decoding a parent outside the recent window.
@@ -246,13 +259,9 @@ class LarkXAdapter:
         raw = (response.get("messages") or {}).get(parent_id)
         if not raw or (raw.get("chatId") or raw.get("channelId")) != chat_id or raw.get("id") != parent_id:
             return None
-        if not 0 < raw.get("position", 0) < before:
+        if _removed(raw) or not 0 < raw.get("position", 0) < before:
             return None
-        kind = self.decoders.enum_to_int(raw.get("type"))
-        summary, data = self.decoders.decode_message_content(kind, raw.get("content", b""))
-        return dict(msg_id=parent_id, position=raw["position"], from_id=raw.get("fromId"),
-                    create_time=raw.get("createTime"), content=summary, content_data=data,
-                    msg_type_name=self.decoders.MSG_TYPE_NAMES.get(kind, "UNKNOWN"))
+        return self._decode_history_row(raw, raw["position"])
 
     def chat_history(self, chat_id, before_position=None, limit=40, max_position=None,
                      *, light=False, parent_id=None, sleep=time.sleep, clock=time.monotonic):
@@ -268,17 +277,30 @@ class LarkXAdapter:
         low = max(1, before - min(200, max(1, limit)))
         high = before
         rows = {}
+        foreign = False
         while high > low:
             if high != before:
                 sleep(0.2)
             if clock() >= deadline or self.closing:
                 raise TimeoutError()
             start = max(low, high - 50)
-            for row in self.client.pull_history(chat_id, list(range(start, high))):
-                pos = row.get("position")
-                if (type(pos) is int and start <= pos < high and row.get("chat_id", chat_id) == chat_id
-                        and not row.get("deleted") and row.get("msg_id")):
-                    rows[pos] = row
+            # pull_history substitutes the requested ID for missing evidence. Inspect the raw
+            # position map before decoding any content or resolving sender names.
+            response = self.client.api("messages.PullMessagesByPositionsRequest",
+                                       {"chatId": chat_id, "positions": list(range(start, high))})
+            for key, raw in (response.get("messages") or {}).items():
+                source = raw.get("chatId") or raw.get("channelId")
+                if not source:
+                    continue
+                if source != chat_id or (raw.get("channelId") and raw["channelId"] != chat_id):
+                    foreign = True
+                    continue
+                pos = raw.get("position")
+                if pos is None and str(key).isdecimal():
+                    pos = int(key)
+                if (type(pos) is int and start <= pos < high and raw.get("id")
+                        and not _removed(raw)):
+                    rows[pos] = self._decode_history_row(raw, pos)
             high = start
 
         quoted = None
@@ -315,6 +337,7 @@ class LarkXAdapter:
                     failed.add(sender)
                     name = None
             return {
+                "chat_id": row["chat_id"],
                 "position": row["position"], "msg_id": str(row["msg_id"])[:128],
                 "sender": name or "User " + hashlib.sha256(sender.encode()).hexdigest()[:8],
                 "create_time": row.get("create_time"), "content": _summary(row),
@@ -323,6 +346,8 @@ class LarkXAdapter:
         result = {"messages": [project(rows[p]) for p in sorted(rows)],
                   "next_before_position": low if low > 1 else None,
                   "has_more": low > 1, "scanned_positions": before - low}
+        if foreign:
+            result["foreign_chat"] = True
         if quoted:
             result["quoted"] = project(quoted)
         if clock() >= deadline or self.closing:

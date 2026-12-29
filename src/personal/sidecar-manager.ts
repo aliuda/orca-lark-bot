@@ -1,3 +1,4 @@
+import { PersonalWebChatBindingRegistry } from './chat-binding'
 import { chmod, lstat, mkdir, readdir, rm } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -12,6 +13,8 @@ import { SidecarError, SidecarProcess, startPython, type Frame } from './sidecar
 import { YieldTombstones } from './yield-tombstones'
 
 export interface SidecarOptions {
+  userReadBroker?: import('../lark/user-read-broker').UserReadBroker
+  bindings?: PersonalWebChatBindingRegistry
   officialYield: OfficialYield
   pluginDir: () => string | null
   settings: () => BridgeSettings
@@ -29,6 +32,7 @@ const RESTART_DELAYS = [1000, 2000, 5000, 10_000, 30_000]
 
 /** A separate lifetime from the official Feishu transport. Only enable() starts a process. */
 export class SidecarManager implements PersonalCallbacks {
+  readonly bindings: PersonalWebChatBindingRegistry
   private current: PersonalWebStatus = { enabled: false, state: 'disabled' }
   private child?: SidecarProcess
   private requests?: PersonalRequests
@@ -42,6 +46,7 @@ export class SidecarManager implements PersonalCallbacks {
   private readonly dir: string
 
   constructor(private readonly options: SidecarOptions) {
+    this.bindings = options.bindings ?? new PersonalWebChatBindingRegistry(options.now)
     this.dir = options.dataDir ?? join(homedir(), '.orca-lark-bot-bridge', 'personal-web')
   }
 
@@ -178,12 +183,15 @@ export class SidecarManager implements PersonalCallbacks {
       if (typeof self !== 'string' || !self.trim() ||
           (result.connected !== true && result.reconnecting !== true)) throw new Error()
       this.requests = new PersonalRequests({
-        ...this.options, self,
+        ...this.options, self, bindings: this.bindings,
         ledger: new PersonalDeliveryLedger(join(this.dir, 'ledger.json')),
         tombstones: new YieldTombstones(join(this.dir, 'yielded.json'), this.options.now),
         read: async (params) => {
           if (this.child !== child) throw new Error()
-          return child.request('chat_history', params, params.light ? 2500 : 21_000)
+          const page = await child.request('chat_history', params, params.light ? 2500 : 21_000)
+          if (page.foreign_chat === true || (Array.isArray(page.messages) &&
+              page.messages.some(row => row?.chat_id && row.chat_id !== params.chat_id))) this.bindings.clear()
+          return page
         },
         send: async (params: Frame) => {
           if (this.child !== child) throw new SidecarError('SIDECAR_UNAVAILABLE', 'command was not written', true)
@@ -211,6 +219,7 @@ export class SidecarManager implements PersonalCallbacks {
     clearTimeout(this.pollTimer)
     this.openingState = undefined
     this.loggingIn = undefined
+    this.bindings.clear()
     this.requests?.close()
     this.requests = undefined
     if (this.child) this.closing = this.child.stop()
@@ -239,8 +248,10 @@ export class SidecarManager implements PersonalCallbacks {
     }
   }
 
-  async history(input: ChatHistoryInput): Promise<CallbackOutcome> {
-    return this.requests?.history(input) ?? personalUnavailable()
+  readTarget(id: string) { return this.requests?.readTarget(id) }
+
+  async history(input: ChatHistoryInput, signal?: AbortSignal): Promise<CallbackOutcome> {
+    return this.requests?.history(input, signal) ?? personalUnavailable()
   }
 
   progress(id: string): CallbackOutcome {

@@ -432,7 +432,7 @@ test('e2e: bare /HelperBot in an unlisted group needs allowGroupPrefixWithoutMen
 test('e2e negative 5: unlisted groups never become proactive / structural targets; active-request reads work', async () => {
   const { worker, transport, dispatched, engine } = await setup({ settings: { allowOwnerInUnlistedGroups: true } })
   transport.chatHistory.set(`chat:${UNLISTED}`, [{
-    messageId: 'om_hist', msgType: 'text', createTimeMs: NOW - 5000, senderId: 'ou_owner', senderType: 'user',
+    chatId: UNLISTED, messageId: 'om_hist', msgType: 'text', createTimeMs: NOW - 5000, senderId: 'ou_owner', senderType: 'user',
     content: JSON.stringify({ text: '之前的讨论' })
   }])
   await transport.simulateIncoming(ownerAt('看下历史', { messageId: 'om_owner_esc' }))

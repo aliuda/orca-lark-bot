@@ -69,6 +69,15 @@ export interface LarkMessageItem {
 export type LarkHistoryContainer = { type: 'chat'; chatId: string } | { type: 'thread'; threadId: string }
 
 /** One page of chat history, newest first (`sort_type=ByCreateTimeDesc`). */
+export interface HistoryParams {
+  container: LarkHistoryContainer
+  pageSize: number
+  pageToken?: string
+  startTimeSec?: number
+  endTimeSec?: number
+  sortType?: 'ByCreateTimeAsc' | 'ByCreateTimeDesc'
+}
+
 export interface LarkMessagePage {
   items: LarkMessageItem[]
   hasMore: boolean
@@ -219,7 +228,7 @@ export interface LarkTransport {
    * `thread`, so callers filter by time themselves.
    */
   listMessages?(
-    params: { container: LarkHistoryContainer; pageSize: number; pageToken?: string; endTimeSec?: number },
+    params: HistoryParams,
     signal?: AbortSignal
   ): Promise<LarkMessagePage>
   /**

@@ -33,6 +33,7 @@ import {
   type WatchClock,
   type WatchConfig
 } from './lark/owner-watch'
+import { LarkCliUserReadBroker, type UserReadBroker } from './lark/user-read-broker'
 import type { LarkTransport, LarkTransportStatus } from './lark/types'
 import { currentModuleUrl, resolvePluginDir, UNRESOLVED_PLUGIN_DIR, type PluginDirInfo } from './plugin-dir'
 import { createPlanUsageCollector, type PlanUsageOptions, type PlanUsageSnapshot } from './plan-usage'
@@ -87,7 +88,8 @@ const STATUS_BAR_ID = 'lark-bridge-status'
 const EVENT_SNAPSHOT_COALESCE_MS = 2_000
 
 export interface WorkerTestOverrides {
-  personalWeb?: Pick<SidecarOptions, 'dataDir' | 'spawn'>
+  userReadBroker?: UserReadBroker
+  personalWeb?: Pick<SidecarOptions, 'dataDir' | 'spawn' | 'bindings'>
   yieldWindowMs?: number
   createTransport?: (settings: BridgeSettings, appSecret: string) => Promise<LarkTransport>
   createDispatcher?: (getSettings: () => BridgeSettings) => BotDispatcher
@@ -167,6 +169,8 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
   const transportMode: TransportMode =
     modeRaw === 'direct' || modeRaw === 'node-sdk' ? modeRaw : 'auto'
   return {
+    chatSearchEnabled: readBoolean(raw, 'chatSearchEnabled', false),
+    personalWebUserReadEnabled: readBoolean(raw, 'personalWebUserReadEnabled', false),
     personalWebEnabled: readBoolean(raw, 'personalWebEnabled', false),
     personalWebTriggerPrefix: readString(raw, 'personalWebTriggerPrefix', '').trim(),
     appId: readString(raw, 'appId', '').trim(),
@@ -273,7 +277,9 @@ export class BridgeWorkerController {
       () => this.nowMs(),
       overrides?.yieldWindowMs
     )
+    const userReadBroker = overrides?.userReadBroker ?? new LarkCliUserReadBroker()
     this.personal = new SidecarManager({
+      userReadBroker,
       ...overrides?.personalWeb,
       officialYield,
       pluginDir: () => this.pluginDirInfo.pluginDir,
@@ -287,6 +293,7 @@ export class BridgeWorkerController {
       }
     })
     this.engine = new BridgeEngine({
+      userReadBroker,
       personal: this.personal,
       officialYield,
       store: this.store,
@@ -494,6 +501,14 @@ export class BridgeWorkerController {
 
     this.disposables.push(
       this.orca.settings.onDidChange(({ key }) => {
+        if (key === 'personalWebUserReadEnabled' || key === 'chatSearchEnabled') {
+          void this.withRouteLock(async () => {
+            this.settings[key] = await this.orca.settings.get(key).catch(() => false) === true
+            if (key === 'personalWebUserReadEnabled' && !this.settings[key]) this.personal.bindings.clear()
+            await this.engine.closeRevokedScopedRequests()
+          })
+          return
+        }
         if (key === 'personalWebTriggerPrefix') {
           void this.withRouteLock(async () => {
             const prefix = await this.orca.settings.get(key)
@@ -747,7 +762,9 @@ export class BridgeWorkerController {
       onOpenThread: (input) => this.engine.handleBotOpenThread(input),
       onItemCard: (input) => this.engine.handleBotItemCard(input),
       onAsk: (input) => this.engine.handleBotAsk(input),
-      onChatHistory: (input) => this.engine.handleBotChatHistory(input),
+      onBindChat: (requestId, action) => this.engine.handleBotBindChat(requestId, action),
+      onChatSearch: (input, signal) => this.engine.handleBotChatSearch(input, signal),
+      onChatHistory: (input, signal) => this.engine.handleBotChatHistory(input, signal),
       onGetImage: (input) => this.engine.handleBotGetImage(input),
       onGetImages: (input) => this.engine.handleBotGetImages(input),
       onReadFile: (input) => this.engine.handleBotReadFile(input),

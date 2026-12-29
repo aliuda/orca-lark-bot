@@ -32,10 +32,15 @@ class AdapterTests(unittest.TestCase):
 
     def history_client(self):
         client = self.adapter.client = Mock()
-        client.pull_history.side_effect = lambda chat, positions: [
-            dict(self.message, position=p, msg_id=str(p), content="x" * 401)
-            for p in reversed(positions)
-        ]
+        self.adapter.decoders = Mock()
+        self.adapter.decoders.MSG_TYPE_NAMES = {1: "IMAGE", 2: "CARD", 4: "TEXT"}
+        self.adapter.decoders.enum_to_int.side_effect = int
+        self.adapter.decoders.decode_message_content.side_effect = lambda kind, content: (content.decode(), {})
+        client.api.side_effect = lambda method, params: {"messages": {
+            str(p): dict(chatId="23", id=str(p), type=4, position=p, fromId=self.owner, content=b"x" * 401)
+            for p in reversed(params["positions"])
+        }}
+        self.addCleanup(client.pull_history.assert_not_called)
         client.get_user_name.return_value = "Ada"
         self.addCleanup(client.mark_read.assert_not_called)
         return client
@@ -44,8 +49,9 @@ class AdapterTests(unittest.TestCase):
         client = self.history_client()
         sleep = Mock()
         page = self.adapter.chat_history("23", max_position=115, limit=101, sleep=sleep)
-        self.assertEqual(client.pull_history.call_args_list, [
-            call("23", list(range(65, 115))), call("23", list(range(15, 65))), call("23", [14])
+        self.assertEqual(client.api.call_args_list, [
+            call("messages.PullMessagesByPositionsRequest", {"chatId": "23", "positions": list(positions)})
+            for positions in (range(65, 115), range(15, 65), [14])
         ])
         self.assertEqual(sleep.call_args_list, [call(0.2), call(0.2)])
         self.assertEqual([m["position"] for m in page["messages"]], list(range(14, 115)))
@@ -59,19 +65,55 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(last["scanned_positions"], 13)
         self.assertEqual(last["messages"][0]["sender"], "Ada")
         client.get_user_name.assert_called_once_with(self.owner, "23")
+        self.assertTrue(all(m["chat_id"] == "23" and "chat_name" not in m for m in page["messages"]))
         client.get_chat_info.assert_not_called()
+
+    def test_raw_chat_evidence_is_required_before_decoding(self):
+        client = self.history_client()
+        client.api.side_effect = None
+        client.api.return_value = {"messages": {
+            "1": dict(id="missing", position=1, type=4, content=b"missing"),
+            "2": dict(id="foreign", position=2, channelId="other", type=4, content=b"foreign"),
+            "3": dict(id="conflict", position=3, chatId="23", channelId="other", type=4, content=b"foreign"),
+            "4": dict(id="valid", channelId="23", type=4, content=b"same chat"),
+        }}
+        page = self.adapter.chat_history("23", max_position=5)
+        self.assertEqual([(m["chat_id"], m["position"], m["content"]) for m in page["messages"]],
+                         [("23", 4, "same chat")])
+        self.assertTrue(page["foreign_chat"])
+        self.adapter.decoders.decode_message_content.assert_called_once_with(4, b"same chat")
+
+    def test_removed_messages_and_quotes_are_never_decoded(self):
+        client = self.history_client()
+        def row(p, **flags):
+            return dict(chatId="23", id=str(p), type=4, position=p, content=b"visible", **flags)
+        client.api.side_effect = [
+            {"messages": {"2": row(2, status=2), "3": row(3, isRemoved=True),
+                          "4": row(4, status="DELETED"), "5": row(5, status=3)}},
+            {"messages": {"1": row(1, isRemoved=True)}},
+        ]
+        page = self.adapter.chat_history("23", max_position=6, limit=4, light=True, parent_id="1")
+        self.assertEqual([m["position"] for m in page["messages"]], [5])
+        self.assertNotIn("quoted", page)
+        self.adapter.decoders.decode_message_content.assert_called_once_with(4, b"visible")
 
     def test_history_holes_empty_page_and_fallback(self):
         client = self.history_client()
         client.get_chat_info.return_value = {"lastMessagePosition": 207}
-        client.pull_history.side_effect = lambda chat, positions: []
+        client.api.side_effect = None
+        client.api.return_value = {"messages": {}}
         page = self.adapter.chat_history("23", limit=500, sleep=Mock())
         self.assertEqual(page, dict(messages=[], scanned_positions=200, next_before_position=8, has_more=True))
-        client.pull_history.side_effect = lambda chat, positions: [
-            dict(self.message, position=2, deleted=True), dict(self.message, position=3, chat_id="other"),
-            dict(self.message, position=8), dict(self.message, position=5, msg_type_name="IMAGE"),
-            dict(self.message, position=6, msg_type_name="CARD", content="Title\nbody {private}",
-                 content_data={"cardHeader": {"title": "Title"}, "cardDesc": "body", "jsonCard": "{private}"})
+        client.get_chat_info.assert_called_once_with("23")
+        client.api.return_value = {"messages": {
+            "2": dict(chatId="23", id="m2", position=2, deleted=True),
+            "8": dict(chatId="23", id="m8", position=8),
+            "5": dict(chatId="23", id="m5", position=5, type=1),
+            "6": dict(chatId="23", id="m6", position=6, type=2),
+        }}
+        self.adapter.decoders.decode_message_content.side_effect = [
+            ("private image key", {}),
+            ("Title\nbody {private}", {"cardHeader": {"title": "Title"}, "cardDesc": "body", "jsonCard": "{private}"})
         ]
         page = self.adapter.chat_history("23", before_position=99, max_position=8)
         self.assertEqual([m["content"] for m in page["messages"]], ["[IMAGE]", "[卡片] Title body"])
@@ -81,9 +123,9 @@ class AdapterTests(unittest.TestCase):
     def test_history_lookup_cap_lru_and_anonymous_label(self):
         client = self.history_client()
         self.adapter.names.update((("23", str(i)), "Cached") for i in range(500))
-        client.pull_history.side_effect = lambda chat, positions: [
-            dict(self.message, position=p, from_id=str(p)) for p in positions
-        ]
+        client.api.side_effect = lambda method, params: {"messages": {
+            p: dict(chatId="23", id=str(p), position=p, type=4, fromId=str(p)) for p in params["positions"]
+        }}
         client.get_user_name.side_effect = [ValueError("private")] + ["Name"] * 24
         page = self.adapter.chat_history("23", before_position=526, limit=27)
         self.assertEqual(len(self.adapter.names), 500)
@@ -99,20 +141,26 @@ class AdapterTests(unittest.TestCase):
         event = self.event(position=42, parent_id="m1")
         self.assertEqual((event["position"], event["parent_id"]), (42, "m1"))
         raw = dict(chatId="23", id="m1", position=2, type=4, content=b"wire")
-        client.api.return_value = {"messages": {"m1": raw}}
-        self.adapter.decoders = Mock()
-        self.adapter.decoders.MSG_TYPE_NAMES = {4: "TEXT"}
-        self.adapter.decoders.enum_to_int.return_value = 4
-        self.adapter.decoders.decode_message_content.return_value = ("earlier quote", {})
+        positions = client.api.side_effect
+
+        def api(method, params):
+            if method == "messages.PullMessagesByIdsRequest":
+                if raw is None:
+                    raise TimeoutError()
+                return {"messages": {"m1": raw}}
+            return positions(method, params)
+
+        client.api.side_effect = api
+        raw["content"] = b"earlier quote"
         def read():
             return self.adapter.chat_history("23", max_position=42, limit=15, light=True, parent_id="m1")
         self.assertEqual(read()["quoted"]["content"], "earlier quote")
-        client.api.assert_called_once_with("messages.PullMessagesByIdsRequest", {"messageIds": ["m1"]})
+        client.api.assert_called_with("messages.PullMessagesByIdsRequest", {"messageIds": ["m1"]})
         raw["chatId"] = "other"
         self.assertNotIn("quoted", read())
         raw.update(chatId="23", position=42)
         self.assertNotIn("quoted", read())
-        client.api.side_effect = TimeoutError()
+        raw = None
         self.assertEqual(len(read()["messages"]), 15)
         client.get_user_name.assert_not_called()
 
@@ -121,8 +169,8 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             self.adapter.chat_history("23", before_position=200, limit=100, sleep=Mock(),
                                       clock=Mock(side_effect=[0, 0, 21]))
-        self.assertEqual(client.pull_history.call_count, 1)
-        client.pull_history.side_effect = RuntimeError("private")
+        self.assertEqual(client.api.call_count, 1)
+        client.api.side_effect = RuntimeError("private")
         with self.assertRaises(RuntimeError):
             self.adapter.chat_history("23", before_position=10)
         self.assertFalse(self.adapter.closing)

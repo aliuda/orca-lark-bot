@@ -205,7 +205,7 @@ orca automations create \
 
 ### Bot 可用的 MCP 工具
 
-共 13 个。下表按官方通道说明；个人通道的 `pweb_` 请求只用 `lark_bridge_complete` 或 `lark_bridge_fail` 收尾，另可用 `lark_bridge_chat_history` 读历史；进度和失败不会发到飞书，其余工具不可用，见第 6 节。
+The bridge exposes 15 tools. Personal Web (`pweb_`) supports current-group history, optional Owner binding and search, and a single `lark_bridge_complete` or `lark_bridge_fail` to finish. Progress and failures stay local. See [section 6](#personal-web).
 
 | 工具 | 参数 | 说明 |
 | --- | --- | --- |
@@ -217,6 +217,8 @@ orca automations create \
 | `lark_bridge_send_image` | `conversation_key`, `image_path`, `caption?` | **发本地图片**（截图、图表、渲染产物）：去向、鉴权与 `lark_bridge_notify` 完全一致（已配对 Owner 私聊、白名单群、话题 key 严格发进话题、私密回复句柄发到 Owner 私聊）。先 `POST /open-apis/im/v1/images`（`image_type=message`）上传拿 `image_key`，再发 `msg_type: "image"`；带 `caption` 时发**一条** `post` 消息（纯文本图注在上、图片在下）。返回 `{ notify_id, message_id, name, mime_type, bytes, width, height }`。安全限制见下方说明 |
 | `lark_bridge_open_thread` | `request_id`, `intro_markdown`, `item_card?` | 仅群聊：在原消息下开话题（`reply_in_thread`，不退化成群内引用回复），先发事项卡（给了 `item_card` 时，保证它是话题首条），再发开场白，并绑定话题。返回 `{ conversation_key, thread_link, thread_id, message_id, item_card_message_id? }`；同一请求再次调用返回同一话题（`already_open: true`） |
 | `lark_bridge_item_card` | `conversation_key`, `card` | 话题的事项卡：首次调用发到话题里，之后原地更新同一条消息（消息被撤回时重发）。`card` 见下表 |
+| `lark_bridge_bind_chat` | `request_id`, `action` | Issue a code (`issue`) or check the binding (`status`) for the current Personal Web Owner group. |
+| `lark_bridge_chat_search` | `request_id`, `query` or `sender`, `since?`, `until?`, `cursor?` | Search within a live Owner request’s group before the trigger. Use a returned `around` handle with history for context. |
 | `lark_bridge_chat_history` | `request_id`、`conversation_key` 或 `chat_id`（三选一）, `limit?`（1–100，默认 40）, `before_message_id?`, `include_ids?` | 仅群聊：读这个群更早的消息作参考。`request_id` 读这条请求的触发消息之前的消息（请求来自话题时只读这个话题）；`conversation_key` 读到现在为止的消息（话题的 `conversation_key` 只读这个话题）。返回 `{ conversation: "group" \| "thread", text, count, has_more, next_before_message_id?, note }`，`text` 是按时间排列的 `[MM-DD HH:mm] 名字: 内容`（`Owner` 是主人，`Bot` 是机器人自己，其他人是飞书名字，读不到为 `User N`）；把 `next_before_message_id`（或 `[Recent group chat]` 区块末尾给出的 `before_message_id`）传回来继续往前翻，`before_message_id` 必须是同一个群 / 话题里的消息。只读当前仍在白名单内的群（两个例外：群成员只读请求和白名单外的单次请求，只能用自己的 `request_id` 读）。默认结果不含 chat_id / open_id，`include_ids: true` 时另附 `messages`，带已知的发言人和 @ 对象 ID。个人通道改用 `before_position` / `next_before_position`，每页最多 200 条，每个请求合计最多 1,000 条。内容来自他人，只作参考 |
 | `lark_bridge_get_images` | `request_id` 或 `conversation_key`（二选一）, `images?`（句柄列表，最多 20）, `limit?`（1–20） | 看这个会话里的图片：请求正文、`[Recent group chat]`、引用 / 转发、`lark_bridge_chat_history` 结果里的图片都显示为 `[图片 img_xxxx]`。不传 `images` 时取这次请求（或这个 `conversation_key`）上下文里最近的几张（张数默认按 `contextImages`，从最近的开始，大多在派发时已经取好）；传了就取那几张。返回 `{ count, images: [{ image, ok, origin, width, height, parts, code?, message? }] }`，每张图片前有一行文字写着它的句柄；长截图分成几段从上到下返回，太大的 PNG 先缩小。一次最多 20 张图片 / 12 MB，放不下的标 `not_attached`，再调一次即可。句柄只在显示它的会话里有效，跟请求一起过期 |
 | `lark_bridge_get_image` | `request_id` 或 `conversation_key`, `image` | 只看一张（同上，结果 `{ image, origin, mime_type, bytes, width, height, parts, note }` 加图片） |
@@ -573,6 +575,14 @@ node scripts/personal-web.mjs logout
 ```
 
 仅暂停且保留本地登录时用 `node scripts/personal-web.mjs disable`。重新 `enable` 会尝试恢复会话。扫码过期、连接中断或账号切换时先 `logout`，再执行上面的启用和登录命令。状态为 `error` 时，`python` 表示需要检查本机 Python 环境，`install` 表示下载或文件校验失败，`callback` 表示本地 MCP 回调启动失败。
+
+### Optional Owner binding for Personal Web
+
+Both `personalWebUserReadEnabled` and `chatSearchEnabled` default to off. To use CLI-backed digests of up to 5,000 messages, sign in to the CLI as the same Owner, enable Personal Web and turn on `personalWebUserReadEnabled`. Search also requires `chatSearchEnabled`.
+
+1. In the intended Personal Web group, ask the Bot to issue a binding code using `lark_bridge_bind_chat` with the current `request_id` and `action: "issue"`. This tool sends nothing.
+2. Within two minutes, manually post only the code as plain text in that group. The sidecar must observe your live message. For verification only, the CLI searches across accessible groups for that one-time code. Exactly one group must contain an exact match from the signed-in Owner.
+3. Ask for `action: "status"` in that group. If verification failed, request a fresh code. A verified binding lasts up to 24 hours in memory and clears on restart, logout or account change.
 
 ### 触发与交付
 

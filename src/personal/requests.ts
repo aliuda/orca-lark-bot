@@ -1,3 +1,5 @@
+import type { UserReadBroker } from '../lark/user-read-broker'
+import type { PersonalWebChatBindingRegistry, Observation } from './chat-binding'
 import { createHash, randomUUID } from 'node:crypto'
 import type { CallbackOutcome, ChatHistoryInput } from '../bot/callback-server'
 import type { BotDispatcher } from '../bot/webhook-dispatcher'
@@ -23,7 +25,7 @@ export function isPersonalKey(key?: string): boolean {
 }
 
 export function personalRefusal(): CallbackOutcome {
-  return { ok: false, code: 'forbidden', message: 'Personal Web allows only current-group history and one inline answer via complete.' }
+  return { ok: false, code: 'forbidden', message: 'Personal Web allows current-group reads, optional Owner binding and one inline answer via complete.' }
 }
 
 export function personalUnavailable(): CallbackOutcome {
@@ -31,13 +33,17 @@ export function personalUnavailable(): CallbackOutcome {
 }
 
 export interface PersonalCallbacks {
-  history(input: ChatHistoryInput): Promise<CallbackOutcome>
+  bindings?: PersonalWebChatBindingRegistry
+  readTarget?(id: string): { account: string; chat: string; trigger: number; deadline: number } | undefined
+  history(input: ChatHistoryInput, signal?: AbortSignal): Promise<CallbackOutcome>
   complete(id: string, answer: string): Promise<CallbackOutcome>
   progress(id: string): CallbackOutcome
   fail(id: string): CallbackOutcome
 }
 
 interface RequestOptions {
+  bindings?: PersonalWebChatBindingRegistry
+  userReadBroker?: UserReadBroker
   officialYield: OfficialYield
   settings: () => BridgeSettings
   ownerDmChatId: () => string | undefined
@@ -53,6 +59,7 @@ interface RequestOptions {
 
 interface Target {
   conversationKey: string
+  trigger: number
   triggerPosition?: number
   historyBudgetUsed: number
   reading: boolean
@@ -78,7 +85,7 @@ function transcript(page: Frame, target: Target, before: number, limit: number, 
   const clean = (text: string) => redact(text).replace(/https?:\/\/[^\s"'<>]*(?:webhook|\/hook\/)[^\s"'<>]*/gi, '[redacted-url]')
   function line(row: unknown): string | undefined {
     if (!isFrame(row) || !position(row.position) || row.position >= before || row.msg_id === target.parent ||
-        (row.chat_id !== undefined && row.chat_id !== target.chat) || typeof row.content !== 'string') return
+        row.chat_id !== target.chat || typeof row.content !== 'string') return
     const created = Number(row.create_time)
     const stamp = formatMessageTime(created > 1e12 ? created : created * 1000)
     const sender = sanitizeGroupMemberName(typeof row.sender === 'string' ? clean(row.sender) : undefined)
@@ -152,6 +159,14 @@ export class PersonalRequests implements PersonalCallbacks {
 
   async accept(event: Frame): Promise<void> {
     const { self, ledger, tombstones, dispatcher, now, officialYield } = this.options
+    if (this.options.bindings && event.self_user_id !== self) this.options.bindings.clear()
+    if (!this.closed && this.options.userReadBroker && this.options.settings().personalWebEnabled &&
+        this.options.settings().personalWebUserReadEnabled &&
+        event.self_user_id === self && typeof event.chat_id === 'string' && typeof event.text === 'string' &&
+        /^[0-9a-f]{24}$/.test(event.text)) {
+      await this.options.bindings?.verifyAndBind(event as unknown as Observation, this.options.userReadBroker)
+      return
+    }
     let candidate = this.evaluate(event)
     if (!candidate) return
     const key = createHash('sha256').update(JSON.stringify([self, candidate.parent])).digest('hex')
@@ -175,7 +190,7 @@ export class PersonalRequests implements PersonalCallbacks {
     const id = PREFIX + randomUUID()
     const { ttl, chat, chatType, parent, promptText, targetBot, webhookUrl } = candidate
     const target: Target = {
-      key, chat, parent,
+      key, chat, parent, trigger: candidate.createTimeMs,
       conversationKey: PREFIX + randomUUID(),
       triggerPosition: chatType === 'group' && position(event.position) ? event.position : undefined,
       historyBudgetUsed: 0, reading: false,
@@ -225,7 +240,25 @@ export class PersonalRequests implements PersonalCallbacks {
       this.options.settings().personalWebEnabled === true && !this.closed
   }
 
-  async history(input: ChatHistoryInput): Promise<CallbackOutcome> {
+  readTarget(id: string) {
+    const target = this.target(id, 'peek')
+    if (target && this.canRead(target)) return { account: this.options.self, chat: target.chat, trigger: target.trigger, deadline: target.deadline }
+  }
+
+  /** Release a cancelled HTTP caller without stopping the shared sidecar or queuing another page. */
+  private async readPage(params: Frame, signal?: AbortSignal) {
+    if (!signal) return this.options.read(params)
+    signal.throwIfAborted()
+    let abort!: () => void
+    const cancelled = new Promise<never>((_, reject) => {
+      abort = () => reject(new Error('History cancelled'))
+      signal.addEventListener('abort', abort, { once: true })
+    })
+    try { return await Promise.race([this.options.read(params), cancelled]) }
+    finally { signal.removeEventListener('abort', abort) }
+  }
+
+  async history(input: ChatHistoryInput, signal?: AbortSignal): Promise<CallbackOutcome> {
     // At most 128 pending requests. Resolve either selector against the same live
     // entry so settlement, expiry and close revoke both without a second index.
     const id = input.requestId ?? [...this.pending].find(([, t]) => t.conversationKey === input.conversationKey)?.[0]
@@ -237,19 +270,23 @@ export class PersonalRequests implements PersonalCallbacks {
       return { ok: false, code: 'invalid_params', message: 'Use next_before_position as before_position for Personal Web.' }
     }
     if (target.reading) return { ok: false, code: 'unavailable', message: 'Wait for the current history page.' }
-    const before = Math.min(input.beforePosition ?? target.triggerPosition, target.triggerPosition)
+    const anchor = input.aroundPosition
+    if (anchor !== undefined && (!position(anchor) || anchor >= target.triggerPosition)) return { ok: false, code: 'invalid_params' }
     const remaining = HISTORY_BUDGET - target.historyBudgetUsed
+    const limit = Math.min(remaining, 200, position(input.limit) ? input.limit : 40)
+    const before = Math.min(anchor === undefined ? input.beforePosition ?? target.triggerPosition :
+      Math.max(limit + 1, anchor + Math.ceil(limit / 2)), target.triggerPosition)
     if (!remaining || before === 1) {
       return { ok: true, conversation: 'group', count: 0, has_more: false, next_before_position: null,
         text: '', note: remaining ? 'No earlier messages.' : LIMIT_NOTE }
     }
-    const limit = Math.min(remaining, 200, position(input.limit) ? input.limit : 40)
-    const live = () => this.target(id, 'peek') === target && this.canRead(target)
+    const live = () => !signal?.aborted && this.target(id, 'peek') === target && this.canRead(target)
+    if (!live()) return denied
     target.reading = true
     try {
-      const page = await this.options.read({
+      const page = await this.readPage({
         chat_id: target.chat, before_position: before, max_position: target.triggerPosition, limit
-      })
+      }, signal)
       if (!live()) return denied
       const { lines, oldest } = transcript(page, target, before, limit, this.options.historyRedactor())
       target.historyBudgetUsed += lines.length

@@ -4,7 +4,7 @@
 // `lark_bridge_read_file`); other files, voice and video show name / size / duration. Feishu's
 // image_key / file_key never reach the Bot.
 import { formatBytes } from './images'
-import type { LarkChatMember, LarkHistoryContainer, LarkMention, LarkMessageItem } from './types'
+import type { LarkChatMember, HistoryParams, LarkMention, LarkMessageItem } from './types'
 
 const MAX_CARD_TEXT_PARTS = 40
 
@@ -394,19 +394,17 @@ export function parseRawMessageItems(rawItems: unknown): LarkMessageItem[] {
  * Query string of `GET /open-apis/im/v1/messages` (newest first). `end_time` is sent for the chat
  * container only: Feishu does not support time ranges for `thread`.
  */
-export function historyQueryParams(params: {
-  container: LarkHistoryContainer
-  pageSize: number
-  pageToken?: string
-  endTimeSec?: number
-}): Record<string, string> {
+export function historyQueryParams(params: HistoryParams): Record<string, string> {
   const query: Record<string, string> = {
     container_id_type: params.container.type,
     container_id: params.container.type === 'chat' ? params.container.chatId : params.container.threadId,
-    sort_type: 'ByCreateTimeDesc',
+    sort_type: params.sortType ?? 'ByCreateTimeDesc',
     page_size: String(Math.max(1, Math.min(50, Math.floor(params.pageSize)))),
     // Cards in the history come back as sent (see `CARD_MSG_CONTENT_TYPE`).
     card_msg_content_type: CARD_MSG_CONTENT_TYPE
+  }
+  if (params.container.type === 'chat' && params.startTimeSec !== undefined && Number.isFinite(params.startTimeSec)) {
+    query.start_time = String(Math.floor(params.startTimeSec))
   }
   if (params.container.type === 'chat' && params.endTimeSec !== undefined && Number.isFinite(params.endTimeSec)) {
     query.end_time = String(Math.floor(params.endTimeSec))
