@@ -5,7 +5,7 @@ import type {
   LarkCardActionResponse,
   LarkChatMember,
   LarkChatMemberPage,
-  LarkHistoryContainer,
+  HistoryParams,
   LarkImageResource,
   LarkIncomingMessage,
   LarkMessageHandler,
@@ -110,7 +110,7 @@ export class MockLarkTransport implements LarkTransport {
    * (any order; served newest first). An `Error` value is thrown; a missing key serves no messages.
    */
   readonly chatHistory = new Map<string, LarkMessageItem[] | Error>()
-  readonly listMessagesCalls: Array<{ container: LarkHistoryContainer; pageSize: number; pageToken?: string; endTimeSec?: number }> = []
+  readonly listMessagesCalls: Array<HistoryParams> = []
   /** Delay before `listMessages` answers (honours the abort signal), to exercise deadlines. */
   listMessagesDelayMs = 0
   /** Scripted members for `listChatMembers` keyed by chat_id; an `Error` value is thrown, missing serves none. */
@@ -297,7 +297,7 @@ export class MockLarkTransport implements LarkTransport {
   }
 
   async listMessages(
-    params: { container: LarkHistoryContainer; pageSize: number; pageToken?: string; endTimeSec?: number },
+    params: HistoryParams,
     signal?: AbortSignal
   ): Promise<LarkMessagePage> {
     this.listMessagesCalls.push(structuredClone(params))
@@ -320,6 +320,11 @@ export class MockLarkTransport implements LarkTransport {
       const endMs = params.endTimeSec * 1000 + 999
       items = items.filter((i) => i.createTimeMs <= endMs)
     }
+    if (params.container.type === 'chat' && params.startTimeSec !== undefined) {
+      const startMs = params.startTimeSec * 1000
+      items = items.filter(i => i.createTimeMs >= startMs)
+    }
+    if (params.sortType === 'ByCreateTimeAsc') items.reverse()
     const offset = params.pageToken ? Number(params.pageToken.replace(/^page:/, '')) : 0
     const size = Math.max(1, Math.min(50, params.pageSize))
     const page = items.slice(offset, offset + size)

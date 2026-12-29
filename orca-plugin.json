@@ -51,6 +51,20 @@
     ],
     "settings": [
       {
+        "key": "chatSearchEnabled",
+        "title": "Owner group search",
+        "description": "Allow live Owner requests to search the current group using the signed-in Lark CLI user.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "personalWebUserReadEnabled",
+        "title": "Verified Personal Web group reads",
+        "description": "Allow user-authorized reads only in groups with a current dual-channel binding.",
+        "type": "boolean",
+        "default": false
+      },
+      {
         "key": "personalWebEnabled",
         "title": "Personal Web sidecar (unofficial, account risk)",
         "description": "Opt in to a separate Python client for your personal account. Downloads pinned third-party code. Your own /BotName and real @self requests may post AI-tagged replies in any chat. See README before enabling.",

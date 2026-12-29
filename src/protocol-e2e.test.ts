@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { LocalCallbackServer, MCP_TOOLS } from './bot/callback-server'
 import { OrcaWebhookDispatcher } from './bot/webhook-dispatcher'
+import { LarkCliUserReadBroker } from './lark/user-read-broker'
 import { parseFeishuReceiveEvent } from './lark/feishu-transport'
 import {
   FRAME_METHOD_DATA,
@@ -81,6 +82,16 @@ test('pbbp2.Frame protobuf codec round-trips frames and reassembles split fragme
 })
 
 test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers progress/complete/notify to LocalCallbackServer', async () => {
+  let started!: () => void
+  const entered = new Promise<void>(resolve => { started = resolve })
+  let stopped!: (sig: string | null) => void
+  const exited = new Promise<string | null>(resolve => { stopped = resolve })
+  const fake = new LarkCliUserReadBroker(() => {
+    const process = spawn('node', ['-e', 'setTimeout(() => {}, 15000)'])
+    process.on('exit', (_, signal) => stopped(signal))
+    started()
+    return process
+  })
   const receivedProgress: Array<{ requestId: string; text: string; stage?: string }> = []
   const receivedCompletes: Array<{ requestId: string; answer: string }> = []
   const receivedNotifies: Array<{ conversationKey?: string; text: string }> = []
@@ -120,6 +131,12 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
         return { ok: true }
       },
       async onGetImage() {
+        return { ok: true }
+      },
+      async onChatSearch(input, signal) {
+        assert.equal(input.requestId, 'req_live')
+        assert.ok(signal)
+        await fake.mget({ signal, selfId: 'ou_owner', chatId: 'oc_group', check() {}, foreign() {} }, ['om_trigger'])
         return { ok: true }
       },
       async onChatHistory() {
@@ -241,8 +258,21 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
       params: { name: 'lark_bridge_group_targets', arguments: { chat_id: 'oc_grp', query: '助手' } }
     })
     await donePromise
-    child.stdin.end()
-    child.kill('SIGTERM')
+    sendRpc({ jsonrpc: '2.0', id: 7, method: 'tools/call',
+      params: { name: 'lark_bridge_chat_search', arguments: { request_id: 'req_live', query: 'private' } } })
+    let timer!: ReturnType<typeof setTimeout>
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('Search cancellation timed out')), 3000)
+    })
+    try {
+      await Promise.race([entered, timeout])
+      sendRpc({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 7 } })
+      assert.equal(await Promise.race([exited, timeout]), 'SIGKILL')
+    } finally {
+      clearTimeout(timer)
+      child.stdin.end()
+      child.kill('SIGTERM')
+    }
 
     assert.equal(responses.length, 6)
     assert.match(JSON.stringify(responses.find((r) => r.id === 6)), /ou_bot/)
@@ -266,6 +296,7 @@ test('stdio MCP bridge (`scripts/mcp-bridge.mjs`) authenticates and delivers pro
         'lark_bridge_open_thread',
         'lark_bridge_item_card',
         'lark_bridge_ask',
+        'lark_bridge_chat_search',
         'lark_bridge_chat_history',
         'lark_bridge_get_images',
         'lark_bridge_get_image',

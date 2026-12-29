@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import { LocalCallbackServer, type CallbackHandlers } from './bot/callback-server'
 import type { BotDispatchOptions, BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
+import type { UserReadBroker } from './lark/user-read-broker'
+import { RateLimited } from './lark/rate-limit'
 import { parseRawMessageItems } from './lark/message-content'
 import { FeishuDirectTransport } from './lark/feishu-transport'
 import {
@@ -82,7 +84,7 @@ function item(
   }
 }
 
-async function setup(options: { settings?: Record<string, string | number | boolean> } = {}) {
+async function setup(options: { userReadBroker?: UserReadBroker; settings?: Record<string, string | number | boolean> } = {}) {
   let fakeNow = NOW
   const transport = new MockLarkTransport({ botOpenId: 'ou_bot_demo' })
   transport.chatMembers.set('oc_grp', MEMBERS)
@@ -94,6 +96,7 @@ async function setup(options: { settings?: Record<string, string | number | bool
     }
   }
   setWorkerTestOverrides({
+    userReadBroker: options.userReadBroker,
     createTransport: async () => transport,
     createDispatcher: () => dispatcher,
     startCallbackServer: false,
@@ -116,7 +119,7 @@ async function setup(options: { settings?: Record<string, string | number | bool
   const worker = await mountWorker(main, { host })
   const controller = getActiveBridgeController()
   assert.ok(controller)
-  return { worker, transport, dispatched, engine: controller.engine, advance: (ms: number) => (fakeNow += ms) }
+  return { host, store: controller.store, worker, transport, dispatched, engine: controller.engine, advance: (ms: number) => (fakeNow += ms) }
 }
 
 /** The `[Recent group chat]` block of a prompt (up to the closing fence), or '' when absent. */
@@ -440,6 +443,134 @@ test('lark_bridge_chat_history: request_id reads before that message; limit and 
   assert.equal(ctx.worker.logs.join('\n').includes('oc_grp'), false)
 })
 
+test('strict official row validation drops missing and foreign chat IDs', async () => {
+  const { engine, transport } = await setup()
+  transport.chatHistory.set('chat:oc_grp', [
+    item('om_ok', 1, 'allowed'), item('om_missing', 2, 'missing', 'ou_a', { chatId: undefined }),
+    item('om_foreign', 3, 'foreign', 'ou_a', { chatId: 'oc_elsewhere' })
+  ])
+  const page = await engine.handleBotChatHistory({ chatId: 'oc_grp' })
+  assert.equal(page.count, 1)
+  assert.ok(!/foreign|missing/.test(page.text!))
+})
+
+function mockReads() {
+  let calls = 0
+  const broker: UserReadBroker = {
+    async mget(scope, ids) {
+      calls++
+      return [item(ids[0], 0, '', scope.selfId)]
+    },
+    async search() {
+      calls++
+      return { items: [item('om_match', 1, 'needle sec_test_123 unique-query-canary'),
+        item('om_future', -1, 'needle'), item('om_missing', 1, 'needle', 'ou_a', { chatId: undefined }),
+        item('om_other', 1, 'needle', 'ou_a', { chatId: 'oc_other' })], hasMore: true, pageToken: 'server-token' }
+    },
+    async list() { calls++; throw new Error('unexpected user list') },
+    async chats() { calls++; throw new Error('unexpected chat search') },
+    async proofGroups() { calls++; throw new Error('unexpected proof') }
+  }
+  return { broker, calls: () => calls }
+}
+
+test('Owner search redacts before matching, rejects scope replay before I/O and caps calls', async () => {
+  const fake = mockReads()
+  const ctx = await setup({ settings: { chatSearchEnabled: true, allowedChatIds: 'oc_grp,oc_other' }, userReadBroker: fake.broker })
+  const { engine, transport, dispatched, store } = ctx
+  await transport.simulateIncoming(at('find', { messageId: 'om_first' }))
+  await transport.simulateIncoming(at('find again', { messageId: 'om_second', chatId: 'oc_other' }))
+  const requestId = dispatched[0].payload.request_id
+  const other = dispatched[1].payload.request_id
+  const search = (query: string, cursor?: string) => engine.handleBotChatSearch({ requestId, query, cursor })
+  const result = await search('needle')
+  assert.equal(result.matches?.length, 1, JSON.stringify(result))
+  assert.ok(result.next_cursor && !JSON.stringify(result).includes('server-token'))
+  assert.ok(!result.text!.includes('sec_test_123'))
+  const around = result.matches![0].around
+  const cursor = result.next_cursor
+  assert.equal((await engine.handleBotChatSearch({ requestId: other, query: 'needle', cursor })).code, 'forbidden')
+  assert.equal((await engine.handleBotChatHistory({ requestId: other, around })).code, 'forbidden')
+  assert.equal((await search('changed', cursor)).code, 'forbidden')
+  await store.updateRequest(requestId, r => ({ ...r, threadId: 'omt_elsewhere' }))
+  assert.equal((await engine.handleBotChatHistory({ requestId, around })).code, 'forbidden')
+  await store.updateRequest(requestId, r => ({ ...r, threadId: undefined }))
+  assert.equal(fake.calls(), 2)
+  const secret = await search('sec_test_123')
+  assert.equal(secret.matches?.length, 0)
+  const canary = 'unique-query-canary'
+  assert.ok((await search(canary)).text!.includes(canary))
+  assert.ok(!/unique-query-canary|needle/.test(JSON.stringify([ctx.host.data(), ctx.worker.logs, ctx.worker.posts])))
+  for (let n = 3; n < 10; n++) assert.equal((await search('needle')).ok, true)
+  assert.equal((await search('needle')).stop_reason, 'call_limit')
+  assert.equal(fake.calls(), 20)
+})
+
+test('Owner gates reject selectors, scoped records, missing senders, expired requests and wrong CLI identity', async () => {
+  const fake = mockReads()
+  const { engine, transport, dispatched, store, advance } = await setup({ settings: { chatSearchEnabled: true }, userReadBroker: fake.broker })
+  await transport.simulateIncoming(at('find', { messageId: 'om_trigger' }))
+  const requestId = dispatched[0].payload.request_id
+  for (const selector of [{ chatId: 'oc_grp' }, { conversationKey: 'k' }, { requestId: 'mem_bad' }, { requestId: 'unl_bad' }]) {
+    assert.equal((await engine.handleBotChatSearch({ requestId, query: 'hello', ...selector })).code, 'forbidden')
+    assert.equal((await engine.handleBotChatHistory({ requestId, mode: 'digest', ...selector })).code, 'forbidden')
+  }
+  const saved = store.getRequest(requestId)!
+  for (const patch of [{ senderOpenId: '' }, { senderOpenId: 'ou_guest' }, { senderRole: 'group_member' as const }, { unlistedGroup: true }]) {
+    await store.updateRequest(requestId, () => ({ ...saved, ...patch }))
+    assert.equal((await engine.handleBotChatSearch({ requestId, query: 'hi' })).code, 'forbidden')
+    assert.equal((await engine.handleBotChatHistory({ requestId, mode: 'digest' })).code, 'forbidden')
+  }
+  await store.updateRequest(requestId, () => saved)
+  assert.equal(fake.calls(), 0)
+  fake.broker.mget = async () => [item('om_trigger', 0, '', 'ou_guest')]
+  assert.equal((await engine.handleBotChatSearch({ requestId, query: 'hi' })).code, 'forbidden')
+  advance(120_000)
+  fake.broker.mget = async () => { throw new Error('must never reach broker') }
+  assert.equal((await engine.handleBotChatSearch({ requestId, query: 'hi' })).code, 'forbidden')
+  assert.equal(fake.calls(), 0)
+})
+
+test('search rechecks authorization during a read and never returns revoked text', async () => {
+  const fake = mockReads()
+  const { engine, store, dispatched, transport } = await setup({ settings: { chatSearchEnabled: true }, userReadBroker: fake.broker })
+  await transport.simulateIncoming(at('find', { messageId: 'om_trigger' }))
+  const requestId = dispatched[0].payload.request_id
+  fake.broker.search = async () => {
+    await store.saveOwnerState({})
+    await engine.closeRevokedScopedRequests({ all: true })
+    return { items: [item('om_private', 1, 'hidden')], hasMore: false }
+  }
+  const result = await engine.handleBotChatSearch({ requestId, query: 'hidden' })
+  assert.equal(result.code, 'forbidden')
+  assert.equal(result.text, undefined)
+})
+
+test('around and digest use bot history with strict millisecond bounds, overlap and ID deduplication', async () => {
+  const fake = mockReads()
+  const { engine, transport, dispatched } = await setup({ userReadBroker: fake.broker })
+  await transport.simulateIncoming(at('read', { messageId: 'om_trigger', createTimeMs: NOW + 950 }))
+  const requestId = dispatched[0].payload.request_id
+  assert.equal((await engine.handleBotChatSearch({ requestId, query: 'hi' })).code, 'forbidden')
+  const rows = ['before', 'anchor', 'after', 'future'].map((text, i) =>
+    item('om_' + text, 0, text, 'ou_a', { createTimeMs: NOW + 700 + 100 * i }))
+  rows.push({ ...rows[1] }, item('om_same', 0, 'same-ms', 'ou_a', { createTimeMs: NOW + 800 }))
+  transport.messageLookup.set('om_anchor', [rows[1]])
+  transport.chatHistory.set('chat:oc_grp', rows)
+  const context = await engine.handleBotChatHistory({ requestId, aroundMessageId: 'om_anchor' })
+  assert.equal(context.count, 4)
+  assert.match(context.text!, /before[\s\S]*anchor[\s\S]*after/)
+  assert.ok(!context.text!.includes('future'))
+  const [older, newer] = transport.listMessagesCalls.slice(-2)
+  assert.equal(older.endTimeSec, newer.startTimeSec)
+  assert.equal(newer.sortType, 'ByCreateTimeAsc')
+  const digest = await engine.handleBotChatHistory({ requestId, mode: 'digest', until: NOW + 5000 })
+  assert.equal(digest.fetched, 4)
+  assert.equal(digest.complete, true)
+  assert.ok(!digest.text!.includes('future'))
+  assert.equal(fake.calls(), 0)
+})
+
 test('official history accepts only allowlisted raw group addresses and keeps its message cursor', async () => {
   const { engine, transport } = await setup()
   transport.chatHistory.set('chat:oc_grp', [item('om_a', 2, 'older'), item('om_b', 1, 'latest')])
@@ -518,14 +649,14 @@ test('group discovery lists safe main-stream addresses and merges paged users, m
   const app = 'cli_1234567890abcdef'
   transport.memberPageSize = 1
   transport.chatHistory.set('chat:oc_grp', parseRawMessageItems([
-    { message_id: 'om_a', create_time: '10', sender: { id: app, sender_type: 'app' } },
-    { message_id: 'om_b', create_time: '20', sender: { id: 'ou_zhang', sender_type: 'user' }, mentions: [
+    { message_id: 'om_a', chat_id: 'oc_grp', create_time: '10', sender: { id: app, sender_type: 'app' } },
+    { message_id: 'om_b', chat_id: 'oc_grp', create_time: '20', sender: { id: 'ou_zhang', sender_type: 'user' }, mentions: [
       { id: 'ou_amy', name: 'Demo Member' }, { id: { open_id: 'ou_unknown' }, name: '助手' }, { id: 'ou_li', name: 'alias' }
     ] },
-    { message_id: 'om_c', create_time: '30', sender: { id: 'cli_amy', sender_type: 'app', open_bot_id: 'ou_amy' } },
-    { message_id: 'om_d', create_time: '40', sender: { id: 'cli_amy', sender_type: 'app' } },
+    { message_id: 'om_c', chat_id: 'oc_grp', create_time: '30', sender: { id: 'cli_amy', sender_type: 'app', open_bot_id: 'ou_amy' } },
+    { message_id: 'om_d', chat_id: 'oc_grp', create_time: '40', sender: { id: 'cli_amy', sender_type: 'app' } },
     { message_id: 'om_e', create_time: '50', chat_id: 'oc_other', sender: { id: 'ou_excluded', sender_type: 'user' } },
-    { message_id: 'om_f', create_time: '60', deleted: true, sender: { id: 'ou_excluded', sender_type: 'user' } }
+    { message_id: 'om_f', chat_id: 'oc_grp', create_time: '60', deleted: true, sender: { id: 'ou_excluded', sender_type: 'user' } }
   ]))
   const data = await engine.handleBotGroupTargets({ conversationKey: key })
   assert.equal(transport.listChatMembersCalls.length, 3)
@@ -831,6 +962,15 @@ test('transports: history and member lookups map to IM v1 requests (direct and n
   assert.deepEqual(queryOf(url), { member_id_type: 'open_id', page_size: '100' })
   assert.deepEqual(members, { members: [{ openId: 'ou_a', name: '张三' }], hasMore: false, pageToken: undefined })
 
+  const window = { container: { type: 'chat' as const, chatId: 'oc_g' }, pageSize: 50,
+    startTimeSec: 5, sortType: 'ByCreateTimeAsc' as const }
+  await direct.listMessages(window)
+  assert.equal(new URL(urls.at(-1)!).searchParams.get('start_time'), '5')
+  nextBody = { code: 99991400 }
+  assert.ok(await direct.listMessages(window).catch(e => e) instanceof RateLimited)
+  const limited = new FeishuDirectTransport({ appId: 'cli_x', appSecret: 's', domain: 'https://offline.test',
+    fetchImpl: async () => new Response('rate limited', { status: 429, headers: { 'x-ogw-ratelimit-reset': '17' } }) })
+  assert.equal((await limited.listMessages(window).catch(e => e)).retryAfterSec, 17)
   nextBody = { code: 230027, msg: 'Lack of necessary permissions' }
   const directErr = await direct.listMessages({ container: { type: 'chat', chatId: 'oc_g' }, pageSize: 50 }).catch((e: unknown) => e)
   assert.equal(classifyHistoryError(directErr), 'permission')
@@ -840,6 +980,7 @@ test('transports: history and member lookups map to IM v1 requests (direct and n
   class FakeClient {
     request = async (req: Record<string, unknown>) => {
       calls.push(req)
+      if (res instanceof Error) throw res
       return res
     }
   }
@@ -864,6 +1005,12 @@ test('transports: history and member lookups map to IM v1 requests (direct and n
     timeout: 10_000
   })
   res = { code: 0, data: { items: [{ member_id_type: 'open_id', member_id: 'ou_a', name: '张三' }], has_more: true, page_token: 'n' } }
+  const membersResponse = res
+  res = { code: 99991400, headers: { 'x-ogw-ratelimit-reset': '5' } }
+  assert.equal((await sdk.listMessages(window).catch(e => e)).retryAfterSec, 5)
+  res = Object.assign(new Error(), { response: { status: 429, headers: { 'X-Ogw-Ratelimit-Reset': '7' } } })
+  assert.equal((await sdk.listMessages(window).catch(e => e)).retryAfterSec, 7)
+  res = membersResponse
   const sdkMembers = await sdk.listChatMembers({ chatId: 'oc_g', pageSize: 100, pageToken: 'p' })
   assert.deepEqual(calls.at(-1), {
     method: 'GET',

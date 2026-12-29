@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
-import type { CallbackOutcome, ChatHistoryInput } from './bot/callback-server'
+import { OwnerReads, denied, invalid, type ReadScope } from './lark/owner-reads'
+import { AccountMismatch, LarkCliUserReadBroker, type UserReadBroker } from './lark/user-read-broker'
+import type { CallbackOutcome, ChatHistoryInput, ChatSearchInput } from './bot/callback-server'
 import { officialPrompt, type OfficialYield } from './personal/official-yield'
 import { isPersonalKey, personalRefusal, personalUnavailable, type PersonalCallbacks } from './personal/requests'
 import type { BotDispatchPayload, BotDispatcher } from './bot/webhook-dispatcher'
@@ -260,6 +262,7 @@ const UNRESOLVED_SETUP: SetupSnapshot = { pluginDir: null, mcpBridgePath: null, 
 export interface BridgeEngineOptions {
   officialYield?: OfficialYield
   personal?: PersonalCallbacks
+  userReadBroker?: UserReadBroker
   store: BridgeStore
   getSettings: () => BridgeSettings
   hasAppSecret: () => boolean
@@ -569,6 +572,11 @@ export class BridgeEngine {
   private readonly getTransport: () => LarkTransport | null
   private readonly getDispatcher: () => BotDispatcher
   private readonly personal?: PersonalCallbacks
+  private readonly userReads: UserReadBroker
+  private readonly reads: OwnerReads
+  private readGeneration = new AbortController()
+  private readPolicy = ''
+  private policyGeneration = 0
   private readonly officialYield?: OfficialYield
   private readonly getConnectionSnapshot: () => ConnectionSnapshot
   private readonly getRegistrationSnapshot: () => AppRegistrationSnapshot
@@ -662,6 +670,8 @@ export class BridgeEngine {
     this.onNotify = options.onNotify
     this.now = options.now ?? (() => Date.now())
     this.log = options.log ?? (() => undefined)
+    this.userReads = options.userReadBroker ?? new LarkCliUserReadBroker()
+    this.reads = new OwnerReads(this.userReads, this.now)
     this.media = new ContextMedia({
       now: () => this.now(),
       getTransport: () => this.getTransport(),
@@ -698,6 +708,8 @@ export class BridgeEngine {
 
   dispose(): void {
     this.disposed = true
+    this.readGeneration.abort()
+    this.reads.revoke()
     this.planUsageAbort.abort()
     for (const timer of this.timers.values()) {
       clearTimeout(timer)
@@ -1630,7 +1642,7 @@ export class BridgeEngine {
    */
   private async lookupMemberNames(
     chatId: string,
-    record?: BridgeRequestRecord
+    record?: BridgeRequestRecord, caller?: AbortSignal
   ): Promise<{ names?: Map<string, string>; failed?: MemberNamesFailure }> {
     const now = this.now()
     const cached = this.memberNames.get(chatId)
@@ -1646,7 +1658,7 @@ export class BridgeEngine {
     const scope = buildAppScope(settings.domain, settings.appId)
     try {
       await this.readMemberPages(transport, chatId, names, () =>
-        this.evaluateNotifyTarget({ chatId, chatType: 'group', tenantAppScope: scope }, record).allowed
+        this.evaluateNotifyTarget({ chatId, chatType: 'group', tenantAppScope: scope }, record).allowed, caller
       )
       this.cacheMemberNames(chatId, names, now)
       this.memberNameFailures.delete(chatId)
@@ -1671,10 +1683,10 @@ export class BridgeEngine {
 
   /** One deadline for all pages. Reauthorize each request, even if a cursor repeats. */
   private async readMemberPages(
-    transport: LarkTransport, chatId: string, names: Map<string, string>, canRead: () => boolean
+    transport: LarkTransport, chatId: string, names: Map<string, string>, canRead: () => boolean, caller?: AbortSignal
   ): Promise<boolean> {
     if (!transport.listChatMembers) throw new Error('Member lookup unavailable')
-    const signal = AbortSignal.timeout(MEMBER_NAMES_TIMEOUT_MS)
+    const signal = AbortSignal.any([AbortSignal.timeout(MEMBER_NAMES_TIMEOUT_MS), ...(caller ? [caller] : [])])
     let pageToken: string | undefined
     for (let page = 0; page < MEMBER_NAMES_MAX_PAGES; page++) {
       if (!canRead()) throw new Error('Group access revoked')
@@ -1704,9 +1716,9 @@ export class BridgeEngine {
     transport: LarkTransport,
     items: readonly LarkMessageItem[],
     labeler: SenderLabeler,
-    images: ResourceIssuer | undefined
+    images: ResourceIssuer | undefined, caller?: AbortSignal
   ): Promise<{ forwards?: Map<string, string[]>; fileSizes?: Map<string, number> }> {
-    const signal = AbortSignal.timeout(HISTORY_EXTRAS.timeoutMs)
+    const signal = AbortSignal.any([AbortSignal.timeout(HISTORY_EXTRAS.timeoutMs), ...(caller ? [caller] : [])])
     const [forwards, fileSizes] = await Promise.all([
       expandHistoryForwards({ transport, items, labeler, images, signal }).catch(() => undefined),
       probeFileSizes(transport, items, signal).catch(() => undefined)
@@ -1815,7 +1827,7 @@ export class BridgeEngine {
       return { ok: false, code: 'lookup_failed', message: 'Group members and recent history are unavailable.' }
     }
     const recent = (history?.items ?? []).filter((i) =>
-      !i.deleted && !i.upperMessageId && i.msgType !== 'system' && (!i.chatId || i.chatId === chatId)
+      !i.deleted && !i.upperMessageId && i.msgType !== 'system' && Boolean(i.chatId) && i.chatId === chatId
     )
     const matches = groupTargets(names, recent, input.query ?? '', sanitize)
     const notes = []
@@ -1827,16 +1839,133 @@ export class BridgeEngine {
     }
   }
 
+  /** Resolve again on every page and after every await. No capability comes from a caller-supplied group. */
+  private ownerReadTarget(requestId: string, search: boolean) {
+    const settings = this.getSettings()
+    if (this.disposed || !requestId || /^(mem|unl)_/.test(requestId) || (search && !settings.chatSearchEnabled)) return
+    if (isPersonalKey(requestId)) {
+      if (!settings.personalWebEnabled || !settings.personalWebUserReadEnabled) return
+      const target = this.personal?.readTarget?.(requestId)
+      const binding = target && this.personal?.bindings?.lookup(target.account, target.chat)
+      if (!target || !binding) return
+      return { requestId, generation: this.policyGeneration, binding: binding.id, account: target.account,
+        chatId: binding.chatId, selfId: binding.selfId, trigger: target.trigger, deadline: target.deadline,
+        threadId: undefined, triggerId: undefined }
+    }
+    const resolved = this.resolveReadTarget({ requestId })
+    if ('error' in resolved) return
+    const rec = resolved.target.record
+    const owner = this.store.getOwnerState()
+    if (!rec || !owner.ownerOpenId || rec.senderOpenId !== owner.ownerOpenId || isScopedRequest(rec) ||
+        rec.chatType !== 'group' || !isGroupChatId(rec.chatId) || this.isSettled(requestId) ||
+        !['received','dispatched'].includes(rec.status) || !(rec.deadlineAt > this.now()) ||
+        !this.evaluateNotifyTarget(resolved.target).allowed || this.privatePairingRefusal(resolved.target.privateOwner) ||
+        (search && !/^om_[\w-]{1,120}$/.test(rec.messageId))) return
+    return { requestId, generation: this.policyGeneration, chatId: rec.chatId, selfId: owner.ownerOpenId,
+      pairing: owner.pairingId, threadId: rec.threadId, trigger: rec.messageCreatedAt ?? rec.createdAt,
+      triggerId: rec.messageId, deadline: rec.deadlineAt }
+  }
+
+  private async ownerRead(input: ChatHistoryInput | ChatSearchInput, search: boolean, caller?: AbortSignal): Promise<CallbackOutcome> {
+    const { requestId } = input
+    if (!requestId || input.chatId !== undefined || input.conversationKey !== undefined || caller?.aborted) return denied
+    const personal = isPersonalKey(requestId)
+    if (!personal) await this.store.load()
+    const needsSearch = search || ('around' in input && input.around !== undefined)
+    const target = this.ownerReadTarget(requestId, needsSearch)
+    if (!target || !(target.trigger > 0)) return denied
+    const key = JSON.stringify(target)
+    const bindingSignal = personal && this.personal?.bindings?.signal
+    const signal = AbortSignal.any([this.readGeneration.signal, ...(caller ? [caller] : []),
+      ...(bindingSignal ? [bindingSignal] : []),
+      AbortSignal.timeout(Math.max(1, Math.min(2_147_483_647, target.deadline - this.now())))])
+    const transport = this.getTransport()
+    const scope: ReadScope = {
+      ...target, key, signal, redact: this.memberRedactor(),
+      check: () => {
+        if (signal.aborted || JSON.stringify(this.ownerReadTarget(requestId, needsSearch)) !== key) throw new Error('Read revoked')
+      },
+      foreign: () => { if (personal) this.personal?.bindings?.clear() },
+      list: async (params, budget) => {
+        scope.check()
+        if (personal) {
+          try { return await this.userReads.list({ ...scope, signal: budget }, params) }
+          catch (error) {
+            if (error instanceof AccountMismatch) this.personal?.bindings?.clear()
+            throw error
+          }
+        }
+        if (!transport?.listMessages) throw new Error('History unavailable')
+        return transport.listMessages(params, budget)
+      },
+      get: async (id, budget) => {
+        scope.check()
+        if (personal) return this.userReads.mget({ ...scope, signal: budget }, [id])
+        if (!transport) throw new Error('History unavailable')
+        return transport.getMessage(id, budget)
+      }
+    }
+    try {
+      scope.check()
+      const history = input as ChatHistoryInput
+      const result = search ? await this.reads.search(scope, input as ChatSearchInput) :
+        history.mode === 'digest' ? await this.reads.digest(scope, history) : await this.reads.around(scope, history)
+      scope.check()
+      return result
+    } catch (error) {
+      if (error instanceof AccountMismatch) {
+        this.personal?.bindings?.clear()
+        return denied
+      }
+      try { scope.check() } catch { return denied }
+      return { ok: false, code: 'lookup_failed', message: 'Owner read unavailable.' }
+    }
+  }
+
+  handleBotChatSearch(input: ChatSearchInput, signal?: AbortSignal) {
+    return this.ownerRead(input, true, signal)
+  }
+
   /**
    * `lark_bridge_chat_history`: earlier messages of an allowlisted group's main timeline, or of one
    * thread, read live from Feishu and never stored. Same guard as notify (paired Owner, group still
    * allowlisted, same app); groups only. Explicit include_ids adds structured metadata for shown lines.
    * `request_id` reads before that request's message; `conversation_key` up to now.
    */
-  async handleBotChatHistory(input: ChatHistoryInput): Promise<CallbackOutcome> {
+  async handleBotChatHistory(input: ChatHistoryInput, signal?: AbortSignal): Promise<CallbackOutcome> {
+    const anchors = [input.around, input.aroundMessageId, input.aroundPosition].filter(v => v !== undefined)
+    if (anchors.length || input.mode === 'digest') {
+      if (!input.requestId || input.chatId !== undefined || input.conversationKey !== undefined || signal?.aborted) return denied
+      const personal = isPersonalKey(input.requestId)
+      if (anchors.length > 1 || input.beforeMessageId !== undefined || input.beforePosition !== undefined ||
+          (anchors.length && (input.mode || input.cursor !== undefined || input.count !== undefined ||
+            input.since !== undefined || input.until !== undefined || !Number.isInteger(input.limit ?? 20) ||
+            (input.limit ?? 20) < 1 || (input.limit ?? 20) > 50)) ||
+          (personal && input.aroundMessageId !== undefined) || (!personal && input.aroundPosition !== undefined)) return invalid
+      if (input.aroundPosition !== undefined) {
+        return this.personal?.history({ ...input, limit: input.limit ?? 20 }, signal) ?? denied
+      }
+      if (input.mode === 'digest') {
+        if (input.limit !== undefined || !Number.isInteger(input.count ?? 5000) ||
+            (input.count ?? 5000) < 1 || (input.count ?? 5000) > 5000) return invalid
+        if (personal && !this.ownerReadTarget(input.requestId, false)) {
+          if (input.cursor !== undefined) return denied
+          const target = this.personal?.readTarget?.(input.requestId)
+          if (!target) return denied
+          const budget = AbortSignal.any([AbortSignal.timeout(16_000), ...(signal ? [signal] : [])])
+          // Sixteen 400-rune lines, even with non-BMP text and display names, fit one slice.
+          const result = await this.personal!.history({ requestId: input.requestId, limit: Math.min(input.count ?? 16, 16) }, budget)
+          return { ...result, requested: input.count ?? 5000, fetched: result.count, shown: result.count, complete: false,
+            note: 'Verified user reads unavailable. Personal Web returns a standard page before the trigger, up to 1,000 messages per request. Digest time filters are unavailable.' }
+        }
+      }
+      return this.ownerRead(input, false, signal)
+    }
+    if ([input.count, input.since, input.until, input.cursor].some(v => v !== undefined)) return invalid
+    const timeout = () => AbortSignal.any([AbortSignal.timeout(CHAT_HISTORY_TIMEOUT_MS), ...(signal ? [signal] : [])])
     if (isPersonalKey(input.requestId) || isPersonalKey(input.conversationKey)) {
       if (input.chatId !== undefined || (input.requestId && input.conversationKey)) return personalRefusal()
-      return this.personal?.history(input) ?? personalUnavailable()
+      return this.personal?.history(input, signal) ?? personalUnavailable()
     }
     if (input.chatId !== undefined && (input.requestId || !validSelector(input) ||
         !parseAllowedChatIds(this.getSettings().allowedChatIds).includes(input.chatId))) {
@@ -1890,7 +2019,7 @@ export class BridgeEngine {
       }
       let cursor: LarkMessageItem | undefined
       try {
-        const items = await transport.getMessage(input.beforeMessageId, AbortSignal.timeout(CHAT_HISTORY_TIMEOUT_MS))
+        const items = await transport.getMessage(input.beforeMessageId, timeout())
         cursor = items.find((i) => i.messageId === input.beforeMessageId)
       } catch {
         this.log('chat history cursor lookup failed')
@@ -1908,12 +2037,11 @@ export class BridgeEngine {
     }
 
     const canRead = () =>
-      !this.privatePairingRefusal(privateOwner) &&
+      !signal?.aborted && !this.privatePairingRefusal(privateOwner) &&
       !(rec && this.scopedReadRefusal(rec)) &&
       this.evaluateNotifyTarget(resolved.target, rec).allowed
-    const denied: CallbackOutcome = { ok: false, code: 'forbidden', message: 'Group access revoked.' }
     if (!canRead()) return denied
-    const members = await this.lookupMemberNames(chatId, rec)
+    const members = await this.lookupMemberNames(chatId, rec, signal)
     if (!canRead()) return denied
     const labeler = new SenderLabeler({
       ownerOpenId: this.store.getOwnerState().ownerOpenId,
@@ -1923,10 +2051,10 @@ export class BridgeEngine {
     let page: HistoryPage
     try {
       page = await fetchChatHistory(transport, {
-        container, canRead,
+        container, canRead, expectedChatId: chatId,
         limit: input.limit ?? RECENT_LIMITS.defaultMessages,
         ...anchor,
-        signal: AbortSignal.timeout(CHAT_HISTORY_TIMEOUT_MS)
+        signal: timeout()
       })
     } catch (err) {
       if (!canRead()) return denied
@@ -1939,12 +2067,12 @@ export class BridgeEngine {
     }
     // A permission may have changed while Feishu was returning the history.
     if (!canRead()) return denied
-    page.items = page.items.filter((item) => !item.chatId || item.chatId === chatId)
+    page.items = page.items.filter((item) => Boolean(item.chatId) && item.chatId === chatId)
     this.signals.recentChatReadAt = this.now()
     // Images / files shown here count as this request's (or conversation's) context.
     const scopes = rec ? [`req:${rec.requestId}`, `conv:${rec.conversationKey}`] : [`conv:${input.conversationKey ?? send!.binding.conversationKey}`]
     const images = this.media.issuer(chatId, scopes)
-    const extras = await this.historyExtras(transport, page.items, labeler, images)
+    const extras = await this.historyExtras(transport, page.items, labeler, images, signal)
     if (!canRead()) return denied
     const sanitize = groupSanitizer(this.secretsToRedact())
     const rendered = renderChatHistory(page.items, labeler, {
@@ -3920,6 +4048,16 @@ export class BridgeEngine {
     // Synchronously, before any await, so an acceptance in flight sees the new generation.
     const settings = this.getSettings()
     const owner = this.store.getOwnerState()
+    const readPolicy = JSON.stringify([settings.allowedChatIds, settings.domain, settings.appId, settings.groupReplyMode,
+      settings.chatSearchEnabled, settings.personalWebUserReadEnabled, settings.personalWebEnabled,
+      owner.ownerOpenId, owner.pairedAt, owner.pairingId])
+    if (options.all || readPolicy !== this.readPolicy) {
+      this.readPolicy = readPolicy
+      this.policyGeneration++
+      this.readGeneration.abort()
+      this.readGeneration = new AbortController()
+      this.reads.revoke()
+    }
     const policy = JSON.stringify([
       settings.allowOwnerInUnlistedGroups === true, owner.ownerOpenId ?? '', owner.pairingId ?? '',
       settings.groupReplyMode, parseAllowedChatIds(settings.allowedChatIds)

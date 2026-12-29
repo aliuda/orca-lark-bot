@@ -1,3 +1,4 @@
+import { checkRateLimit } from './rate-limit'
 import type { TransportMode } from '../types'
 import { CARD_ACTION_ERROR_RESPONSE, parseCardActionEvent } from './card-action'
 import { FeishuDirectTransport, type FeishuDirectTransportOptions } from './feishu-transport'
@@ -12,7 +13,7 @@ import type {
   LarkCardActionHandler,
   LarkCardActionResponse,
   LarkChatMemberPage,
-  LarkHistoryContainer,
+  HistoryParams,
   LarkImageResource,
   LarkIncomingMessage,
   LarkMessagePage,
@@ -205,7 +206,16 @@ export class FeishuNodeSdkTransport implements LarkTransport {
     label: string,
     req: Omit<SdkRequest, 'timeout'> & { timeout?: number }
   ): Promise<SdkResponse<T> & Record<string, unknown>> {
-    const res = await this.client.request({ ...req, timeout: req.timeout ?? FEISHU_HTTP_TIMEOUT_MS })
+    let res: unknown
+    try {
+      res = await this.client.request({ ...req, timeout: req.timeout ?? FEISHU_HTTP_TIMEOUT_MS })
+    } catch (error) {
+      const e = error as { response?: { status?: number; headers?: unknown; data?: { code?: number } }; status?: number; code?: number; headers?: unknown }
+      checkRateLimit(e?.response?.status ?? e?.status, e?.response?.data?.code ?? e?.code, e?.response?.headers ?? e?.headers)
+      throw error
+    }
+    const envelope = res as Record<string, unknown> | undefined
+    checkRateLimit(envelope?.status, envelope?.code, envelope?.headers)
     return assertSdkOk<T>(res, label)
   }
 
@@ -473,7 +483,7 @@ export class FeishuNodeSdkTransport implements LarkTransport {
   }
 
   async listMessages(
-    params: { container: LarkHistoryContainer; pageSize: number; pageToken?: string; endTimeSec?: number },
+    params: HistoryParams,
     signal?: AbortSignal
   ): Promise<LarkMessagePage> {
     signal?.throwIfAborted()

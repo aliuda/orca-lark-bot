@@ -250,7 +250,7 @@ class LarkXAdapter:
             return None
         kind = self.decoders.enum_to_int(raw.get("type"))
         summary, data = self.decoders.decode_message_content(kind, raw.get("content", b""))
-        return dict(msg_id=parent_id, position=raw["position"], from_id=raw.get("fromId"),
+        return dict(chat_id=chat_id, msg_id=parent_id, position=raw["position"], from_id=raw.get("fromId"),
                     create_time=raw.get("createTime"), content=summary, content_data=data,
                     msg_type_name=self.decoders.MSG_TYPE_NAMES.get(kind, "UNKNOWN"))
 
@@ -260,14 +260,23 @@ class LarkXAdapter:
         if not self.client or self.closing:
             raise RuntimeError("disconnected")
         before = before_position or max_position
+        info = {}
+        if not light or before is None:
+            try:
+                info = self.client.get_chat_info(chat_id)
+            except Exception:
+                if before is None:
+                    raise
         if before is None:
-            before = int(self.client.get_chat_info(chat_id)["lastMessagePosition"]) + 1
+            before = int(info["lastMessagePosition"]) + 1
+        chat_name = info.get("name") if isinstance(info, dict) else None
         if max_position is not None:
             before = min(before, max_position)
         # Advance by scanned positions, even across an entirely deleted batch.
         low = max(1, before - min(200, max(1, limit)))
         high = before
         rows = {}
+        foreign = False
         while high > low:
             if high != before:
                 sleep(0.2)
@@ -275,8 +284,10 @@ class LarkXAdapter:
                 raise TimeoutError()
             start = max(low, high - 50)
             for row in self.client.pull_history(chat_id, list(range(start, high))):
+                if row.get("chat_id") and row["chat_id"] != chat_id:
+                    foreign = True
                 pos = row.get("position")
-                if (type(pos) is int and start <= pos < high and row.get("chat_id", chat_id) == chat_id
+                if (type(pos) is int and start <= pos < high and row.get("chat_id") == chat_id
                         and not row.get("deleted") and row.get("msg_id")):
                     rows[pos] = row
             high = start
@@ -315,6 +326,8 @@ class LarkXAdapter:
                     failed.add(sender)
                     name = None
             return {
+                "chat_id": row["chat_id"],
+                **({"chat_name": chat_name[:128]} if isinstance(chat_name, str) and chat_name else {}),
                 "position": row["position"], "msg_id": str(row["msg_id"])[:128],
                 "sender": name or "User " + hashlib.sha256(sender.encode()).hexdigest()[:8],
                 "create_time": row.get("create_time"), "content": _summary(row),
@@ -323,6 +336,8 @@ class LarkXAdapter:
         result = {"messages": [project(rows[p]) for p in sorted(rows)],
                   "next_before_position": low if low > 1 else None,
                   "has_more": low > 1, "scanned_positions": before - low}
+        if foreign:
+            result["foreign_chat"] = True
         if quoted:
             result["quoted"] = project(quoted)
         if clock() >= deadline or self.closing:

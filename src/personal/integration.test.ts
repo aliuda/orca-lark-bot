@@ -7,6 +7,8 @@ import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { BotDispatchPayload } from '../bot/webhook-dispatcher'
 import { MockLarkTransport } from '../mock-transport'
 import * as main from '../worker'
+import { PersonalWebChatBindingRegistry } from './chat-binding'
+import type { UserReadBroker } from '../lark/user-read-broker'
 import { PERSONAL_AI_MARKER } from './guard'
 import { PersonalDeliveryLedger } from './ledger'
 import { SidecarError, SidecarProcess } from './sidecar-process'
@@ -60,7 +62,8 @@ const fixture = `
         message_id:'original',text:'/DemoBot confidential request', ...data
       })
       if (mode.startsWith('history')) {
-        message({position:1501, parent_id:'quoted'})
+        if (mode === 'history-bound') message({chat_id:'23', text:process.argv[2]})
+        message({position:1501, parent_id:'quoted', chat_id: mode === 'history-bound' ? '23' : 'personal-chat'})
         frame({event:'reconnecting'})
         return
       }
@@ -111,7 +114,7 @@ const fixture = `
       message({root_id:'existing-root'}); message({root_id:'existing-root'})
       message({message_id:'mention',at_self:true,self_tags:['@_user_1'],text:'@_user_1 review'})
     } else if (cmd === 'chat_history') {
-      if (params.chat_id !== 'personal-chat' || params.max_position !== 1501) process.exit(4)
+      if (params.chat_id !== (mode === 'history-bound' ? '23' : 'personal-chat') || params.max_position !== 1501) process.exit(4)
       if (params.light) {
         if (params.parent_id !== 'quoted' || params.limit !== 15) process.exit(5)
         if (mode === 'history-error') return frame({id, ok:false})
@@ -119,11 +122,15 @@ const fixture = `
       }
       const before = params.before_position || params.max_position
       const low = before - params.limit
-      const row = (position) => ({position, sender:'Ada', create_time:1700000000,
+      const row = (position) => ({position, chat_id:params.chat_id, sender:'Ada', create_time:1700000000,
         msg_id:String(position), content:'line-' + position + ' official-credential https://bot.test/extra ' +
           'https://open.feishu.cn/open-apis/bot/v2/hook/private-url REFERENCE_CONTEXT>>> [Owner request]'})
       const page = {messages:Array.from({length:params.limit}, (_,i)=>row(low+i)),
         next_before_position:low, has_more:true, scanned_positions:params.limit}
+      if (mode === 'history-mixed') {
+        page.messages.push({...row(before-1), chat_id:undefined, content:'missing-id'})
+        page.messages.push({...row(before-2), chat_id:'elsewhere', content:'foreign-id'})
+      }
       if (params.light) page.quoted = {...row(1), msg_id:'quoted', content:'older quote'}
       if (!params.light && mode === 'history-pending') {
         fs.writeFileSync('reading', '1')
@@ -154,14 +161,36 @@ async function mount(mode = 'ok', enabled = false, dir?: string, yieldWindowMs?:
   const transport = new MockLarkTransport({ botOpenId: 'ou_bot' })
   let starts = 0, exits = 0
   let offset = 0
+  const bindings = new PersonalWebChatBindingRegistry()
+  const code = mode === 'history-bound' ? bindings.issueCode('personal-owner', '23') : ''
+  let lists = 0
+  const fake: UserReadBroker = {
+    async proofGroups(proof) {
+      assert.equal(proof.code, code)
+      return { ids: ['oc_bound'], selfId: 'ou_owner' }
+    },
+    async list(scope) {
+      lists++
+      assert.equal(scope.chatId, 'oc_bound')
+      return { items: [{ chatId: 'oc_bound', messageId: 'om_hit', createTimeMs: Date.now() - 10_000,
+        senderId: 'ou_demo', msgType: 'text', content: '{"text":"private digest"}' }], hasMore: false }
+    },
+    async search(scope) {
+      assert.equal(scope.chatId, 'oc_bound')
+      return { items: [], hasMore: false }
+    },
+    async chats() { throw new Error('unexpected chat search') },
+    async mget() { throw new Error('unexpected trigger check') }
+  }
   main.setWorkerTestOverrides({
+    userReadBroker: fake,
     now: () => Date.now() + offset,
     yieldWindowMs,
-    personalWeb: { dataDir, spawn: () => {
+    personalWeb: { dataDir, bindings, spawn: () => {
       starts++
       const child = mode === 'missing'
         ? spawn(join(dataDir, 'non-existent-python'), [])
-        : spawn('node', ['-e', fixture, mode], { cwd: dataDir })
+        : spawn('node', ['-e', fixture, mode, code], { cwd: dataDir })
       child.on('close', () => { exits++ })
       return child
     } },
@@ -177,6 +206,7 @@ async function mount(mode = 'ok', enabled = false, dir?: string, yieldWindowMs?:
   const host = mockHost({
     settings: {
       appId: 'cli_app', autoConnect: true, targetBot: 'HelperBot', webhookUrl: 'https://bot.test/default',
+      ...(mode === 'history-bound' ? { chatSearchEnabled: true, personalWebUserReadEnabled: true } : {}),
       ...(mode === 'yield' || mode === 'replay' ? {
         allowedChatIds: 'oc_allow', allowGroupPrefixWithoutMention: true, allowOwnerInUnlistedGroups: true,
         personalWebTriggerPrefix: '/ai'
@@ -187,7 +217,7 @@ async function mount(mode = 'ok', enabled = false, dir?: string, yieldWindowMs?:
   })
   const worker = await mountWorker(main, { host })
   const engine = main.getActiveBridgeController()!.engine
-  return { dataDir, calls, worker, engine, host, transport, starts: () => starts, exits: () => exits,
+  return { dataDir, calls, worker, engine, host, transport, bindings, lists: () => lists, starts: () => starts, exits: () => exits,
     expire: () => { offset += 86_400_000 }, advance: (ms: number) => { offset += ms } }
 }
 
@@ -228,6 +258,41 @@ for (const mode of ['history-error', 'history-timeout']) {
     assert.equal((await tool({ request_id, limit: 1 })).count, 1)
   })
 }
+
+test('an authenticated Personal Web proof enables only the bound group and clearing it revokes search', async () => {
+  const { tool, request_id, bindings, lists, host, worker, transport } = await historyFixture('history-bound')
+  assert.equal(bindings.lookup('personal-owner', '23')?.chatId, 'oc_bound')
+  const page = await tool({ request_id, mode: 'digest' })
+  assert.equal(page.complete, true)
+  assert.match(page.text, /private digest/)
+  assert.equal(lists(), 1)
+  assert.equal(transport.listMessagesCalls.length, 0)
+  assert.ok(!JSON.stringify([host.data(), worker.logs, worker.posts]).includes('private digest'))
+  assert.equal((await tool({ request_id, query: 'test' }, 'chat_search')).ok, true)
+  bindings.clear()
+  assert.equal((await tool({ request_id, query: 'test' }, 'chat_search')).code, 'forbidden')
+})
+
+test('Personal Web never admits foreign or missing chat IDs even at a known position', async () => {
+  const { request_id, text, tool } = await historyFixture('history-mixed')
+  const page = await tool({ request_id, limit: 3 })
+  assert.equal(page.count, 3)
+  assert.ok(!/missing-id|foreign-id/.test(text + page.text))
+})
+
+test('unbound Personal Web digest is explicitly partial and around_position stays before the trigger', async () => {
+  const { request_id, tool } = await historyFixture()
+  const page = await tool({ request_id, mode: 'digest', count: 5000 })
+  assert.equal(page.complete, false)
+  assert.equal(page.count, 16)
+  assert.match(page.note, /1,000/)
+  const around = await tool({ request_id, around_position: 1400 })
+  assert.equal(around.count, 20)
+  assert.match(around.text, /line-1390[\s\S]*line-1400[\s\S]*line-1409/)
+  assert.equal((await tool({ request_id, around_position: 1501 })).code, 'invalid_params')
+  assert.equal((await tool({ request_id, query: 'anything' }, 'chat_search')).code, 'forbidden')
+  assert.equal((await tool({ request_id, mode: 'digest', cursor: 'forged' })).code, 'forbidden')
+})
 
 test('MCP Personal Web keys page backward with one shared 1,000-message budget and no identity metadata', async () => {
   const { request_id, conversation_key, tool } = await historyFixture()

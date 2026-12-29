@@ -42,6 +42,7 @@ class AdapterTests(unittest.TestCase):
 
     def test_history_batches_cursor_truncation_and_cache(self):
         client = self.history_client()
+        client.get_chat_info.return_value = {"name": "Test group"}
         sleep = Mock()
         page = self.adapter.chat_history("23", max_position=115, limit=101, sleep=sleep)
         self.assertEqual(client.pull_history.call_args_list, [
@@ -59,7 +60,8 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(last["scanned_positions"], 13)
         self.assertEqual(last["messages"][0]["sender"], "Ada")
         client.get_user_name.assert_called_once_with(self.owner, "23")
-        client.get_chat_info.assert_not_called()
+        self.assertTrue(all(m["chat_id"] == "23" and m["chat_name"] == "Test group"
+                            for m in page["messages"]))
 
     def test_history_holes_empty_page_and_fallback(self):
         client = self.history_client()
@@ -68,6 +70,7 @@ class AdapterTests(unittest.TestCase):
         page = self.adapter.chat_history("23", limit=500, sleep=Mock())
         self.assertEqual(page, dict(messages=[], scanned_positions=200, next_before_position=8, has_more=True))
         client.pull_history.side_effect = lambda chat, positions: [
+            {"msg_id": "missing", "position": 4, "content": "hidden"},
             dict(self.message, position=2, deleted=True), dict(self.message, position=3, chat_id="other"),
             dict(self.message, position=8), dict(self.message, position=5, msg_type_name="IMAGE"),
             dict(self.message, position=6, msg_type_name="CARD", content="Title\nbody {private}",

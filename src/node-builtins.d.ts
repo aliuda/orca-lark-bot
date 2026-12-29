@@ -3,6 +3,7 @@
 // self-contained without requiring node_modules.
 
 declare const process: {
+  readonly platform: string
   readonly pid: number
   readonly env: Record<string, string | undefined>
   cwd(): string
@@ -43,6 +44,8 @@ declare module 'node:http' {
     [key: string]: string | string[] | undefined
   }
   export interface IncomingMessage {
+    readonly complete: boolean
+    on(event: 'close', listener: () => void): void
     method?: string
     url?: string
     headers: IncomingHttpHeaders
@@ -154,6 +157,10 @@ declare module 'node:path' {
   export function extname(p: string): string
 }
 
+declare module 'node:timers/promises' {
+  export function setTimeout(ms: number, value: undefined, options: { signal: AbortSignal }): Promise<void>
+}
+
 declare module 'node:child_process' {
   export interface ChildProcessWithoutNullStreams {
     /** Undefined when the process could not be spawned. */
@@ -170,6 +177,7 @@ declare module 'node:child_process' {
       on(event: 'data', listener: (chunk: string) => void): void
     }
     on(event: 'exit', listener: (code: number | null, signal: string | null) => void): void
+    on(event: 'close', listener: (code: number | null) => void): void
     on(event: 'close', listener: () => void): void
     on(event: 'error', listener: (err: Error) => void): void
     kill(signal?: string): boolean
@@ -177,6 +185,6 @@ declare module 'node:child_process' {
   export function spawn(
     command: string,
     args: readonly string[],
-    options?: { env?: Record<string, string | undefined>; cwd?: string; detached?: boolean; stdio?: ['pipe', 'pipe', 'pipe'] }
+    options?: { env?: Record<string, string | undefined>; cwd?: string; detached?: boolean; shell?: false; stdio?: ['pipe', 'pipe', 'pipe'] }
   ): ChildProcessWithoutNullStreams
 }

@@ -700,6 +700,7 @@ export function classifyHistoryError(err: unknown): HistoryFailure {
 }
 
 export interface HistoryQuery {
+  expectedChatId?: string
   /** Revalidate the live allowlist between MCP history pages. */
   canRead?: () => boolean
   container: LarkHistoryContainer
@@ -755,6 +756,7 @@ export async function fetchChatHistory(transport: LarkTransport, query: HistoryQ
       query.signal
     )
     for (const item of res.items) {
+      if (query.expectedChatId && item.chatId !== query.expectedChatId) continue
       if (seen.has(item.messageId)) continue
       seen.add(item.messageId)
       if (item.messageId === query.excludeMessageId) continue
@@ -877,7 +879,7 @@ export async function fetchRecentChat(params: {
     : { type: 'chat', chatId: msg.chatId }
   const controller = new AbortController()
   const work: Promise<RecentChatFetch> = fetchChatHistory(params.transport, {
-    container,
+    container, expectedChatId: msg.chatId,
     limit: params.limit,
     beforeMs: msg.createTimeMs,
     excludeMessageId: msg.messageId,

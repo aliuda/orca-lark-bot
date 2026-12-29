@@ -1,3 +1,4 @@
+import { checkRateLimit } from './rate-limit'
 import {
   FRAME_METHOD_CONTROL,
   FRAME_METHOD_DATA,
@@ -20,7 +21,7 @@ import type {
   LarkBotInfo,
   LarkCardActionHandler,
   LarkChatMemberPage,
-  LarkHistoryContainer,
+  HistoryParams,
   LarkImageResource,
   LarkIncomingMessage,
   LarkMention,
@@ -508,11 +509,13 @@ export class FeishuDirectTransport implements LarkTransport {
       body: JSON.stringify({ AppID: this.appId, AppSecret: this.appSecret }),
       signal: withDeadline(undefined)
     })
+    checkRateLimit(res.status, undefined, res.headers)
     const body = (await res.json()) as {
       code?: number
       msg?: string
       data?: { URL?: string; ClientConfig?: WsClientConfig }
     }
+    checkRateLimit(res.status, body.code, res.headers)
     if (!res.ok || body.code !== 0 || !body.data?.URL) {
       throw new Error(`Feishu ws/endpoint failed (HTTP ${res.status}, code=${body.code}): ${body.msg ?? 'unknown'}`)
     }
@@ -533,12 +536,14 @@ export class FeishuDirectTransport implements LarkTransport {
         signal
       }
     )
+    checkRateLimit(res.status, undefined, res.headers)
     const body = (await res.json()) as {
       code?: number
       msg?: string
       tenant_access_token?: string
       expire?: number
     }
+    checkRateLimit(res.status, body.code, res.headers)
     if (!res.ok || body.code !== 0 || !body.tenant_access_token) {
       throw new Error(
         `Feishu tenant_access_token failed (HTTP ${res.status}, code=${body.code}): ${body.msg ?? 'unknown'}`
@@ -571,7 +576,9 @@ export class FeishuDirectTransport implements LarkTransport {
       body: payload ? JSON.stringify(payload) : undefined,
       signal: deadline
     })
+    checkRateLimit(res.status, undefined, res.headers)
     const body = (await res.json()) as { code?: number; msg?: string; data?: T } & T
+    checkRateLimit(res.status, body?.code, res.headers)
     // Strict envelope: only a numeric `code === 0` confirms the operation.
     if (!res.ok || typeof body?.code !== 'number' || body.code !== 0) {
       const err = new Error(
@@ -728,7 +735,7 @@ export class FeishuDirectTransport implements LarkTransport {
   }
 
   async listMessages(
-    params: { container: LarkHistoryContainer; pageSize: number; pageToken?: string; endTimeSec?: number },
+    params: HistoryParams,
     signal?: AbortSignal
   ): Promise<LarkMessagePage> {
     const data = await this.apiRequest<{ items?: unknown; has_more?: boolean; page_token?: string }>(
