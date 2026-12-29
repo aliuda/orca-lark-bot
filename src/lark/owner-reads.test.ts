@@ -10,7 +10,7 @@ function harness(pollMs?: number) {
   let clock = 1_800_000_000_000
   const ctrl = new AbortController()
   const unexpected = async (): Promise<never> => { throw new Error('Unexpected broker operation') }
-  const broker: UserReadBroker = { search: unexpected, mget: unexpected, chats: unexpected, proofGroups: unexpected, list: unexpected }
+  const broker: UserReadBroker = { verifyUser: unexpected, search: unexpected, mget: unexpected, chats: unexpected, proofGroups: unexpected, list: unexpected }
   const reads = new OwnerReads(broker, () => clock, pollMs)
   const s: ReadScope = {
     key: 'scope', chatId: 'oc_current', selfId: 'ou_owner', requestId: 'r', signal: ctrl.signal,

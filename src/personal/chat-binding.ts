@@ -1,12 +1,14 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+import { ChatBindingStore, type StoredBinding } from './chat-binding-store'
 import { isGroupChatId } from '../guard'
-import type { BindingProof, UserReadBroker } from '../lark/user-read-broker'
+import { AccountMismatch, type BindingProof, type UserReadBroker } from '../lark/user-read-broker'
 
 interface Binding {
   id: string
   chatId: string
   selfId: string
-  expires: number
+  boundAt: number
 }
 export interface Observation {
   self_user_id: string
@@ -19,49 +21,93 @@ export interface Observation {
   create_time_ms: number
 }
 
-/** One authenticated sidecar connection. Nothing here is a persisted conversation binding. */
+/** Only verified mappings survive a disconnect. Request capabilities and proofs stay local. */
 export class PersonalWebChatBindingRegistry {
   private account?: string
   private readonly pending = new Map<string, BindingProof>()
   private readonly verifying = new Map<string, BindingProof>()
   private readonly bindings = new Map<string, Binding>()
+  private readonly store?: ChatBindingStore
   private generation = new AbortController()
 
-  constructor(private readonly now: () => number = Date.now) {}
+  constructor(private readonly now: () => number = Date.now, directory?: string,
+              private readonly warn: (message: string) => void = console.warn) {
+    if (!directory) return
+    this.store = new ChatBindingStore(directory)
+    try {
+      for (const row of this.store.load()) {
+        this.account = row.personalAccountId
+        this.bindings.set(row.numericChatId, {
+          id: randomUUID(), chatId: row.officialChatId, selfId: row.cliUserOpenId, boundAt: row.boundAt
+        })
+      }
+    } catch {
+      this.warn('Personal Web chat bindings could not be loaded safely.')
+    }
+  }
+
+  private save() {
+    if (!this.store) return
+    // Explicit projection keeps runtime IDs, proof codes and event contents out of the file.
+    this.store.save(Array.from(this.bindings, ([numericChatId, binding]): StoredBinding => ({
+      version: 1, personalAccountId: this.account!, numericChatId, officialChatId: binding.chatId,
+      cliUserOpenId: binding.selfId, boundAt: binding.boundAt
+    })))
+  }
 
   get signal() { return this.generation.signal }
 
-  clear() {
+  disconnect() {
     this.generation.abort()
     this.generation = new AbortController()
-    this.account = undefined
     this.pending.clear()
     this.verifying.clear()
+  }
+
+  clear() {
+    this.disconnect()
+    this.account = undefined
     this.bindings.clear()
+    try { this.store?.remove() } catch {
+      this.warn('Personal Web chat bindings could not be removed.')
+      return false
+    }
+    return true
+  }
+
+  checkAccount(account: string) {
+    if (this.account && this.account !== account) this.clear()
+  }
+
+  invalidate(account: string, chat: string) {
+    this.checkAccount(account)
+    this.pending.delete(chat)
+    this.verifying.delete(chat)
+    if (!this.bindings.delete(chat)) return
+    try { this.save() } catch {
+      // A failed partial revocation must never leave a usable stale snapshot.
+      this.clear()
+    }
   }
 
   issueCode(personalAccountId: string, numericChatId: string) {
-    if (!personalAccountId || !/^\d+$/.test(numericChatId)) throw new Error('Invalid Personal Web group')
-    if (this.account !== personalAccountId) this.clear()
+    if (!/^[\w-]{1,128}$/.test(personalAccountId) || !/^\d{1,128}$/.test(numericChatId)) {
+      throw new Error('Invalid Personal Web group')
+    }
+    this.checkAccount(personalAccountId)
     this.account = personalAccountId
     const issued = this.now()
     for (const [chat, proof] of this.pending) if (issued >= proof.expires) this.pending.delete(chat)
     if (this.pending.size >= 128) throw new Error('Too many pending bindings')
     const code = randomBytes(12).toString('hex')
     this.verifying.delete(numericChatId)
-    this.bindings.delete(numericChatId)
     this.pending.set(numericChatId, { issued, expires: issued + 120_000, code })
     return code
   }
 
   lookup(account: string, chat: string) {
-    if (this.account !== account) {
-      if (this.account) this.clear()
-      return
-    }
-    const binding = this.bindings.get(chat)
-    if (binding && this.now() < binding.expires) return binding
-    this.bindings.delete(chat)
+    this.checkAccount(account)
+    return this.bindings.get(chat)
   }
 
   /** Accept only live authenticated sidecar observations. Consume before any asynchronous work. */
@@ -77,21 +123,40 @@ export class PersonalWebChatBindingRegistry {
     const signals = [this.generation.signal, AbortSignal.timeout(proof.expires - now)]
     if (signal) signals.push(signal)
     const budget = AbortSignal.any(signals)
+    const live = () => !budget.aborted && this.now() < proof.expires && this.verifying.get(event.chat_id) === proof
     try {
-      const { ids, selfId } = await broker.proofGroups(proof, budget)
-      const unique = [...new Set(ids)]
-      if (budget.aborted || this.now() >= proof.expires || this.verifying.get(event.chat_id) !== proof ||
-          this.bindings.has(event.chat_id) || unique.length !== 1 || !isGroupChatId(unique[0]) ||
-          !/^ou_[\w-]+$/.test(selfId)) return false
-      if ([...this.bindings.values()].some(b => b.selfId !== selfId)) {
-        this.clear()
-        return false
+      let verifiedUser: string | undefined
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt) await delay(1500, undefined, { signal: budget })
+        if (!live()) return false
+        const { ids, selfId } = await broker.proofGroups(proof, budget)
+        if (!live()) return false
+        if (!/^ou_[\w-]{1,128}$/.test(selfId) || (verifiedUser && verifiedUser !== selfId) ||
+            [...this.bindings.values()].some(b => b.selfId !== selfId)) {
+          this.clear()
+          return false
+        }
+        verifiedUser = selfId
+        if (!ids.length) continue
+        const unique = [...new Set(ids)]
+        if (unique.length !== 1 || !isGroupChatId(unique[0])) return false
+        const previous = this.bindings.get(event.chat_id)
+        this.bindings.set(event.chat_id, {
+          id: randomUUID(), chatId: unique[0], selfId, boundAt: this.now()
+        })
+        try { this.save() } catch {
+          if (previous) this.bindings.set(event.chat_id, previous)
+          else this.bindings.delete(event.chat_id)
+          this.warn('Personal Web chat binding could not be saved safely.')
+          return false
+        }
+        return true
       }
-      this.bindings.set(event.chat_id, {
-        id: randomUUID(), chatId: unique[0], selfId, expires: this.now() + 86_400_000
-      })
-      return true
-    } catch { return false } finally {
+      return false
+    } catch (error) {
+      if (error instanceof AccountMismatch && live()) this.clear()
+      return false
+    } finally {
       if (this.verifying.get(event.chat_id) === proof) this.verifying.delete(event.chat_id)
     }
   }

@@ -13,6 +13,8 @@ const endpoints = {
 } as const
 
 export interface UserScope {
+  /** Personal Web capability. Its CLI identity must never come from the page cache. */
+  binding?: string
   chatId: string
   selfId: string
   signal: AbortSignal
@@ -32,6 +34,7 @@ export interface BindingProof {
   expires: number
 }
 export interface UserReadBroker {
+  verifyUser(expected: string, signal: AbortSignal): Promise<void>
   search(scope: UserScope, params: SearchPage): Promise<LarkMessagePage>
   list(scope: UserScope, params: HistoryParams): Promise<LarkMessagePage>
   mget(scope: UserScope, ids: string[]): Promise<LarkMessageItem[]>
@@ -127,7 +130,19 @@ export class LarkCliUserReadBroker implements UserReadBroker {
       child.stdin.end()
     })
     signal.throwIfAborted()
+    if (!result.data || typeof result.data !== 'object' || Array.isArray(result.data)) invalid()
     return object(result.data)
+  }
+
+  private async liveUser(signal: AbortSignal) {
+    const { open_id } = await this.request('self', {}, signal)
+    if (typeof open_id !== 'string' || !/^ou_[\w-]{1,128}$/.test(open_id)) throw new AccountMismatch('Unverified CLI user')
+    return open_id
+  }
+
+  async verifyUser(expected: string, signal: AbortSignal) {
+    this.identity = undefined
+    if (await this.liveUser(signal) !== expected) throw new AccountMismatch('Unverified CLI user')
   }
 
   private async call(op: Exclude<keyof typeof endpoints, 'self'>, input: Json, signal: AbortSignal,
@@ -135,18 +150,30 @@ export class LarkCliUserReadBroker implements UserReadBroker {
     try {
       signal.throwIfAborted()
       // identity=user is a token kind. Only user_info identifies the account.
-      // Always refresh for a new binding proof, even inside the short page cache.
+      // Refresh on every Personal Web operation, including proof discovery and hydration.
       let selfId = this.identity?.id
-      if (!this.identity || this.now() >= this.identity.expires || (op === 'search' && !scope)) {
-        const { open_id } = await this.request('self', {}, signal)
-        if (typeof open_id !== 'string' || !/^ou_[\w-]+$/.test(open_id)) throw new AccountMismatch('Unverified CLI user')
-        selfId = open_id
+      if (!this.identity || this.now() >= this.identity.expires || scope?.binding || (!scope && op !== 'chats')) {
+        selfId = await this.liveUser(signal)
         this.identity = { id: selfId, expires: this.now() + 10_000 }
       }
       if (!selfId || (expected !== undefined && expected !== selfId)) throw new AccountMismatch('Unverified CLI user')
       scope?.check()
       const data = await this.request(op, input, signal, pageToken)
+      if (op === 'search' && data.items == null) {
+        data.items = []
+        if (data.has_more === undefined) data.has_more = false
+      }
       if (!Array.isArray(data.items)) invalid()
+      // Check before parsing or filtering by message ID, which can discard a foreign row.
+      if (scope?.binding) {
+        for (const item of data.items) {
+          const row = op === 'search' ? object(object(item).meta_data) : object(item)
+          if (row.chat_id && row.chat_id !== scope.chatId) {
+            scope.foreign()
+            invalid()
+          }
+        }
+      }
       return { selfId, data, items: data.items as unknown[] }
     } catch (error) {
       this.identity = undefined

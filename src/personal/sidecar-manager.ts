@@ -9,12 +9,13 @@ import { PersonalDeliveryLedger } from './ledger'
 import type { OfficialYield } from './official-yield'
 import { personalUnavailable, PersonalRequests, type PersonalCallbacks } from './requests'
 import { SidecarLog } from './sidecar-log'
-import { SidecarError, SidecarProcess, startPython, type Frame } from './sidecar-process'
+import { isFrame, SidecarError, SidecarProcess, startPython, type Frame } from './sidecar-process'
 import { YieldTombstones } from './yield-tombstones'
 
 export interface SidecarOptions {
   userReadBroker?: import('../lark/user-read-broker').UserReadBroker
   bindings?: PersonalWebChatBindingRegistry
+  warn?: (message: string) => void
   officialYield: OfficialYield
   pluginDir: () => string | null
   settings: () => BridgeSettings
@@ -46,8 +47,8 @@ export class SidecarManager implements PersonalCallbacks {
   private readonly dir: string
 
   constructor(private readonly options: SidecarOptions) {
-    this.bindings = options.bindings ?? new PersonalWebChatBindingRegistry(options.now)
     this.dir = options.dataDir ?? join(homedir(), '.orca-lark-bot-bridge', 'personal-web')
+    this.bindings = options.bindings ?? new PersonalWebChatBindingRegistry(options.now, this.dir, options.warn)
   }
 
   status(): PersonalWebStatus {
@@ -99,6 +100,7 @@ export class SidecarManager implements PersonalCallbacks {
           if (!this.requests) this.openingState = frame.event
           else this.current = { enabled: true, state: frame.event }
         }
+        if (frame.event === 'disconnected' && frame.reason === 'logout') this.bindings.clear()
         if (frame.event === 'disconnected' || frame.event === 'error') this.fault(child, 'sidecar')
       }, (reason) => {
         if (!child || this.child !== child) return
@@ -120,7 +122,10 @@ export class SidecarManager implements PersonalCallbacks {
       if (typeof status.logged_in !== 'boolean') throw new Error()
       if (this.child !== child) return
       if (status.logged_in === true) await this.connect(child)
-      else this.current = { enabled: true, state: 'signed_out' }
+      else {
+        this.bindings.clear()
+        this.current = { enabled: true, state: 'signed_out' }
+      }
     } catch {
       if (this.current === start) {
         if (child) this.fault(child, phase)
@@ -182,6 +187,7 @@ export class SidecarManager implements PersonalCallbacks {
       const self = result.user_id
       if (typeof self !== 'string' || !self.trim() ||
           (result.connected !== true && result.reconnecting !== true)) throw new Error()
+      this.bindings.checkAccount(self)
       this.requests = new PersonalRequests({
         ...this.options, self, bindings: this.bindings,
         ledger: new PersonalDeliveryLedger(join(this.dir, 'ledger.json')),
@@ -189,8 +195,12 @@ export class SidecarManager implements PersonalCallbacks {
         read: async (params) => {
           if (this.child !== child) throw new Error()
           const page = await child.request('chat_history', params, params.light ? 2500 : 21_000)
-          if (page.foreign_chat === true || (Array.isArray(page.messages) &&
-              page.messages.some(row => row?.chat_id && row.chat_id !== params.chat_id))) this.bindings.clear()
+          if (this.child !== child) throw new Error()
+          if (typeof params.chat_id === 'string' && (page.foreign_chat === true ||
+              (isFrame(page.quoted) && page.quoted.chat_id && page.quoted.chat_id !== params.chat_id) ||
+              (Array.isArray(page.messages) && page.messages.some(row => row?.chat_id && row.chat_id !== params.chat_id)))) {
+            this.bindings.invalidate(self, params.chat_id)
+          }
           return page
         },
         send: async (params: Frame) => {
@@ -219,7 +229,7 @@ export class SidecarManager implements PersonalCallbacks {
     clearTimeout(this.pollTimer)
     this.openingState = undefined
     this.loggingIn = undefined
-    this.bindings.clear()
+    this.bindings.disconnect()
     this.requests?.close()
     this.requests = undefined
     if (this.child) this.closing = this.child.stop()
@@ -228,6 +238,7 @@ export class SidecarManager implements PersonalCallbacks {
 
   async stop(logout = false): Promise<void> {
     this.current = { enabled: false, state: 'disabled' }
+    if (logout && !this.bindings.clear()) this.current = { enabled: false, state: 'error', error: 'logout' }
     this.detach()
     await this.closing
     if (!logout) return

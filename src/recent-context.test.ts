@@ -477,6 +477,7 @@ test('strict official row validation drops missing and foreign chat IDs', async 
 function mockReads() {
   let calls = 0
   const broker: UserReadBroker = {
+    async verifyUser() { calls++; throw new Error('unexpected Personal Web identity check') },
     async mget(scope, ids) {
       calls++
       return [item(ids[0], 0, '', scope.selfId)]
