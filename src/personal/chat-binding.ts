@@ -34,7 +34,9 @@ export class PersonalWebChatBindingRegistry {
   private generation = new AbortController()
 
   constructor(private readonly now: () => number = Date.now, directory?: string,
-              private readonly warn: (message: string) => void = console.warn) {
+              private readonly warn: (message: string) => void = console.warn,
+              private readonly wait: (ms: number, signal: AbortSignal) => Promise<void> =
+                (ms, signal) => delay(ms, undefined, { signal })) {
     if (!directory) return
     this.store = new ChatBindingStore(directory)
     try {
@@ -140,8 +142,8 @@ export class PersonalWebChatBindingRegistry {
     const live = () => !budget.aborted && this.now() < proof.expires && this.verifying.get(event.chat_id) === proof
     try {
       let verifiedUser: string | undefined
-      for (let attempt = 0; attempt < 3; attempt++) {
-        if (attempt) await delay(1500, undefined, { signal: budget })
+      let retryMs = 1500
+      for (;;) {
         if (!live()) return reject('cancelled')
         const { ids, selfId } = await broker.proofGroups(proof, budget)
         if (!live()) return reject('cancelled')
@@ -151,7 +153,13 @@ export class PersonalWebChatBindingRegistry {
           return reject('account_mismatch')
         }
         verifiedUser = selfId
-        if (!ids.length) continue
+        if (!ids.length) {
+          // The live event can precede search indexing. Back off within the original proof window.
+          if (this.now() + retryMs >= proof.expires) return reject('no_match')
+          await this.wait(retryMs, budget)
+          retryMs = Math.min(10_000, retryMs * 2)
+          continue
+        }
         const unique = [...new Set(ids)]
         if (unique.length !== 1 || !isGroupChatId(unique[0])) return reject('invalid_group_result')
         const previous = this.bindings.get(event.chat_id)
@@ -166,7 +174,6 @@ export class PersonalWebChatBindingRegistry {
         this.log('bound')
         return true
       }
-      return reject('no_match')
     } catch (error) {
       if (!live()) return reject('cancelled')
       if (error instanceof AccountMismatch) {

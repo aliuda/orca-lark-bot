@@ -3,7 +3,7 @@ import { access, chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, w
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
-import { SearchParametersRejected } from '../lark/user-read-broker'
+import { LarkCliUserReadBroker, SearchParametersRejected } from '../lark/user-read-broker'
 import { PersonalWebChatBindingRegistry } from './chat-binding'
 
 test('binding needs both live Owner proofs, exactly one group, and cannot be replayed', async () => {
@@ -23,13 +23,13 @@ test('binding needs both live Owner proofs, exactly one group, and cannot be rep
   assert.equal(calls, 0)
   now += 120_000
   assert.equal(await registry.verifyAndBind(first, proof('oc_valid')), false)
-  for (const candidates of [[], ['oc_a', 'oc_b'], ['raw']]) {
+  for (const candidates of [['oc_a', 'oc_b'], ['raw']]) {
     const observation = event()
     assert.equal(await registry.verifyAndBind(observation, proof(...candidates)), false)
     assert.equal(await registry.verifyAndBind(observation, proof('oc_valid')), false)
     assert.equal(registry.lookup('42', '23'), undefined)
   }
-  assert.equal(calls, 5) // Three empty pages, one ambiguous and one invalid result.
+  assert.equal(calls, 2) // Ambiguous and invalid results are terminal.
   const both = event()
   assert.equal(await registry.verifyAndBind(both, proof('oc_valid', 'oc_valid')), true)
   assert.equal(registry.lookup('42', '23')?.chatId, 'oc_valid')
@@ -158,6 +158,67 @@ test('unsafe binding files are rejected before reading and warnings contain no p
     }
     assert.ok(!/private-canary|oc_valid|ou_cli|42|23|victim/.test(warnings.join('')))
   } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('a group proof indexed after three empty searches still binds within the original window', async () => {
+  let now = time
+  const registry = new PersonalWebChatBindingRegistry(() => now, undefined, () => {}, async ms => { now += ms })
+  const event = observation(registry)
+  now += 37_471
+  event.create_time_ms = now
+  const stamp = String(now)
+  const message = { message_id: 'om_proof', chat_id: 'oc_group', create_time: stamp, update_time: stamp }
+  const searches: number[] = []
+  const broker = new LarkCliUserReadBroker(args => {
+    let data
+    if (args[2].endsWith('user_info')) data = { open_id: 'ou_owner' }
+    else if (args[2].endsWith('messages/search')) {
+      searches.push(now - event.create_time_ms)
+      data = { has_more: false, items: searches.length <= 3 ? [] : [{
+        id: 'opaque', display_info: 'snippet', meta_data: {
+          ...message, from_id: 'ou_owner', is_p2p_chat: false, position: 3, type: 'text'
+        }
+      }] }
+    } else {
+      assert.ok(args[2].endsWith('messages/mget'))
+      data = { items: [{
+        ...message, msg_type: 'text', message_position: '3', deleted: false, updated: false,
+        sender: { id: 'ou_owner', id_type: 'open_id', sender_type: 'user', tenant_key: 'sample' },
+        body: { content: JSON.stringify({ text: event.text }) }
+      }] }
+    }
+    // Feed the response through the pipe so the generated proof stays out of argv.
+    const child = spawn('node', ['-e', `
+      const input = require('node:fs').readFileSync(0, 'utf8')
+      process.stdout.write(input.split('\\n')[0])
+    `])
+    child.stdin.write(JSON.stringify({ ok: true, identity: 'user', data }) + '\n')
+    return child
+  })
+  assert.ok(await registry.verifyAndBind(event, broker))
+  assert.deepEqual(searches, [0, 1500, 4500, 10500])
+  assert.equal(registry.lookup('42', '23')?.chatId, 'oc_group')
+})
+
+test('empty searches back off and stop before expiry without allowing replay', async () => {
+  let now = time
+  const logs: string[] = []
+  const registry = new PersonalWebChatBindingRegistry(() => now, undefined, line => logs.push(line),
+    async ms => { now += ms })
+  const event = observation(registry)
+  now += 97_000
+  event.create_time_ms = now
+  const searches: number[] = []
+  assert.equal(await registry.verifyAndBind(event, {
+    async proofGroups() {
+      searches.push(now - event.create_time_ms)
+      return { selfId: 'ou_cli', ids: [] }
+    }
+  }), false)
+  assert.deepEqual(searches, [0, 1500, 4500, 10500, 20500])
+  assert.equal(JSON.parse(logs.at(-1)!).reason, 'no_match')
+  assert.equal(await registry.verifyAndBind(event, found('oc_valid')), false)
+  assert.equal(registry.lookup('42', '23'), undefined)
 })
 
 test('only empty proof results retry, within the original deadline and cancellation signal', async () => {
