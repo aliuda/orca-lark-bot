@@ -3,6 +3,7 @@ import { access, chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, w
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
+import { SearchParametersRejected } from '../lark/user-read-broker'
 import { PersonalWebChatBindingRegistry } from './chat-binding'
 
 test('binding needs both live Owner proofs, exactly one group, and cannot be replayed', async () => {
@@ -54,6 +55,24 @@ function observation(registry: PersonalWebChatBindingRegistry, chat = '23') {
 function found(chat: string) {
   return { async proofGroups() { return { ids: [chat], selfId: 'ou_cli' } } }
 }
+
+test('binding logs use fixed reasons even when a proof error contains private data', async () => {
+  const logs: string[] = []
+  const registry = new PersonalWebChatBindingRegistry(() => time, undefined, line => logs.push(line))
+  for (const Failure of [SearchParametersRejected, Error]) {
+    const event = observation(registry)
+    assert.equal(await registry.verifyAndBind(event, {
+      async proofGroups() { throw new Failure(event.text + ' private-canary token') }
+    }), false)
+    assert.equal(registry.lookup('42', '23'), undefined)
+  }
+  assert.ok(await registry.verifyAndBind(observation(registry), found('oc_valid')))
+  assert.deepEqual(logs.map(line => JSON.parse(line)), [
+    'issued', 'verifying', 'search_parameters_rejected',
+    'issued', 'verifying', 'proof_read_failed',
+    'issued', 'verifying', 'bound'
+  ].map(reason => ({ event: 'personal_web_binding', reason })))
+})
 
 test('only verified IDs and time persist privately across restart, overwrite and selective revocation', async () => {
   const root = await mkdtemp(join(tmpdir(), 'bindings-'))

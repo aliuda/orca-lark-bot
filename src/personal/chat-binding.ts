@@ -2,7 +2,10 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { ChatBindingStore, type StoredBinding } from './chat-binding-store'
 import { isGroupChatId } from '../guard'
-import { AccountMismatch, type BindingProof, type UserReadBroker } from '../lark/user-read-broker'
+import { AccountMismatch, SearchParametersRejected, type BindingProof, type UserReadBroker } from '../lark/user-read-broker'
+
+type BindingFailure = 'observation_rejected' | 'outside_window' | 'cancelled' | 'account_mismatch' |
+  'no_match' | 'invalid_group_result' | 'search_parameters_rejected' | 'proof_read_failed' | 'save_failed'
 
 interface Binding {
   id: string
@@ -42,8 +45,12 @@ export class PersonalWebChatBindingRegistry {
         })
       }
     } catch {
-      this.warn('Personal Web chat bindings could not be loaded safely.')
+      this.log('load_failed')
     }
+  }
+
+  private log(reason: BindingFailure | 'issued' | 'verifying' | 'bound' | 'load_failed' | 'remove_failed') {
+    this.warn(JSON.stringify({ event: 'personal_web_binding', reason }))
   }
 
   private save() {
@@ -69,7 +76,7 @@ export class PersonalWebChatBindingRegistry {
     this.account = undefined
     this.bindings.clear()
     try { this.store?.remove() } catch {
-      this.warn('Personal Web chat bindings could not be removed.')
+      this.log('remove_failed')
       return false
     }
     return true
@@ -102,6 +109,7 @@ export class PersonalWebChatBindingRegistry {
     const code = randomBytes(12).toString('hex')
     this.verifying.delete(numericChatId)
     this.pending.set(numericChatId, { issued, expires: issued + 120_000, code })
+    this.log('issued')
     return code
   }
 
@@ -113,13 +121,19 @@ export class PersonalWebChatBindingRegistry {
   /** Accept only live authenticated sidecar observations. Consume before any asynchronous work. */
   async verifyAndBind(event: Observation, broker: Pick<UserReadBroker, 'proofGroups'>, signal?: AbortSignal) {
     const proof = this.pending.get(event.chat_id)
+    if (!proof) return false
+    const reject = (reason: BindingFailure) => {
+      this.log(reason)
+      return false
+    }
     const now = this.now()
-    if (!proof || event.self_user_id !== this.account || event.sender_id !== this.account ||
+    if (event.self_user_id !== this.account || event.sender_id !== this.account ||
         event.chat_type !== 'group' || event.sender_type !== 'user' || event.is_backfill !== false ||
-        event.text !== proof.code || !Number.isSafeInteger(event.create_time_ms) ||
-        event.create_time_ms < proof.issued || event.create_time_ms > now || now >= proof.expires) return false
+        event.text !== proof.code || !Number.isSafeInteger(event.create_time_ms)) return reject('observation_rejected')
+    if (event.create_time_ms < proof.issued || event.create_time_ms > now || now >= proof.expires) return reject('outside_window')
     this.pending.delete(event.chat_id)
     this.verifying.set(event.chat_id, proof)
+    this.log('verifying')
     const signals = [this.generation.signal, AbortSignal.timeout(proof.expires - now)]
     if (signal) signals.push(signal)
     const budget = AbortSignal.any(signals)
@@ -128,18 +142,18 @@ export class PersonalWebChatBindingRegistry {
       let verifiedUser: string | undefined
       for (let attempt = 0; attempt < 3; attempt++) {
         if (attempt) await delay(1500, undefined, { signal: budget })
-        if (!live()) return false
+        if (!live()) return reject('cancelled')
         const { ids, selfId } = await broker.proofGroups(proof, budget)
-        if (!live()) return false
+        if (!live()) return reject('cancelled')
         if (!/^ou_[\w-]{1,128}$/.test(selfId) || (verifiedUser && verifiedUser !== selfId) ||
             [...this.bindings.values()].some(b => b.selfId !== selfId)) {
           this.clear()
-          return false
+          return reject('account_mismatch')
         }
         verifiedUser = selfId
         if (!ids.length) continue
         const unique = [...new Set(ids)]
-        if (unique.length !== 1 || !isGroupChatId(unique[0])) return false
+        if (unique.length !== 1 || !isGroupChatId(unique[0])) return reject('invalid_group_result')
         const previous = this.bindings.get(event.chat_id)
         this.bindings.set(event.chat_id, {
           id: randomUUID(), chatId: unique[0], selfId, boundAt: this.now()
@@ -147,15 +161,19 @@ export class PersonalWebChatBindingRegistry {
         try { this.save() } catch {
           if (previous) this.bindings.set(event.chat_id, previous)
           else this.bindings.delete(event.chat_id)
-          this.warn('Personal Web chat binding could not be saved safely.')
-          return false
+          return reject('save_failed')
         }
+        this.log('bound')
         return true
       }
-      return false
+      return reject('no_match')
     } catch (error) {
-      if (error instanceof AccountMismatch && live()) this.clear()
-      return false
+      if (!live()) return reject('cancelled')
+      if (error instanceof AccountMismatch) {
+        this.clear()
+        return reject('account_mismatch')
+      }
+      return reject(error instanceof SearchParametersRejected ? 'search_parameters_rejected' : 'proof_read_failed')
     } finally {
       if (this.verifying.get(event.chat_id) === proof) this.verifying.delete(event.chat_id)
     }
