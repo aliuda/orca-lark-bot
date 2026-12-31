@@ -11,10 +11,12 @@
  * worker restarts and ephemeral port changes are completely transparent to the Bot.
  */
 
+import { realpathSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
 
 const RUNTIME_PATH =
   process.env.ORCA_LARK_BRIDGE_RUNTIME ||
@@ -385,6 +387,53 @@ async function loadRuntimeDescriptor() {
   }
 }
 
+const READ_ONLY_ROUTES = new Set([
+  ROUTE_BY_TOOL.lark_bridge_group_targets,
+  ROUTE_BY_TOOL.lark_bridge_chat_search,
+  ROUTE_BY_TOOL.lark_bridge_chat_history,
+  ROUTE_BY_TOOL.lark_bridge_get_image,
+  ROUTE_BY_TOOL.lark_bridge_get_images,
+  ROUTE_BY_TOOL.lark_bridge_read_file
+])
+
+function callbackTimeoutMs(route) {
+  // Leave 5s for the response after the worker's 45s upload-and-send budget.
+  if (route === ROUTE_BY_TOOL.lark_bridge_send_image) return 50_000
+  // ContextMedia downloads up to 20 images, three at a time, with 20s per wave.
+  // Even a single handle can await the last wave of a shared prefetch.
+  if (route === ROUTE_BY_TOOL.lark_bridge_get_images || route === ROUTE_BY_TOOL.lark_bridge_get_image) return 150_000
+  return 30_000
+}
+
+/** One POST, including its response body. A timeout cannot tell us whether a send succeeded. */
+export async function postCallback(runtime, route, args, caller, timeoutMs = callbackTimeoutMs(route)) {
+  caller?.throwIfAborted()
+  const deadline = new AbortController()
+  const signal = caller ? AbortSignal.any([caller, deadline.signal]) : deadline.signal
+  const timer = setTimeout(() => deadline.abort(), timeoutMs)
+  timer.unref?.()
+  try {
+    const res = await fetch(`${runtime.callbackUrl}${route}`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${runtime.token}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(args ?? {}),
+      signal
+    })
+    return { ok: res.ok, text: await res.text() }
+  } catch (err) {
+    if (deadline.signal.aborted) {
+      const warning = READ_ONLY_ROUTES.has(route) ? '' : ' Delivery is unknown. Check before retrying.'
+      throw new Error(`Local bridge callback timed out after ${timeoutMs}ms.${warning}`)
+    }
+    throw err
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /**
  * Best-effort, authenticated "hello" so the plugin's setup wizard can show that this Bot's MCP
  * tool is wired up. Never writes to stdout and never fails the MCP session.
@@ -392,22 +441,7 @@ async function loadRuntimeDescriptor() {
 async function announceToWorker() {
   try {
     const runtime = await loadRuntimeDescriptor()
-    const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(), 3000)
-    timer.unref?.()
-    try {
-      await fetch(`${runtime.callbackUrl}/callback/hello`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${runtime.token}`,
-          'Content-Type': 'application/json'
-        },
-        body: '{}',
-        signal: ctrl.signal
-      })
-    } finally {
-      clearTimeout(timer)
-    }
+    await postCallback(runtime, '/callback/hello', {}, undefined, 3_000)
   } catch {
     // Plugin worker not running yet: tool calls report that themselves.
   }
@@ -428,18 +462,9 @@ async function handleToolCall(toolName, args, signal) {
 
   try {
     const runtime = await loadRuntimeDescriptor()
-    const res = await fetch(`${runtime.callbackUrl}${route}`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${runtime.token}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify(args ?? {}),
-      signal
-    })
-    const text = await res.text()
+    const { ok, text } = await postCallback(runtime, route, args, signal)
     return {
-      isError: !res.ok,
+      isError: !ok,
       content: toToolContent(text)
     }
   } catch (err) {
@@ -519,18 +544,20 @@ async function handleMessage(msg) {
   })
 }
 
-const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
-rl.on('close', () => {
-  for (const read of reads) read.abort()
-})
-rl.on('line', (line) => {
-  const trimmed = line.trim()
-  if (!trimmed) return
-  let parsed
-  try {
-    parsed = JSON.parse(trimmed)
-  } catch {
-    return
-  }
-  void handleMessage(parsed)
-})
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity })
+  rl.on('close', () => {
+    for (const read of reads) read.abort()
+  })
+  rl.on('line', (line) => {
+    const trimmed = line.trim()
+    if (!trimmed) return
+    let parsed
+    try {
+      parsed = JSON.parse(trimmed)
+    } catch {
+      return
+    }
+    void handleMessage(parsed)
+  })
+}

@@ -36,11 +36,11 @@ import type {
   LarkTransportStatus
 } from './types'
 import { BOT_INFO_TIMEOUT_MS, FEISHU_HTTP_TIMEOUT_MS, fallbackReplyUuid } from './types'
-import { redactSecrets } from './redact'
+import { safeErrorCodes } from './redact'
 
 /**
  * Cap for one image upload (token + up to 10 MB body + response), including its one retry after a
- * rejected tenant token. Kept well inside an MCP caller's 60 s budget, leaving room for the send.
+ * rejected tenant token. The worker's 45 s budget also covers the subsequent send.
  */
 export const IMAGE_UPLOAD_TIMEOUT_MS = 30_000
 
@@ -666,12 +666,7 @@ export class FeishuDirectTransport implements LarkTransport {
       return await attempt(true, params.uuid)
     } catch (err) {
       // Fallback to quoted reply on original message if Feishu rejects thread creation.
-      this.log(
-        `feishu reply_in_thread rejected, falling back to quoted reply: ${redactSecrets(
-          err instanceof Error ? err.message : String(err),
-          [this.appSecret]
-        )}`
-      )
+      this.log(`feishu reply_in_thread rejected, falling back to quoted reply${safeErrorCodes(err)}`)
       return attempt(false, fallbackReplyUuid(params.uuid))
     }
   }

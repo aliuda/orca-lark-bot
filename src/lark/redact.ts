@@ -1,3 +1,12 @@
+/** A fallback diagnostic must never include an API error message, path or unvalidated response field. */
+export function safeErrorCodes(err: unknown): string {
+  const { feishuCode, httpStatus } = (err ?? {}) as { feishuCode?: unknown; httpStatus?: unknown }
+  const codes: string[] = []
+  if (Number.isSafeInteger(feishuCode)) codes.push(`feishuCode=${feishuCode}`)
+  if (Number.isSafeInteger(httpStatus)) codes.push(`httpStatus=${httpStatus}`)
+  return codes.length ? ` (${codes.join(', ')})` : ''
+}
+
 /**
  * Removes credentials from a text before it is logged, stored in panel history or returned to the
  * Bot: bearer headers, `key: value` pairs of secret-looking keys, Feishu tenant / user tokens
