@@ -765,6 +765,101 @@ test('group tools and notify records never copy configured credentials or raw tr
   for (const value of [secret, webhook, 'test-credential']) assert.equal(output.includes(value), false)
 })
 
+test('notify logs only safe delivery metadata and elapsed milliseconds on success and failure', async () => {
+  const { engine, worker, transport, advance } = await setup()
+  const input = { chatId: 'oc_grp', text: 'body-canary Bearer token-canary https://example.invalid/body' }
+  const start = worker.logs.length
+  transport.sendCard = async () => {
+    advance(37)
+    return { messageId: 'om_sent' }
+  }
+  const sent = await engine.handleBotNotify(input)
+  assert.ok(sent.ok)
+  transport.sendCard = async () => {
+    advance(123)
+    throw new Error(`${input.text} Cookie: cookie-canary`)
+  }
+  const failed = await engine.handleBotNotify(input)
+  assert.equal(failed.code, 'delivery_failed')
+  const logs = worker.logs.slice(start).join('\n')
+  assert.ok(logs.includes(`notify ${sent.notify_id} from DemoBot delivered to allowlisted group in 37ms`))
+  assert.ok(logs.includes(`notify ${failed.notify_id} from DemoBot to allowlisted group failed in 123ms`))
+  assert.equal(/canary|Bearer|Cookie|https?:\/\//i.test(logs), false)
+})
+
+test('notify through the direct transport logs only numeric diagnostics on quoted-reply fallback', async () => {
+  const { engine, worker, transport, dispatched, advance } = await setup()
+  await transport.simulateIncoming(at('start'))
+  const start = worker.logs.length
+  const logs: string[] = []
+  const replies: boolean[] = []
+  const text = 'body-canary'
+  const echo = `${text} Cookie: cookie-canary https://example.invalid/error Bearer token-canary`
+  const direct = new FeishuDirectTransport({
+    appId: 'cli_test', appSecret: 'test-only', domain: 'https://example.invalid',
+    log: (line) => logs.push(line),
+    fetchImpl: async (url, init) => {
+      if (String(url).endsWith('/tenant_access_token/internal')) {
+        return new Response(JSON.stringify({ code: 0, tenant_access_token: 'test-only' }))
+      }
+      const body = JSON.parse(String(init?.body))
+      replies.push(body.reply_in_thread)
+      advance(11)
+      if (body.reply_in_thread) {
+        const code = replies.length === 1 ? 230071 : echo
+        return new Response(JSON.stringify({ code, msg: echo }), { status: 400 })
+      }
+      return new Response(JSON.stringify({ code: 0, data: { message_id: 'om_quoted' } }))
+    }
+  })
+  transport.replyCard = direct.replyCard.bind(direct)
+  const input = { conversationKey: dispatched[0].payload.conversation_key, text }
+  assert.ok((await engine.handleBotNotify(input)).ok)
+  assert.ok((await engine.handleBotNotify(input)).ok)
+  assert.deepEqual(replies, [true, false, true, false])
+  assert.equal(logs.length, 2)
+  assert.match(logs[0], /feishuCode=230071/)
+  assert.match(logs[1], /httpStatus=400/)
+  const output = [...logs, ...worker.logs.slice(start)].join('\n')
+  assert.match(output, /delivered to allowlisted group in 22ms/)
+  assert.equal(/canary|Cookie|Bearer|https?:\/\/|om_x/i.test(output), false)
+})
+
+test('notify masks a URL pasted into the bot name and clamps clock rollback', async () => {
+  const { engine, worker, transport, advance } = await setup({ settings: { targetBot: 'https://example.invalid/canary' } })
+  const start = worker.logs.length
+  transport.sendCard = async () => {
+    advance(-10)
+    return { messageId: 'om_sent' }
+  }
+  const sent = await engine.handleBotNotify({ chatId: 'oc_grp', text: 'body-canary' })
+  assert.ok(sent.ok)
+  const logs = worker.logs.slice(start).join('\n')
+  assert.match(logs, /from … delivered to allowlisted group in 0ms/)
+  assert.equal(/canary|https?:\/\//i.test(logs), false)
+})
+
+for (const groupReplyMode of ['in-place', 'owner-dm']) {
+  test(`notify keeps ${groupReplyMode} fallback errors out of logs`, async () => {
+    const { engine, worker, transport, dispatched } = await setup({ settings: { groupReplyMode } })
+    await transport.simulateIncoming(at('start'))
+    const start = worker.logs.length
+    const fail = async () => {
+      throw Object.assign(new Error('body-canary Cookie: cookie-canary https://example.invalid/error'), {
+        feishuCode: 230011, httpStatus: 'status-canary'
+      })
+    }
+    transport.replyCard = fail
+    transport.sendCard = fail
+    const failed = await engine.handleBotNotify({ conversationKey: dispatched[0].payload.conversation_key, text: 'body-canary' })
+    assert.equal(failed.code, 'delivery_failed')
+    const logs = worker.logs.slice(start).join('\n')
+    assert.match(logs, /feishuCode=230011/)
+    assert.match(logs, /failed in 0ms/)
+    assert.equal(/canary|Cookie|https?:\/\//i.test(logs), false)
+  })
+}
+
 test('new group paths refuse unknown groups, revoked keys, private mode writes and unpaired calls', async () => {
   const { engine, transport, worker } = await setup()
   const chatId = 'oc_grp'
@@ -836,7 +931,7 @@ test('private reply handles cannot send group mentions and lose read access when
 })
 
 test('revoking the allowlist stops member pagination and any notify fallback', async () => {
-  const { engine, worker, transport, dispatched } = await setup()
+  const { engine, worker, transport, dispatched, advance } = await setup()
   const chatId = 'oc_grp'
   const revoke = async () => { await worker.request('bridge.updateSettings', { allowedChatIds: 'oc_other' }) }
   const list = transport.listChatMembers.bind(transport)
@@ -852,12 +947,16 @@ test('revoking the allowlist stops member pagination and any notify fallback', a
   await worker.request('bridge.updateSettings', { allowedChatIds: chatId })
   await transport.simulateIncoming(at('hello', { messageId: 'om_start' }))
   transport.failReplyForMessageIds.add('om_start')
-  transport.onReplyMessage = revoke
+  transport.onReplyMessage = async () => {
+    advance(17)
+    await revoke()
+  }
   const result = await engine.handleBotNotify({
     conversationKey: dispatched[0].payload.conversation_key, text: 'no', mentions: [{ openId: 'ou_li' }]
   })
   assert.equal(result.code, 'forbidden')
   assert.equal(transport.rawMessages.length, 0)
+  assert.match(worker.logs.join('\n'), /notify ntf_\S+ stopped in 17ms/)
 })
 
 test('the callback route validates lark_bridge_chat_history input and lists the tool', async () => {

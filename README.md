@@ -238,6 +238,8 @@ The bridge exposes 15 tools. Personal Web (`pweb_`) supports current-group histo
 
 失败时结果为 `{ ok: false, code, message }`，`code` 取 `not_found`（未知 `request_id` / `conversation_key`）、`invalid_params`、`forbidden`（群已移出白名单、Owner 已换绑、换了飞书应用，或 `owner-dm` 模式下尝试向群聊或话题主动发消息或更新事项卡）、`unavailable`（长连接未连接）、`delivery_failed`（飞书拒绝，例如开不了话题）、`lookup_failed`（`lark_bridge_chat_history` 读不到群消息，例如缺 `im:message.group_msg`；看图 / 读文件时飞书拒绝、超时、不是图片或是二进制文件）、`too_large`（图片超出模型能接收的大小又缩不下，或文件超过下载上限；`lark_bridge_send_image` 的本地图片超过 10 MB）、`not_attached`（`lark_bridge_get_images` 一次放不下，再调一次）。错误信息不回显 `chat_id`，每种失败都是一行说明。
 
+本地 MCP 桥接默认等待回调响应 30 秒（含读取响应正文）。`lark_bridge_get_images` 和 `lark_bridge_get_image` 最多等待 150 秒，因为单张图片也可能排在预取队列末尾（最多 20 张，3 张并发，每张下载限时 20 秒）。`lark_bridge_send_image` 最多等待 50 秒，给插件的 45 秒处理预算留出返回结果的时间。桥接超时后不会自动重试；发消息时如遇超时，请先确认是否已经送达。
+
 `lark_bridge_notify` 说明：
 
 - `conversation_key` 和 `chat_id` 互斥，同时给或都不给返回 `invalid_params`。`owner-dm` 模式下不能用 `chat_id` 向群里发。查找成员和 @ 人的完整步骤见[协议文档第 10 节](docs/bot-bridge-protocol.md#主动向白名单群发消息和--成员)。

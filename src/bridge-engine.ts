@@ -86,7 +86,7 @@ import type {
 } from './lark/types'
 import { isReplyTargetGone } from './lark/types'
 import { groupSanitizer, groupTargets, historyIdentity, mentionContent, validMentions, type GroupSelector, type NotifyInput } from './lark/group-targets'
-import { redactSecrets } from './lark/redact'
+import { redactSecrets, safeErrorCodes } from './lark/redact'
 import { buildPlanUsageCard, type PlanUsageOptions, type PlanUsageSnapshot } from './plan-usage'
 import { captionPayloadRefusal, imageMessageContent, readLocalImage } from './send-image'
 import {
@@ -97,6 +97,7 @@ import {
   parseAllowedGroups,
   resolveBotRoutes,
   routesForChat,
+  safeLabel,
   summarizeBotRoutes,
   type AllowedGroupEntry
 } from './routes'
@@ -499,9 +500,11 @@ function sameDestination(a: SendTarget, b: SendTarget): boolean {
   )
 }
 
+const NOTIFY_ID_PREFIX = 'ntf_'
+
 /**
- * End-to-end budget of one `lark_bridge_send_image` (read, upload capped at 30 s, then the send
- * calls on what is left), well inside an MCP caller's usual 60 s timeout.
+ * Server budget for one `lark_bridge_send_image` (read, upload capped at 30 s, then the send
+ * calls on what is left). The stdio bridge allows 50 s, including time to return the result.
  */
 export const SEND_IMAGE_BUDGET_MS = 45_000
 
@@ -2811,7 +2814,7 @@ export class BridgeEngine {
       }
     }
 
-    const notifyId = `ntf_${randomUUID()}`
+    const notifyId = `${NOTIFY_ID_PREFIX}${randomUUID()}`
     const mentions = input.mentions
     if (mentions?.length && (target.replyHandle || binding.chatType !== 'group')) {
       return { ok: false, code: 'invalid_params', message: 'Mentions require a public group or thread.' }
@@ -2831,21 +2834,29 @@ export class BridgeEngine {
     })
     let reply: LarkReplyResult | undefined
     let errorMessage: string | undefined
+    const startedAt = this.now()
+    const deliveryMs = () => Math.max(0, Math.round(this.now() - startedAt))
     try {
       reply = await this.postToResolvedTargetWith(guarded, target, notifyId,
         mentions?.length ? { strictThreadKeys: true, fallbackOn: isReplyTargetGone } : {})
     } catch (err) {
-      if (err instanceof SendRefusedError) return err.outcome
+      if (err instanceof SendRefusedError) {
+        this.log(`notify ${notifyId} stopped in ${deliveryMs()}ms`)
+        return err.outcome
+      }
       // Transport errors may carry credentials, URLs or arbitrary response bodies.
       errorMessage = 'Delivery failed. Check group permissions and the Feishu connection.'
     }
 
-    const promptText = redactSecrets(input.text, this.secretsToRedact())
+    const elapsedMs = deliveryMs()
+    const secrets = this.secretsToRedact()
+    const promptText = redactSecrets(input.text, secrets)
     await this.recordProactivePush({ label: 'notify', id: notifyId, target, promptText, reply, errorMessage })
 
+    const bot = safeLabel(redactSecrets(binding.targetBot, secrets))
     const where = this.proactiveWhere(target)
     if (errorMessage) {
-      this.log(`notify ${notifyId} from ${binding.targetBot} to ${where} failed: ${errorMessage}`)
+      this.log(`notify ${notifyId} from ${bot} to ${where} failed in ${elapsedMs}ms`)
       return {
         ok: false,
         code: 'delivery_failed',
@@ -2853,7 +2864,7 @@ export class BridgeEngine {
         notify_id: notifyId
       }
     }
-    this.log(`notify ${notifyId} from ${binding.targetBot} delivered to ${where}`)
+    this.log(`notify ${notifyId} from ${bot} delivered to ${where} in ${elapsedMs}ms`)
     return { ok: true, delivery: 'new_message', notify_id: notifyId }
   }
 
@@ -4252,6 +4263,12 @@ export class BridgeEngine {
     return { allowed: true }
   }
 
+  private logSendFallback(uuid: string, message: string, err: unknown): void {
+    // Notify transport errors can echo arbitrary message content, even after credential redaction.
+    const detail = uuid.startsWith(NOTIFY_ID_PREFIX) ? safeErrorCodes(err) : `: ${redactSecrets(errText(err), this.secretsToRedact())}`
+    this.log(message + detail)
+  }
+
   /** `fallbackOn`: whether a failed anchor reply may become a new chat message (default: always). */
   private async postNewMessageWith(
     sender: OutboundSender,
@@ -4279,7 +4296,7 @@ export class BridgeEngine {
       } catch (err) {
         // An ambiguous failure (timeout, 5xx) may already have posted the reply: no second message.
         if (options.fallbackOn && !options.fallbackOn(err)) throw err
-        this.log(`reply for ${uuid} failed, sending as a new chat message instead: ${redactSecrets(errText(err), this.secretsToRedact())}`)
+        this.logSendFallback(uuid, `reply for ${uuid} failed, sending as a new chat message instead`, err)
       }
     }
     const sent = await sender.send({
@@ -4573,7 +4590,7 @@ export class BridgeEngine {
         return { ...sent, chatId, repliedInThread: false }
       } catch (err) {
         if (err instanceof SendRefusedError) throw err
-        this.log(`owner DM send via chat_id failed, retrying via open_id: ${redactSecrets(errText(err), this.secretsToRedact())}`)
+        this.logSendFallback(uuid, 'owner DM send via chat_id failed, retrying via open_id', err)
       }
     }
     // Same uuid on purpose: Feishu sends at most one message per uuid, so a chat_id attempt that
